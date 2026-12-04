@@ -60,6 +60,14 @@ class ElderBeliefTracker:
         self.wm_pred_time: float = -100.0
         self.wm_pred_path: list[tuple[float, float]] = []
 
+        # 4) Directional name-call ("모비야") DOA localization (non-emergency!)
+        self.call_target_x: float = 0.0
+        self.call_target_y: float = 0.0
+        self.call_time: float = -100.0
+        self.call_bearing_world: float = 0.0
+        self.call_confidence: float = 0.0
+        self.call_hint_pid: str = "unknown"
+
     def update_visual(self, x: float, y: float, now_sec: float, is_falling: bool = False) -> None:
         """Called ONLY when camera has unobstructed line-of-sight (`visible == True`)."""
         if self.has_seen_elder:
@@ -170,6 +178,79 @@ class ElderBeliefTracker:
 
         self.sound_target_x, self.sound_target_y = best_pt
         return best_pt
+
+    def update_from_name_call(
+        self,
+        robot_x: float,
+        robot_y: float,
+        robot_yaw: float,
+        call_bearing_rad: float,
+        now_sec: float,
+        planner: Any = None,
+        known_person_hint_xy: tuple[str, float, float] | None = None,
+    ) -> tuple[float, float]:
+        """Infer caller's likely room/position when Mobi hears its name ("모비야") via DOA + memory.
+
+        Strictly non-oracle: fuses ONLY robot pose, ReSpeaker XVF3800 DOA bearing, room candidates,
+        and previously observed visual/WM person memory (does NOT raise fall suspicion!).
+        """
+        world_ang = robot_yaw + call_bearing_rad
+        self.call_bearing_world = world_ang
+        self.call_time = float(now_sec)
+        self.call_confidence = 0.85
+        self.call_hint_pid = "unknown"
+
+        # 1) If a recently observed/tracked person aligns closely with the DOA ray, anchor near them!
+        if known_person_hint_xy is not None:
+            h_pid, hx, hy = known_person_hint_xy
+            ang = math.atan2(hy - robot_y, hx - robot_x)
+            ang_err = abs((ang - world_ang + math.pi) % (2.0 * math.pi) - math.pi)
+            if ang_err <= 0.65:
+                self.call_target_x, self.call_target_y = float(hx), float(hy)
+                self.call_hint_pid = str(h_pid or "unknown")
+                return self.call_target_x, self.call_target_y
+
+        # 2) Otherwise score candidate rooms along the DOA cone combined with prior kinematic memory
+        mem_x, mem_y, mem_conf = self.predict_kinematic_pose(now_sec, planner)
+        best_pt: tuple[float, float] | None = None
+        best_score = -1e9
+        if self.room_candidates:
+            for _rname, rx, ry in self.room_candidates:
+                dist = math.hypot(rx - robot_x, ry - robot_y)
+                if dist < 0.7:
+                    continue
+                ang_to_room = math.atan2(ry - robot_y, rx - robot_x)
+                ang_err = abs((ang_to_room - world_ang + math.pi) % (2.0 * math.pi) - math.pi)
+                align = math.cos(ang_err)
+                if ang_err > 0.80:
+                    align -= 1.1
+                mem_bonus = 0.0
+                if mem_conf > 0.15:
+                    d_mem = math.hypot(rx - mem_x, ry - mem_y)
+                    mem_bonus = mem_conf * 0.40 * math.exp(-d_mem / 4.5)
+                score = 2.3 * align + mem_bonus - 0.04 * dist
+                if score > best_score:
+                    best_score = score
+                    best_pt = (rx, ry)
+
+        if best_pt is None:
+            est_d = 2.8 if planner is not None else 2.0
+            tx = robot_x + est_d * math.cos(world_ang)
+            ty = robot_y + est_d * math.sin(world_ang)
+            if planner is not None:
+                gx, gy = planner.world_to_grid(tx, ty)
+                tx, ty = planner.grid_to_world(gx, gy)
+            else:
+                tx = float(np.clip(tx, -2.5, 2.5))
+                ty = float(np.clip(ty, -2.5, 2.5))
+            best_pt = (tx, ty)
+
+        self.call_target_x, self.call_target_y = best_pt
+        return best_pt
+
+    def clear_name_call(self) -> None:
+        self.call_confidence = 0.0
+        self.call_time = -100.0
 
     def update_from_world_model(
         self,
@@ -298,6 +379,26 @@ class ElderBeliefTracker:
                 src = "sound+memory"
             susp = float(np.clip(max(self.acoustic_suspicion, self.wm_pred_fall_prob), 0.0, 1.0))
             return BeliefEstimate(x=bx, y=by, confidence=min(0.95, sound_w + 0.15), source=src, fall_suspicion=susp)
+
+        # Prioritize active non-emergency name-call DOA target when no fall alarm is active
+        call_age = now_sec - self.call_time
+        call_active = (0.0 <= call_age <= 18.0) and (self.call_confidence >= 0.25)
+        if call_active and sound_w <= 0.20:
+            bx, by = self.call_target_x, self.call_target_y
+            src = "name_call"
+            call_w = self.call_confidence * math.exp(-call_age / 14.0)
+            if mem_w > 0.20 and math.hypot(mem_x - bx, mem_y - by) < 2.8:
+                tot = call_w + mem_w
+                bx = (call_w * bx + mem_w * mem_x) / tot
+                by = (call_w * by + mem_w * mem_y) / tot
+                src = "name_call+memory"
+            return BeliefEstimate(
+                x=bx,
+                y=by,
+                confidence=min(0.92, call_w + 0.12),
+                source=src,
+                fall_suspicion=float(np.clip(self.wm_pred_fall_prob, 0.0, 1.0)),
+            )
 
         # Otherwise combine last-seen kinematic trajectory + STORM WM decoded/imagined prediction
         if mem_w > 0.05 or wm_w > 0.10:

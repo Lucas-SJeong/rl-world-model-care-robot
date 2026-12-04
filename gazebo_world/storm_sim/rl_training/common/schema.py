@@ -42,9 +42,21 @@ ESP32_FACES = (
 
 STATE_DIM = 52  # 49 core/Qwen/Touch/Utterance/Social/Familiarity/Caution + 3 acoustic startle
 DEPTH_GRID_SIZE = 64
+APPEARANCE_DIM = 8  # Lightweight normalized appearance signature (outfit color/brightness/build/height)
 NUM_INTENTS = 6  # WAIT, APPROACH, OBSERVE, GREET, CHECK_FALL, SEEK_COVER_OR_COWER
 CONT_ACTION_DIM = 5  # dist_offset, neck_yaw, neck_pitch, expressiveness, motion_speed_scale
 TOTAL_ACTION_DIM = NUM_INTENTS + CONT_ACTION_DIM  # 11
+NUM_EMOTION_REGIMES = 7  # Mutually-exclusive expressive regimes (zero pose overlap across regimes)
+NUM_EXPRESSION_STYLES = 4  # Distinct RL-learned multi-modal style behaviors per emotion regime
+EMOTION_REGIMES = (
+    "calm",
+    "joy_affection",
+    "curious_playful",
+    "comfort_empathy",
+    "wary_cautious",
+    "startled_fear",
+    "panic_cower",
+)
 
 # Real Mobi CAD & Notion confirmed hardware specs (origin/feat/cad-assembly + 시스템 구성 확정본)
 NECK_HALF_RANGE_RAD = 1.5707963267948966  # +/- 90 deg pan servo cable-safe range
@@ -108,6 +120,10 @@ class CameraPerceptionPacket:
     torso_angle_deg: float = 0.0
     fall_hold_sec: float = 0.0
     emergency_suspected: bool = False  # Acoustic thud / distress cry / WM belief emergency cue
+    appearance_sig: tuple[float, ...] | None = None  # Optional 8D normalized outfit/build Re-ID signature
+    identity_source: str = "unverified"  # "unverified" | "appearance_inferred" | "wm_inferred" | "face_verified"
+    identity_mismatch: bool = False  # True when appearance assumption clashed with actual verified face!
+    mismatched_from_pid: str = ""
     depth_grid: np.ndarray = field(
         default_factory=lambda: np.ones((1, DEPTH_GRID_SIZE, DEPTH_GRID_SIZE), dtype=np.float32)
     )
@@ -164,6 +180,10 @@ class MicInteractionPacket:
     sudden_loud_sound: bool = False
     sound_bearing_rad: float = 0.0  # direction of sudden loud sound relative to robot yaw
     loud_sound_stamp: float = -100.0
+    name_call_active: bool = False  # True when robot's name ("모비야") was called with DOA bearing
+    name_call_bearing_rad: float = 0.0  # ReSpeaker XVF3800 DOA bearing of caller relative to robot yaw
+    name_call_stamp: float = -100.0
+    caller_hint_id: str = "unknown"  # Optional speaker-ID hint if audio pipeline provides one
 
 
 @dataclass
@@ -227,6 +247,11 @@ class RobotCommand:
     hesitation_pause: bool = False
     tremble_intensity: float = 0.0  # 0.0 calm .. 1.0 visible fearful trembling
     startle_reaction: str = "none"  # none, curious_orient, wary_check, startled_seek_cover, cower_cover_eyes
+    # Style-conditioned multi-modal expressive 6-DOF motion fields (TD-MPC2 expressive actor)
+    emotion_regime: str = "calm"
+    expression_style_id: int = 0
+    arm_pose_rad: tuple[float, float, float, float] | None = None
+    body_sway_rps: float = 0.0
 
 
 def decode_raw_action(vec: np.ndarray) -> PolicyAction:
@@ -361,6 +386,74 @@ def classify_social_feedback(text: str) -> tuple[float, str]:
     if any(k in cleaned for k in plain_kw):
         return 0.15, "plain_chat"
     return 0.0, "plain_chat"
+
+
+def is_name_call(text: str) -> bool:
+    """Detect whether an utterance explicitly calls Mobi by name or beckons Mobi over."""
+    cleaned = (text or "").strip().lower()
+    if not cleaned:
+        return False
+    call_kw = ("모비야", "모비", "이리와", "이리 와", "여기 와", "여기와", "mobi")
+    return any(k in cleaned for k in call_kw)
+
+
+def default_appearance_signature(person_id: str, variant: int = 0) -> tuple[float, ...]:
+    """Deterministic unit-norm 8D appearance signature (outfit color/brightness/build/height).
+
+    Used in simulation and as a reference representation compatible with real-robot Re-ID embeddings.
+    """
+    presets: dict[str, tuple[float, ...]] = {
+        "elder_01": (0.58, 0.42, 0.24, 0.35, 0.30, 0.28, 0.25, 0.27),
+        "family_01": (0.22, 0.56, 0.46, 0.31, 0.36, 0.24, 0.31, 0.22),
+        "visitor_01": (0.20, 0.24, 0.62, 0.45, 0.25, 0.36, 0.22, 0.28),
+        "stranger_a": (0.14, 0.22, 0.18, 0.64, 0.48, 0.32, 0.28, 0.29),
+        "stranger_b": (0.64, 0.16, 0.18, 0.19, 0.42, 0.45, 0.26, 0.22),
+        "stranger_c": (0.18, 0.62, 0.20, 0.22, 0.20, 0.46, 0.44, 0.25),
+    }
+    base = presets.get(person_id)
+    if base is None:
+        # Deterministic hash-derived appearance vector for any arbitrary person_id
+        h = sum((i + 1) * ord(ch) for i, ch in enumerate(f"{person_id}:{variant}"))
+        rng = np.random.default_rng(h % (2**31 - 1))
+        vec = rng.uniform(0.1, 0.9, size=(APPEARANCE_DIM,)).astype(np.float32)
+    else:
+        vec = np.asarray(base, dtype=np.float32)
+        if variant != 0:
+            rng = np.random.default_rng((abs(variant) * 9973 + 17) % (2**31 - 1))
+            vec = np.clip(vec + rng.normal(0.0, 0.04, size=(APPEARANCE_DIM,)).astype(np.float32), 0.02, 1.0)
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-6:
+        vec = vec / norm
+    return tuple(float(v) for v in vec)
+
+
+def make_lookalike_appearance(reference_sig: tuple[float, ...], noise_scale: float = 0.045, seed: int = 7) -> tuple[float, ...]:
+    """Create a near-identical outfit/build appearance signature (cos_sim ~ 0.96..0.99) for lookalike tests."""
+    ref = np.asarray(reference_sig, dtype=np.float32)
+    rng = np.random.default_rng(seed)
+    vec = np.clip(ref + rng.normal(0.0, noise_scale, size=ref.shape).astype(np.float32), 0.01, 1.0)
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-6:
+        vec = vec / norm
+    return tuple(float(v) for v in vec)
+
+
+def appearance_cosine_similarity(
+    sig_a: tuple[float, ...] | np.ndarray | None,
+    sig_b: tuple[float, ...] | np.ndarray | None,
+) -> float:
+    """Cosine similarity in [-1, 1] between two appearance signatures (returns 0.0 if missing/mismatched)."""
+    if sig_a is None or sig_b is None:
+        return 0.0
+    a = np.asarray(sig_a, dtype=np.float32).reshape(-1)
+    b = np.asarray(sig_b, dtype=np.float32).reshape(-1)
+    if a.size == 0 or a.size != b.size:
+        return 0.0
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na < 1e-6 or nb < 1e-6:
+        return 0.0
+    return float(np.dot(a, b) / (na * nb))
 
 
 def classify_utterance_sentiment(text: str) -> float:

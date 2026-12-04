@@ -200,7 +200,7 @@ def run_gazebo_storm_training(
         else None
     )
     td_pi_opt = (
-        torch.optim.AdamW(tdmpc2.policy_prior.parameters(), lr=tdmpc2_cfg.lr)
+        torch.optim.AdamW(tdmpc2.policy_parameters(), lr=tdmpc2_cfg.lr)
         if (tdmpc2 is not None and tdmpc2_cfg is not None)
         else None
     )
@@ -232,6 +232,8 @@ def run_gazebo_storm_training(
         "moving_owner_wm",
         "face_id_and_flee",
         "social_bonding",
+        "lookalike_mismatch",
+        "name_call_seek",
     )
 
     def _ep_options(idx: int) -> dict[str, object] | None:
@@ -292,6 +294,7 @@ def run_gazebo_storm_training(
                     deterministic=eval_only,
                     future_horizon=3,
                     mppi_weight=mppi_w,
+                    sim_time=float(getattr(env, "sim_time", step * 0.1)),
                 )
                 action = step_out.action
                 online_surprise = step_out.online_surprise
@@ -303,6 +306,8 @@ def run_gazebo_storm_training(
 
             # Feed online STORM surprise + predicted elder position/path into environment's belief tracker
             env.update_world_model_prediction(online_surprise, decoded_now, future_decoded_seq=future_decoded)
+            if step_out.expressive_motion is not None and hasattr(env, "set_expressive_motion"):
+                env.set_expressive_motion(step_out.expressive_motion)
 
             if (not eval_only) and step < seq_len and resume_path is None:
                 action = env.action_space.sample()
@@ -386,10 +391,12 @@ def run_gazebo_storm_training(
                         _, storm_cont_anchor, _ = ac.forward_actor(feat_td)
                     td_pi_opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                        td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(z_td_seq, storm_cont_prior=storm_cont_anchor)
+                        td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(
+                            z_td_seq, storm_cont_prior=storm_cont_anchor, states=st_td
+                        )
                     scaler.scale(td_pi_loss).backward()
                     scaler.unscale_(td_pi_opt)
-                    torch.nn.utils.clip_grad_norm_(tdmpc2.policy_prior.parameters(), 20.0)
+                    torch.nn.utils.clip_grad_norm_(tdmpc2.policy_parameters(), 20.0)
                     scaler.step(td_pi_opt)
                     scaler.update()
                     tdmpc2.update_target_q()
@@ -485,6 +492,7 @@ def run_gazebo_storm_training(
                     "false_fall": 0, "visible": 0, "wm_follow": 0, "caution_sum": 0.0,
                 }
                 obs, _ = env.reset(seed=seed + ep_idx, options=_ep_options(ep_idx))
+                hybrid.reset_episode(seed=seed + ep_idx)
                 prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
                 token_history.zero_()
                 prev_prior_logits.zero_()
@@ -533,6 +541,8 @@ def main() -> int:
             "moving_owner_wm",
             "face_id_and_flee",
             "social_bonding",
+            "lookalike_mismatch",
+            "name_call_seek",
             "stress_all",
         ),
         default="auto",

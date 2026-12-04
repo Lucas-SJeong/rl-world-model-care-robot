@@ -327,6 +327,66 @@ class SafetyShield:
                 motion_style = "eager"
                 speed_scale = max(speed_scale, 0.86)
 
+        # Lookalike mistaken-identity reaction correction:
+        # If Mobi approached thinking it was a known person from appearance, and face check proved otherwise!
+        if cam.identity_mismatch and self._panic_mode == "none":
+            trigger_kanana = False
+            if intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING):
+                intent = (
+                    HighLevelIntent.SEEK_COVER_OR_COWER
+                    if caution >= 0.72
+                    else HighLevelIntent.KEEP_DISTANCE_OBSERVE
+                )
+            stop_wheels = False
+            target_dist_m = max(target_dist_m, 1.85)
+            speed_scale = float(np.clip(speed_scale, 0.42, 0.68))
+            motion_style = "hesitant" if caution >= 0.50 else "cautious"
+            mood, intensity = "worried", max(intensity, 0.72)
+            face = "surprised" if caution >= 0.55 else "confused"
+            gesture = "flinch"
+            gaze = "follow"
+            overrides.append("IDENTITY_MISMATCH_CORRECTION")
+        elif agg.is_name_call_active(now_t) and self._panic_mode == "none" and not loud_active:
+            # Organic relationship-conditioned response to hearing Mobi's name ("모비야")!
+            if not cam.person_detected:
+                # Orient neck toward acoustic DOA bearing while searching for caller
+                call_step = float(
+                    np.clip(
+                        mic.name_call_bearing_rad - emo.neck_yaw_rad,
+                        -self.NECK_MAX_SLEW_RAD,
+                        self.NECK_MAX_SLEW_RAD,
+                    )
+                )
+                desired_yaw = emo.neck_yaw_rad + call_step
+                gaze = "search"
+                motion_style = "calm"
+                speed_scale = max(speed_scale, 0.70)
+            elif (not is_stranger) and emo.intimacy >= 0.65:
+                # High-intimacy owner/family calling -> warm eager approach (preserve richer touch expressions like 'love'!)
+                motion_style = "eager"
+                speed_scale = max(speed_scale, 0.84)
+                target_dist_m = min(target_dist_m, 0.88)
+                mood, intensity = "excited", max(intensity, 0.78)
+                if face in ("neutral", "confused"):
+                    face = "excited" if emo.intimacy >= 0.75 else "happy"
+                gaze = "follow"
+            elif (not is_stranger) and emo.intimacy >= 0.35:
+                # Moderate-intimacy acquaintance -> polite calm response at respectful distance
+                motion_style = "calm"
+                speed_scale = float(np.clip(speed_scale, 0.52, 0.72))
+                target_dist_m = float(np.clip(target_dist_m, 1.20, 1.55))
+                gaze = "follow"
+            else:
+                # Low-intimacy / unverified / stranger calling -> cautious verification, do NOT rush close!
+                if intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING):
+                    intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
+                trigger_kanana = False
+                target_dist_m = max(target_dist_m, 1.85)
+                motion_style = "hesitant" if caution >= 0.50 else "cautious"
+                speed_scale = min(speed_scale, 0.55)
+                face = "confused" if caution < 0.55 else "worried"
+                gaze = "follow"
+
         # Priority 0: STM32 MPU-6050 lift or excessive tilt
         is_body_hazard = (
             stm32.is_lifted

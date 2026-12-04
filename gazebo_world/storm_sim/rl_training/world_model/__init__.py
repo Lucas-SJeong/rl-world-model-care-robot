@@ -1,5 +1,14 @@
 """World model architectures (STORM v2, TD-MPC2, and Hybrid STORM+TD-MPC2) for Mobi."""
 
+from rl_training.world_model.expressive_motion import (
+    EXPRESSIVE_MOTOR_DIM,
+    ExpressiveMotionOutput,
+    ExpressiveStyleScheduler,
+    StyleConditionedExpressivePolicy,
+    classify_emotion_regime_tensor,
+    decode_expressive_motor,
+    verify_emotion_non_overlap,
+)
 from rl_training.world_model.hybrid import (
     HybridStepOutput,
     HybridStormTDMPC2,
@@ -22,6 +31,9 @@ from rl_training.world_model.tdmpc2 import (
 )
 
 __all__ = [
+    "EXPRESSIVE_MOTOR_DIM",
+    "ExpressiveMotionOutput",
+    "ExpressiveStyleScheduler",
     "HybridStepOutput",
     "HybridStormTDMPC2",
     "SafeMPPIPlanner",
@@ -29,11 +41,15 @@ __all__ = [
     "StormConfig",
     "StormDeployPolicy",
     "StormWorldModel",
+    "StyleConditionedExpressivePolicy",
     "TDMPC2Config",
     "TDMPC2WorldModel",
     "build_tdmpc2_config",
+    "classify_emotion_regime_tensor",
     "compute_physical_safety_cost",
+    "decode_expressive_motor",
     "extract_intent_onehot",
     "load_storm_checkpoint",
     "load_tdmpc2_checkpoint",
+    "verify_emotion_non_overlap",
 ]

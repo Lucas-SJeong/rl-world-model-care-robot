@@ -23,6 +23,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rl_training.common.schema import CONT_ACTION_DIM, STATE_DIM
+from rl_training.world_model.expressive_motion import (
+    ExpressiveMotionOutput,
+    ExpressiveStyleScheduler,
+    StyleConditionedExpressivePolicy,
+    classify_emotion_regime_tensor,
+    decode_expressive_motor,
+    emotion_regime_name,
+)
 from rl_training.world_model.storm import symexp, symlog, twohot_ce_loss, twohot_decode
 
 
@@ -67,6 +75,7 @@ class TDMPC2Config:
     prior_anchor_coef: float = 0.25
     target_tau: float = 0.01
     action_smooth_weight: float = 0.05
+    expressive_coef: float = 0.40  # Weight for Style-Conditioned 6-DOF expressive RL loss inside TD-MPC2
     mppi_blend: float = 0.80  # Blend factor between STORM prior (0.0) and TD-MPC2 Safe-MPPI (1.0)
 
     @classmethod
@@ -165,6 +174,11 @@ class TDMPC2WorldModel(nn.Module):
             nn.Mish(),
             nn.Linear(cfg.mlp_dim, cfg.action_dim),
         )
+        # RL-trained style-conditioned multi-modal non-overlapping 6-DOF expressive motion policy
+        self.expressive_policy = StyleConditionedExpressivePolicy(
+            latent_dim=cfg.latent_dim,
+            mlp_dim=max(128, cfg.mlp_dim // 2),
+        )
 
         bins = torch.linspace(cfg.twohot_low, cfg.twohot_high, cfg.num_twohot_bins)
         self.register_buffer("twohot_bins", bins, persistent=False)
@@ -209,11 +223,59 @@ class TDMPC2WorldModel(nn.Module):
         return torch.tanh(self.policy_prior(z))
 
     def model_parameters(self) -> list[nn.Parameter]:
-        """World-model + twin-Q parameters (excludes policy_prior & frozen target_q)."""
+        """World-model + twin-Q parameters (excludes policy_prior, expressive_policy & frozen target_q)."""
         params: list[nn.Parameter] = []
         for mod in (self.encoder, self.dynamics, self.reward_head, self.cost_head, self.q1, self.q2):
             params.extend(mod.parameters())
         return params
+
+    def policy_parameters(self) -> list[nn.Parameter]:
+        """Continuous policy_prior + style-conditioned 6-DOF expressive_policy parameters."""
+        params: list[nn.Parameter] = []
+        for mod in (self.policy_prior, self.expressive_policy):
+            params.extend(mod.parameters())
+        return params
+
+    @torch.no_grad()
+    def sample_expressive_motion(
+        self,
+        state: torch.Tensor,
+        intent: torch.Tensor | None,
+        scheduler: ExpressiveStyleScheduler,
+        now_sec: float,
+        expressiveness: float = 0.75,
+        tremble_intensity: float = 0.0,
+    ) -> ExpressiveMotionOutput:
+        """Evaluate TD-MPC2's RL-trained non-overlapping multi-modal 6-DOF expressive policy."""
+        if state.ndim == 1:
+            state = state.unsqueeze(0)
+        if intent is not None and intent.ndim == 1:
+            intent = intent.unsqueeze(0)
+        z = self.encode(state, intent)
+        emo_id_t = classify_emotion_regime_tensor(state)
+        emo_id = int(emo_id_t[0].item())
+        style_id, style_noise_np, phase_rad = scheduler.select(emo_id, now_sec)
+        style_t = torch.tensor([style_id], device=state.device, dtype=torch.long)
+        phase_t = torch.tensor([[phase_rad]], device=state.device, dtype=state.dtype)
+        noise_t = torch.tensor(style_noise_np, device=state.device, dtype=state.dtype).unsqueeze(0)
+        raw_motor = self.expressive_policy(z, emo_id_t, style_t, phase_t, noise_t).squeeze(0).cpu().numpy()
+        smooth_m = scheduler.smooth_motor(raw_motor)
+        arm_pose, neck_yaw_mod, neck_pitch_mod, body_sway = decode_expressive_motor(
+            smooth_m,
+            expressiveness=expressiveness,
+            tremble_intensity=tremble_intensity,
+            sim_time=now_sec,
+        )
+        return ExpressiveMotionOutput(
+            emotion_regime_id=emo_id,
+            emotion_regime=emotion_regime_name(emo_id),
+            style_id=style_id,
+            motor_norm=smooth_m,
+            arm_pose_rad=arm_pose,
+            neck_yaw_mod_rad=neck_yaw_mod,
+            neck_pitch_mod_rad=neck_pitch_mod,
+            body_sway_rps=body_sway,
+        )
 
     def compute_model_loss(
         self,
@@ -304,14 +366,17 @@ class TDMPC2WorldModel(nn.Module):
         self,
         z_seq: torch.Tensor,
         storm_cont_prior: torch.Tensor | None = None,
+        states: torch.Tensor | None = None,
+        safety_costs: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Train TD-MPC2 policy prior `pi(z)` to maximize Safe-Q while staying harmonized with STORM."""
-        # Freeze Q & cost heads cleanly so policy gradients ONLY update policy_prior
+        """Train TD-MPC2 policy prior `pi(z)` + style-conditioned 6-DOF `expressive_policy`."""
+        # Freeze Q & cost heads cleanly so policy gradients ONLY update policy_prior + expressive_policy
         frozen_mods = (self.q1, self.q2, self.cost_head)
         req_states = [[p.requires_grad for p in m.parameters()] for m in frozen_mods]
         for m in frozen_mods:
             for p in m.parameters():
                 p.requires_grad_(False)
+        expr_metrics: dict[str, float] = {}
         try:
             a_pi = self.pi(z_seq)  # (B, H, A)
             za = torch.cat([z_seq, a_pi], dim=-1)
@@ -327,15 +392,25 @@ class TDMPC2WorldModel(nn.Module):
             if storm_cont_prior is not None and self.cfg.prior_anchor_coef > 0.0:
                 anchor_loss = F.mse_loss(a_pi, storm_cont_prior.detach().to(dtype=a_pi.dtype))
                 pi_loss = pi_loss + float(self.cfg.prior_anchor_coef) * anchor_loss
+            if states is not None and float(self.cfg.expressive_coef) > 0.0:
+                h_steps = z_seq.shape[1]
+                st_slice = states[:, :h_steps]
+                sc_slice = safety_costs[:, :h_steps] if safety_costs is not None else cost_pred.detach()
+                expr_loss, expr_metrics = self.expressive_policy.compute_loss(
+                    z_seq, st_slice, safety_cost=sc_slice
+                )
+                pi_loss = pi_loss + float(self.cfg.expressive_coef) * expr_loss
         finally:
             for m, reqs in zip(frozen_mods, req_states):
                 for p, req in zip(m.parameters(), reqs):
                     p.requires_grad_(req)
 
-        return pi_loss, {
+        out_metrics = {
             "loss/tdmpc2_pi": float(pi_loss.detach().item()),
             "loss/tdmpc2_anchor": float(anchor_loss.detach().item()),
+            **expr_metrics,
         }
+        return pi_loss, out_metrics
 
 
 class SafeMPPIPlanner:

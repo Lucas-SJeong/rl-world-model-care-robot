@@ -20,7 +20,8 @@ set -euo pipefail
 #   --world NAME      월드 선택: plan_home (기본 15m 아파트) | unseen_studio (미학습 12x10m OOD 스튜디오)
 #   --scenario NAME   일반화/과적합 검증 시나리오:
 #                     auto | unseen_fall_behind_wall | stranger_crowd | loud_bang_startle |
-#                     novel_with_family | moving_owner_wm | face_id_and_flee | social_bonding | stress_all
+#                     novel_with_family | moving_owner_wm | face_id_and_flee | social_bonding |
+#                     lookalike_mismatch | name_call_seek | stress_all
 #   --venv PATH       Python 가상환경 경로 (기본: $MOBI_VENV 또는 ~/mobi_wsl_venv)
 #   --headless        GUI 및 카메라 창 없이 헤드리스 실행
 #   --no-camera       정면 카메라 뷰어 창만 끄고 Gazebo만 실행
@@ -72,7 +73,7 @@ done
 
 if [[ -z "${WORLD_NAME}" ]]; then
     case "${SCENARIO}" in
-        unseen_fall_behind_wall|novel_with_family|moving_owner_wm|face_id_and_flee|social_bonding|stress_all)
+        unseen_fall_behind_wall|novel_with_family|moving_owner_wm|face_id_and_flee|social_bonding|lookalike_mismatch|name_call_seek|stress_all)
             WORLD_NAME="unseen_studio" ;;
         *)
             WORLD_NAME="plan_home" ;;

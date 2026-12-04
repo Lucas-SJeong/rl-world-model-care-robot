@@ -436,7 +436,7 @@ def train(
         else None
     )
     td_pi_opt = (
-        torch.optim.AdamW(tdmpc2.policy_prior.parameters(), lr=tdmpc2_cfg.lr)
+        torch.optim.AdamW(tdmpc2.policy_parameters(), lr=tdmpc2_cfg.lr)
         if (tdmpc2 is not None and tdmpc2_cfg is not None)
         else None
     )
@@ -502,6 +502,7 @@ def train(
                     deterministic=False,
                     future_horizon=1,
                     mppi_weight=mppi_w,
+                    sim_time=float(getattr(env, "sim_time", step * 0.1)),
                 )
                 action = step_out.action
                 online_surprise = step_out.online_surprise
@@ -510,6 +511,8 @@ def train(
                 prev_prior_logits = step_out.next_prior_logits
 
             env.update_world_model_prediction(online_surprise, decoded_now)
+            if step_out.expressive_motion is not None and hasattr(env, "set_expressive_motion"):
+                env.set_expressive_motion(step_out.expressive_motion)
 
             if step < seq_len * 2 and resume_path is None:
                 action = env.action_space.sample()
@@ -538,6 +541,7 @@ def train(
                 else:
                     pbar.set_postfix(ep=ep_count, rew=f"{ep_reward:.1f}", wm=f"{last_wm_loss:.3f}")
                 obs, _ = env.reset(seed=seed + ep_count)
+                hybrid.reset_episode(seed=seed + ep_count)
                 ep_reward = 0.0
                 prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
                 token_history.zero_()
@@ -605,10 +609,12 @@ def train(
                         _, storm_cont_anchor, _ = ac_raw.forward_actor(feat_td)
                     td_pi_opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                        td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(z_td_seq, storm_cont_prior=storm_cont_anchor)
+                        td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(
+                            z_td_seq, storm_cont_prior=storm_cont_anchor, states=st_td
+                        )
                     scaler.scale(td_pi_loss).backward()
                     scaler.unscale_(td_pi_opt)
-                    torch.nn.utils.clip_grad_norm_(tdmpc2.policy_prior.parameters(), 20.0)
+                    torch.nn.utils.clip_grad_norm_(tdmpc2.policy_parameters(), 20.0)
                     scaler.step(td_pi_opt)
                     scaler.update()
                     tdmpc2.update_target_q()

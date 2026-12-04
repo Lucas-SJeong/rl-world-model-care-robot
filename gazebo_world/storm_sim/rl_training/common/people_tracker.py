@@ -15,13 +15,18 @@ Enforces realistic robotic perception in Gazebo & 2D simulation:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 import numpy as np
 
 from rl_training.common.affective_model import PersonCue
-from rl_training.common.schema import MOBI_D435_MIN_DEPTH_M, MOBI_D435_Z_M
+from rl_training.common.schema import (
+    MOBI_D435_MIN_DEPTH_M,
+    MOBI_D435_Z_M,
+    appearance_cosine_similarity,
+    default_appearance_signature,
+)
 from rl_training.common.state_aggregator import StateAggregator
 
 
@@ -43,6 +48,7 @@ class ScenePersonTruth:
     active: bool = True
     head_height_m: float = 1.50
     torso_height_m: float = 0.90
+    appearance_sig: tuple[float, ...] | None = None  # Optional 8D normalized outfit/build Re-ID signature
 
 
 @dataclass
@@ -60,9 +66,14 @@ class TrackedPerson:
     body_in_fov: bool = True
     face_in_fov: bool = False
     face_verified: bool = False
-    identity_source: str = "unverified"  # "unverified" | "face_verified" | "wm_inferred"
+    identity_source: str = "unverified"  # "unverified" | "appearance_inferred" | "wm_inferred" | "face_verified"
     resolved_person_id: str = "unknown"
     face_match_conf: float = 0.15
+    appearance_sig: tuple[float, ...] | None = None
+    appearance_match_sim: float = 0.0
+    rejected_pids: set[str] = field(default_factory=set)
+    mismatched_from_pid: str = ""
+    mismatch_stamp: float = -100.0
     is_falling_seen: bool = False
     empty_check_sec: float = 0.0
     wm_absent_sec: float = 0.0
@@ -87,6 +98,10 @@ class PerceptionSummary:
     just_inferred_by_wm: bool
     departed_count: int
     rude_approach_detected: bool
+    just_inferred_by_appearance: bool = False
+    just_mismatched_identity: bool = False
+    mismatched_from_pid: str = ""
+    mismatch_active: bool = False
 
 
 class PerceivedPeopleTracker:
@@ -105,22 +120,111 @@ class PerceivedPeopleTracker:
     EMPTY_SPOT_DEPART_SEC = 0.50
     WM_DEPART_UNSEEN_SEC = 3.50
     MAX_UNSEEN_TIMEOUT_SEC = 18.0
+    APPEARANCE_MATCH_THRESH = 0.86
+    MISMATCH_REACT_WINDOW_SEC = 2.8
 
     def __init__(self) -> None:
         self.tracks: dict[str, TrackedPerson] = {}
+        self.appearance_memory: dict[str, np.ndarray] = {}
         self.last_wm_decoded: np.ndarray | None = None
         self.last_wm_surprise: float = 0.5
         self.last_wm_stamp: float = -100.0
         self.last_wm_world_xy: tuple[float, float] | None = None
         self.last_verified_identity: tuple[str, float, float, float] | None = None  # (pid, x, y, stamp)
+        self.last_mismatch_stamp: float = -100.0
+        self.last_mismatch_from_pid: str = ""
 
-    def reset(self) -> None:
+    def reset(self, clear_appearance_memory: bool = True) -> None:
         self.tracks.clear()
+        if clear_appearance_memory:
+            self.appearance_memory.clear()
         self.last_wm_decoded = None
         self.last_wm_surprise = 0.5
         self.last_wm_stamp = -100.0
         self.last_wm_world_xy = None
         self.last_verified_identity = None
+        self.last_mismatch_stamp = -100.0
+        self.last_mismatch_from_pid = ""
+
+    def register_appearance(
+        self,
+        person_id: str,
+        appearance_sig: tuple[float, ...] | np.ndarray | None,
+        alpha: float = 0.35,
+    ) -> None:
+        """Store or EMA-update a verified person's outfit/build appearance signature."""
+        if not person_id or person_id == "unknown" or appearance_sig is None:
+            return
+        vec = np.asarray(appearance_sig, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if vec.size == 0 or norm < 1e-6:
+            return
+        vec = vec / norm
+        prev = self.appearance_memory.get(person_id)
+        if prev is None or prev.shape != vec.shape:
+            self.appearance_memory[person_id] = vec.copy()
+        else:
+            blended = (1.0 - alpha) * prev + alpha * vec
+            bn = float(np.linalg.norm(blended))
+            self.appearance_memory[person_id] = (blended / bn) if bn > 1e-6 else vec.copy()
+
+    def _try_appearance_recognition(
+        self,
+        track: TrackedPerson,
+        appearance_sig: tuple[float, ...] | None,
+        aggregator: StateAggregator,
+    ) -> bool:
+        """Tentatively recognize a person from outfit/build appearance when face isn't visible yet."""
+        if track.face_verified or appearance_sig is None:
+            return False
+        best_pid = ""
+        best_sim = -1.0
+        # Merge local appearance memory + aggregator's persistent person appearance memory
+        candidates: dict[str, np.ndarray] = dict(self.appearance_memory)
+        agg_app = getattr(aggregator, "appearance_memory", None)
+        if isinstance(agg_app, dict):
+            for pid, sig in agg_app.items():
+                if pid not in candidates and sig is not None:
+                    candidates[pid] = np.asarray(sig, dtype=np.float32)
+
+        for pid, mem_sig in candidates.items():
+            if not pid or pid == "unknown" or pid in track.rejected_pids:
+                continue
+            sim = appearance_cosine_similarity(appearance_sig, mem_sig)
+            if sim > best_sim:
+                best_sim = sim
+                best_pid = pid
+
+        if best_pid and best_sim >= self.APPEARANCE_MATCH_THRESH:
+            track.resolved_person_id = best_pid
+            track.identity_source = "appearance_inferred"
+            track.appearance_match_sim = float(best_sim)
+            track.face_match_conf = float(np.clip(0.55 + 0.23 * best_sim, 0.55, 0.78))
+            return True
+        return False
+
+    def find_known_person_along_bearing(
+        self,
+        robot_x: float,
+        robot_y: float,
+        world_bearing_rad: float,
+        max_angle_err_rad: float = 0.65,
+    ) -> tuple[str, float, float] | None:
+        """Return (person_id, x, y) of the tracked person best aligned with an acoustic DOA ray."""
+        best: tuple[str, float, float] | None = None
+        best_err = max_angle_err_rad
+        for tr in self.tracks.values():
+            ang = math.atan2(tr.y - robot_y, tr.x - robot_x)
+            err = abs(_wrap_angle(ang - world_bearing_rad))
+            if err <= best_err:
+                best_err = err
+                best = (tr.resolved_person_id, tr.x, tr.y)
+        if best is None and self.last_verified_identity is not None:
+            pid, px, py, _t = self.last_verified_identity
+            ang = math.atan2(py - robot_y, px - robot_x)
+            if abs(_wrap_angle(ang - world_bearing_rad)) <= max_angle_err_rad:
+                best = (pid, px, py)
+        return best
 
     def update_world_model(
         self,
@@ -236,6 +340,9 @@ class PerceivedPeopleTracker:
 
         just_verified_face = False
         just_inferred_by_wm = False
+        just_inferred_by_appearance = False
+        just_mismatched_identity = False
+        mismatched_from_pid = ""
         rude_approach_detected = False
         seen_slots: set[str] = set()
 
@@ -315,24 +422,54 @@ class PerceivedPeopleTracker:
             tr.is_falling_seen = sp.is_falling
             tr.empty_check_sec = 0.0
             tr.wm_absent_sec = 0.0
+            sp_sig = sp.appearance_sig if sp.appearance_sig is not None else default_appearance_signature(
+                sp.true_person_id if (not sp.is_stranger and sp.true_person_id != "unknown") else f"stranger_{sp.slot_key}"
+            )
+            tr.appearance_sig = sp_sig
 
-            # Identity resolution: (1) Direct face verification, OR (2) WM prediction inference!
+            # Identity resolution: (1) Direct face verification (with lookalike mismatch check!),
+            # (2) Appearance Re-ID continuous recognition, OR (3) WM prediction inference!
             if face_visible or (allow_initial_body_face_hint and dist <= 2.4 and abs(yaw_err) <= 0.25):
                 was_verified = tr.face_verified
+                prev_source = tr.identity_source
+                prev_pid = tr.resolved_person_id
+                actual_pid = "unknown" if (sp.is_stranger or sp.true_person_id == "unknown") else sp.true_person_id
+
+                # Detect lookalike / mistaken-identity mismatch when tentative assumption clashes with verified face!
+                if (
+                    prev_source in ("appearance_inferred", "wm_inferred")
+                    and prev_pid != "unknown"
+                    and actual_pid != prev_pid
+                ):
+                    just_mismatched_identity = True
+                    mismatched_from_pid = prev_pid
+                    tr.rejected_pids.add(prev_pid)
+                    tr.mismatched_from_pid = prev_pid
+                    tr.mismatch_stamp = now_sec
+                    self.last_mismatch_stamp = now_sec
+                    self.last_mismatch_from_pid = prev_pid
+
                 tr.face_verified = True
                 tr.identity_source = "face_verified"
-                if sp.is_stranger or sp.true_person_id == "unknown":
+                if actual_pid == "unknown":
                     tr.resolved_person_id = "unknown"
                     tr.face_match_conf = 0.20
                 else:
-                    tr.resolved_person_id = sp.true_person_id
+                    tr.resolved_person_id = actual_pid
                     tr.face_match_conf = 0.92
-                    self.last_verified_identity = (sp.true_person_id, sp.x, sp.y, now_sec)
+                    self.last_verified_identity = (actual_pid, sp.x, sp.y, now_sec)
+                    # Learn/update appearance signature ONLY after genuine face verification!
+                    self.register_appearance(actual_pid, sp_sig)
+                    if hasattr(aggregator, "register_person_appearance"):
+                        aggregator.register_person_appearance(actual_pid, sp_sig)
                 if not was_verified:
                     just_verified_face = True
             elif tr.identity_source == "unverified":
+                # Priority: (2a) Fresh STORM WM expectation first, (2b) Appearance Re-ID continuous tracking!
                 if self._try_wm_identity_inference(tr, now_sec, aggregator):
                     just_inferred_by_wm = True
+                elif self._try_appearance_recognition(tr, sp_sig, aggregator):
+                    just_inferred_by_appearance = True
 
             # Detect overly intrusive / rude rapid approach into personal space (< 0.72m)
             if tr.closing_speed_mps >= 0.48 and dist <= 0.78 and not sp.is_falling:
@@ -394,6 +531,7 @@ class PerceivedPeopleTracker:
         elif self.tracks:
             primary = max(self.tracks.values(), key=lambda t: t.last_seen_t)
 
+        mismatch_active = bool(0.0 <= (now_sec - self.last_mismatch_stamp) <= self.MISMATCH_REACT_WINDOW_SEC)
         if primary is not None:
             z_head_p = 0.24 if primary.is_falling_seen else 1.50
             p_dist, p_face_yaw_err, p_face_pitch_err, p_desired_pitch = self._compute_frustum_angles(
@@ -414,6 +552,10 @@ class PerceivedPeopleTracker:
                 just_inferred_by_wm=just_inferred_by_wm,
                 departed_count=len(departed_keys),
                 rude_approach_detected=rude_approach_detected,
+                just_inferred_by_appearance=just_inferred_by_appearance,
+                just_mismatched_identity=just_mismatched_identity,
+                mismatched_from_pid=mismatched_from_pid or (self.last_mismatch_from_pid if mismatch_active else ""),
+                mismatch_active=mismatch_active,
             )
 
         return PerceptionSummary(
@@ -430,6 +572,10 @@ class PerceivedPeopleTracker:
             just_inferred_by_wm=False,
             departed_count=len(departed_keys),
             rude_approach_detected=False,
+            just_inferred_by_appearance=False,
+            just_mismatched_identity=just_mismatched_identity,
+            mismatched_from_pid=mismatched_from_pid or (self.last_mismatch_from_pid if mismatch_active else ""),
+            mismatch_active=mismatch_active,
         )
 
     def build_social_cues(
@@ -442,8 +588,11 @@ class PerceivedPeopleTracker:
     ) -> list[PersonCue]:
         """Build continuous PersonCues STRICTLY from visually perceived tracks (NO unseen oracle!).
 
-        Unverified people (face not checked & not inferred by WM) are treated as wary/unknown
-        so the robot never prematurely drops caution before verifying identity!
+        - `face_verified` / `wm_inferred` known people use their stored relationship memory.
+        - `appearance_inferred` tentatively uses the matched person's memory (slightly discounted)
+          so Mobi smoothly tracks known people from behind, yet immediately flips to wary stranger
+          if subsequent face verification reveals a lookalike mismatch!
+        - `unverified` people stay wary/unknown until identity is resolved.
         """
         cues: list[PersonCue] = []
         for tr in self.tracks.values():
@@ -451,8 +600,13 @@ class PerceivedPeopleTracker:
             if tr.identity_source in ("face_verified", "wm_inferred") and tr.resolved_person_id != "unknown":
                 intimacy, fam = aggregator.get_person_memory(tr.resolved_person_id, face_match_conf=tr.face_match_conf)
                 is_stranger = False
+            elif tr.identity_source == "appearance_inferred" and tr.resolved_person_id != "unknown":
+                intimacy, fam = aggregator.get_person_memory(tr.resolved_person_id, face_match_conf=tr.face_match_conf)
+                intimacy *= 0.92
+                fam *= 0.88
+                is_stranger = False
             elif tr.identity_source == "unverified":
-                # Unidentified person: keep cautious until face is checked or WM infers identity!
+                # Unidentified person: keep cautious until face is checked or appearance/WM infers identity!
                 intimacy, fam = min(0.20, fallback_intimacy), 0.0
                 is_stranger = True
             else:

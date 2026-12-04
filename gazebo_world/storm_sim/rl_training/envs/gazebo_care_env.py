@@ -69,6 +69,8 @@ from rl_training.common.schema import (
     classify_social_feedback,
     compute_penguin_arm_pose,
     decode_raw_action,
+    default_appearance_signature,
+    make_lookalike_appearance,
 )
 from rl_training.common.state_aggregator import StateAggregator
 
@@ -155,6 +157,8 @@ STRESS_SCENARIOS = (
     "moving_owner_wm",
     "face_id_and_flee",
     "social_bonding",
+    "lookalike_mismatch",
+    "name_call_seek",
 )
 
 ALL_PERSONAS = (
@@ -993,6 +997,59 @@ class GazeboCareEnv(gym.Env):
         self._last_replan_step = -100
         self._last_belief_source = "none"
         self._lidar_stop_ticks = 0
+        self.lookalike_of_pid: str = ""
+        self.person_appearance_sig: tuple[float, ...] | None = None
+        self.name_call_trigger_step: int = -1
+        self.identity_mismatch_count: int = 0
+        self._pending_expressive_motion: Any = None
+        self._last_expressive_regime: str = "calm"
+        self._last_expressive_style: int = 0
+
+    def set_expressive_motion(self, expr_out: Any) -> None:
+        """Accept latest TD-MPC2 Style-Conditioned 6-DOF expressive motion output for next tick."""
+        self._pending_expressive_motion = expr_out
+        if expr_out is not None:
+            self._last_expressive_regime = str(getattr(expr_out, "emotion_regime", "calm"))
+            self._last_expressive_style = int(getattr(expr_out, "style_id", 0))
+
+    def trigger_name_call(
+        self,
+        text: str = "모비야!",
+        bearing_rad: float | None = None,
+        caller_hint_id: str = "unknown",
+    ) -> tuple[float, float]:
+        """Trigger a directional name-call ("모비야") with realistic XVF3800 DOA noise & doorway pathing."""
+        telem = self.backend.get_telemetry()
+        ex_c, ey_c = self._elder_torso_xy(telem)
+        if bearing_rad is None:
+            true_b = self._wrap_angle(
+                math.atan2(ey_c - telem.robot_y, ex_c - telem.robot_x) - telem.robot_yaw
+            )
+            bearing_rad = self._wrap_angle(true_b + float(self.np_random.normal(0.0, 0.13)))
+        self.aggregator.record_name_call(
+            now_sec=self.sim_time,
+            bearing_rad=float(bearing_rad),
+            text=text,
+            caller_hint_id=caller_hint_id,
+        )
+        known_hint = self.people_tracker.find_known_person_along_bearing(
+            telem.robot_x, telem.robot_y, telem.robot_yaw + float(bearing_rad)
+        )
+        bx, by = self.belief.update_from_name_call(
+            telem.robot_x,
+            telem.robot_y,
+            telem.robot_yaw,
+            float(bearing_rad),
+            self.sim_time,
+            planner=self.planner,
+            known_person_hint_xy=known_hint,
+        )
+        if self.is_plan_home:
+            self._plan_doorway_path(telem.robot_x, telem.robot_y, bx, by, for_fall=False)
+            self._last_replan_step = self.step_count
+            if self.activity_phase == "explore":
+                self.activity_phase = "return_to_owner"
+        return bx, by
 
     def update_world_model_prediction(
         self,
@@ -1569,6 +1626,15 @@ class GazeboCareEnv(gym.Env):
             eff_opts.setdefault("persona", "stranger_visit")
             eff_opts.setdefault("is_stranger", False)
             eff_opts.setdefault("num_people", 1)
+        elif scenario == "lookalike_mismatch":
+            eff_opts.setdefault("persona", "stranger_visit")
+            eff_opts.setdefault("is_stranger", True)
+            eff_opts.setdefault("num_people", 1)
+            eff_opts.setdefault("lookalike_of", "elder_01")
+        elif scenario == "name_call_seek":
+            eff_opts.setdefault("persona", "normal_chat")
+            eff_opts.setdefault("name_call", True)
+            eff_opts.setdefault("name_call_step", 6)
 
         # Select scenario persona
         req_persona = eff_opts.get("persona")
@@ -1742,6 +1808,30 @@ class GazeboCareEnv(gym.Env):
         else:
             self.loud_sound_trigger_step = -1
 
+        self.lookalike_of_pid = str(eff_opts.get("lookalike_of", "") or "")
+        if self.lookalike_of_pid:
+            ref_sig = default_appearance_signature(self.lookalike_of_pid)
+            self.person_appearance_sig = make_lookalike_appearance(
+                ref_sig, seed=int(self.np_random.integers(1, 9999))
+            )
+            # Face away from robot initially so Mobi recognizes lookalike appearance BEFORE seeing the face!
+            self.elder_yaw = math.atan2(self.elder_y - ry, self.elder_x - rx)
+            self.backend.set_entity_pose(
+                self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw
+            )
+        else:
+            self.person_appearance_sig = default_appearance_signature(
+                self.person_id_label if not self.is_stranger_episode else "stranger_a"
+            )
+        if eff_opts.get("name_call") is True:
+            self.name_call_trigger_step = int(eff_opts.get("name_call_step", 6))
+        else:
+            self.name_call_trigger_step = -1
+        self.identity_mismatch_count = 0
+        self._pending_expressive_motion = None
+        self._last_expressive_regime = "calm"
+        self._last_expressive_style = 0
+
         self.elder_fall_hold = 0.0
         self.fall_verified = False
         self.fall_confirmed_active = False
@@ -1763,6 +1853,10 @@ class GazeboCareEnv(gym.Env):
 
         # Persist spatial & per-person relationship memory across continuous episodes!
         self.aggregator.reset(now_sec=0.0, clear_memory=(not use_continuous or first_live_start))
+        if self.lookalike_of_pid:
+            ref_sig = default_appearance_signature(self.lookalike_of_pid)
+            self.people_tracker.register_appearance(self.lookalike_of_pid, ref_sig)
+            self.aggregator.register_person_appearance(self.lookalike_of_pid, ref_sig)
         if "elder_01" not in self.aggregator.person_memory:
             self.aggregator.person_memory["elder_01"] = {
                 "intimacy": 0.78,
@@ -2010,14 +2104,35 @@ class GazeboCareEnv(gym.Env):
         shiver_yaw = (
             float(0.11 * tremble_now * math.sin(self.sim_time * 24.0)) if tremble_now >= 0.20 else 0.0
         )
-        self.backend.send_neck_yaw(float(np.clip(self.neck_yaw + shiver_yaw, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)))
-        self.backend.send_neck_pitch(float(np.clip(self.neck_pitch, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)))
-        arm_pose = compute_penguin_arm_pose(
-            gesture="cover_eyes" if cover_eyes_now else cmd.robot_gesture,
-            expressiveness=cmd.expressiveness_gain,
-            tremble_intensity=tremble_now,
-            sim_time=self.sim_time,
-            lin_vel=telem.lin_vel,
+        expr_out = self._pending_expressive_motion
+        expr_neck_yaw_mod = 0.0
+        expr_neck_pitch_mod = 0.0
+        expr_body_sway = 0.0
+        use_td_expr = (
+            expr_out is not None
+            and not (self.fall_confirmed_active and self.elder_falling)
+            and "STM32_LIFT_OR_TILT" not in cmd.override_reason
+        )
+        if use_td_expr:
+            arm_pose = tuple(float(v) for v in expr_out.arm_pose_rad)
+            # Blend subtle expressive head modulation only when not strictly locking on a face/fall
+            if not self.last_person_visible or self.aggregator.camera.face_match_conf >= 0.45:
+                expr_neck_yaw_mod = 0.45 * float(expr_out.neck_yaw_mod_rad)
+                expr_neck_pitch_mod = 0.45 * float(expr_out.neck_pitch_mod_rad)
+            expr_body_sway = float(expr_out.body_sway_rps)
+        else:
+            arm_pose = compute_penguin_arm_pose(
+                gesture="cover_eyes" if cover_eyes_now else cmd.robot_gesture,
+                expressiveness=cmd.expressiveness_gain,
+                tremble_intensity=tremble_now,
+                sim_time=self.sim_time,
+                lin_vel=telem.lin_vel,
+            )
+        self.backend.send_neck_yaw(
+            float(np.clip(self.neck_yaw + shiver_yaw + expr_neck_yaw_mod, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+        )
+        self.backend.send_neck_pitch(
+            float(np.clip(self.neck_pitch + expr_neck_pitch_mod, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
         )
         self._last_arm_pose = arm_pose
         self.backend.send_arm_joints(*arm_pose)
@@ -2057,6 +2172,19 @@ class GazeboCareEnv(gym.Env):
         if self.step_count == self.loud_sound_trigger_step:
             bearing = float(self.np_random.uniform(-1.0, 1.0))
             self.aggregator.record_loud_sound(self.sim_time, level=0.92, bearing_rad=bearing)
+
+        # Scheduled directional "모비야" name-call event
+        if self.step_count == self.name_call_trigger_step and self.num_people > 0:
+            self.trigger_name_call(text="모비야!")
+
+        # In lookalike_mismatch scenario, person turns to face Mobi once Mobi gets close or after brief approach
+        if self.lookalike_of_pid and (
+            self.step_count >= 16 or math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y) <= 1.85
+        ):
+            self.elder_yaw = math.atan2(telem.robot_y - self.elder_y, telem.robot_x - self.elder_x)
+            self.backend.set_entity_pose(
+                self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw
+            )
 
         # Mark current search spot if robot arrived without visual confirmation yet
         self.belief.mark_spot_searched(telem.robot_x, telem.robot_y, self.sim_time, planner=self.planner)
@@ -2587,6 +2715,10 @@ class GazeboCareEnv(gym.Env):
             lin_x = float(np.clip(lin_x, self._prev_lin_cmd - max_dv, self._prev_lin_cmd + max_dv))
             lin_x = float(np.clip(lin_x, -self.MAX_LIN_VEL, self.MAX_LIN_VEL))
             self._prev_lin_cmd = lin_x
+        # Add subtle expressive body sway from TD-MPC2 when calmly standing/greeting (never during tight escape!)
+        if use_td_expr and abs(lin_x) < 0.04 and abs(ang_z) < 0.12 and not do_lidar_escape and not cmd.stop_wheels:
+            ang_z = float(np.clip(ang_z + 0.40 * expr_body_sway, -0.45, 0.45))
+
         self.backend.send_cmd_vel(lin_x, ang_z)
 
         if self.elder_falling:
@@ -2852,6 +2984,34 @@ class GazeboCareEnv(gym.Env):
             if greeted_well:
                 reward += 0.8
 
+        # Reward organic relationship-conditioned response to "모비야" name-call & lookalike mismatch correction
+        if self.aggregator.is_name_call_active(self.sim_time) and not self.elder_falling:
+            if not self.last_person_visible:
+                call_err = abs(self._wrap_angle(self.aggregator.mic.name_call_bearing_rad - self.neck_yaw))
+                if call_err < 0.55 or belief_progress > 0.02:
+                    reward += 0.22 + float(np.clip(belief_progress * 1.6, 0.0, 0.25))
+            else:
+                if (not self.is_stranger_episode) and self.intimacy >= 0.65:
+                    if 0.65 <= elder_dist <= 1.35 and bearing_err < 0.50:
+                        reward += 0.28
+                elif (not self.is_stranger_episode) and self.intimacy >= 0.35:
+                    if 1.15 <= elder_dist <= 1.75 and bearing_err < 0.50:
+                        reward += 0.22
+                else:
+                    if elder_dist >= 1.60 and bearing_err < 0.55:
+                        reward += 0.25
+                    elif elder_dist < 1.15:
+                        reward -= 0.45
+
+        if self.aggregator.camera.identity_mismatch:
+            if elder_dist >= 1.45 and cmd.intent != HighLevelIntent.INITIATE_GREETING:
+                reward += 0.32
+            elif elder_dist < 1.15 and raw_action.intent in (
+                HighLevelIntent.APPROACH_FRONT,
+                HighLevelIntent.INITIATE_GREETING,
+            ):
+                reward -= 0.55
+
         self._prev_person_visible = self.last_person_visible
         self._prev_belief_dist = belief_dist
         self._prev_threat_dist = threat_dist_now
@@ -2905,6 +3065,7 @@ class GazeboCareEnv(gym.Env):
                     is_falling=self.elder_falling,
                     is_stranger=self.is_stranger_episode,
                     active=True,
+                    appearance_sig=self.person_appearance_sig,
                 )
             )
         if self.is_plan_home:
@@ -2956,12 +3117,24 @@ class GazeboCareEnv(gym.Env):
         visible = summary.primary_visible
         self.last_person_visible = visible
 
-        # Update dynamic intimacy/familiarity strictly from verified or WM-inferred identity (unverified stays wary!)
+        # Lookalike mistaken-identity correction impulse: surprise + caution spike immediately!
+        if summary.just_mismatched_identity:
+            self.identity_mismatch_count += 1
+            self.wm_surprise = max(self.wm_surprise, 0.92)
+            self._pending_caution_impulse += 0.45 if self.is_stranger_episode else 0.22
+            self.joy = max(0.10, self.joy - 0.18)
+
+        # Update dynamic intimacy/familiarity from verified, appearance-inferred, or WM-inferred identity
         primary = summary.primary
         if primary is not None and primary.identity_source in ("face_verified", "wm_inferred") and primary.resolved_person_id != "unknown":
             self.intimacy, self.person_familiarity = self.aggregator.get_person_memory(
                 primary.resolved_person_id, face_match_conf=primary.face_match_conf
             )
+        elif primary is not None and primary.identity_source == "appearance_inferred" and primary.resolved_person_id != "unknown":
+            p_int, p_fam = self.aggregator.get_person_memory(
+                primary.resolved_person_id, face_match_conf=primary.face_match_conf
+            )
+            self.intimacy, self.person_familiarity = p_int * 0.92, p_fam * 0.88
         elif primary is not None:
             self.intimacy, self.person_familiarity = 0.15, 0.0
 
@@ -3016,6 +3189,10 @@ class GazeboCareEnv(gym.Env):
                 torso_angle_deg=80.0 if fall_seen else 5.0,
                 fall_hold_sec=self.elder_fall_hold if fall_seen else 0.0,
                 emergency_suspected=False,
+                appearance_sig=(primary.appearance_sig if (visible and primary is not None) else None),
+                identity_source=(primary.identity_source if (visible and primary is not None) else "unverified"),
+                identity_mismatch=bool(summary.mismatch_active),
+                mismatched_from_pid=summary.mismatched_from_pid,
                 depth_grid=telem.depth_grid,
             )
         )
@@ -3062,6 +3239,10 @@ class GazeboCareEnv(gym.Env):
                 sudden_loud_sound=prev_mic.sudden_loud_sound,
                 sound_bearing_rad=prev_mic.sound_bearing_rad,
                 loud_sound_stamp=prev_mic.loud_sound_stamp,
+                name_call_active=prev_mic.name_call_active,
+                name_call_bearing_rad=prev_mic.name_call_bearing_rad,
+                name_call_stamp=prev_mic.name_call_stamp,
+                caller_hint_id=prev_mic.caller_hint_id,
             )
         )
         self.aggregator.update_emotion(
@@ -3115,6 +3296,12 @@ class GazeboCareEnv(gym.Env):
             "identity_source": id_src,
             "face_verified": bool(primary is not None and primary.face_verified),
             "resolved_person_id": primary.resolved_person_id if primary is not None else "none",
+            "identity_mismatch": bool(perc.mismatch_active if perc is not None else False),
+            "mismatched_from_pid": str(perc.mismatched_from_pid if perc is not None else ""),
+            "identity_mismatch_count": self.identity_mismatch_count,
+            "name_call_active": self.aggregator.is_name_call_active(self.sim_time),
+            "emotion_regime": self._last_expressive_regime,
+            "expression_style_id": self._last_expressive_style,
             "is_stranger": is_stranger_perceived,
             "caution": round(self.caution, 3),
             "env_familiarity": round(self.env_familiarity, 3),

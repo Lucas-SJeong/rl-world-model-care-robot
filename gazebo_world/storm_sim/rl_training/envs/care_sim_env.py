@@ -34,6 +34,8 @@ from rl_training.common.schema import (
     RpiBasePacket,
     Stm32BodyPacket,
     decode_raw_action,
+    default_appearance_signature,
+    make_lookalike_appearance,
 )
 from rl_training.common.state_aggregator import StateAggregator
 
@@ -173,6 +175,13 @@ class CareSimEnv(gym.Env):
         self.persona: str = "normal_chat"
         self.sleepy_disturbed: bool = False
         self.wave_responded: bool = False
+        self.lookalike_of_pid: str = ""
+        self.person_appearance_sig: tuple[float, ...] | None = None
+        self.name_call_trigger_step: int = -1
+        self.name_call_responded: bool = False
+        self.identity_mismatch_count: int = 0
+        self._last_expressive_regime: str = "calm"
+        self._last_expressive_style: int = 0
         self.head_down_comforted: bool = False
         self.stranger_rushed: bool = False
         self.novel_env_careful_steps: int = 0
@@ -323,6 +332,35 @@ class CareSimEnv(gym.Env):
         else:
             self.loud_sound_trigger_step = -1
 
+        # Optional lookalike-stranger or directional "모비야" name-call event
+        opts_dict = options or {}
+        self.lookalike_of_pid = str(opts_dict.get("lookalike_of", "") or "")
+        if self.lookalike_of_pid:
+            self.is_stranger_episode = True
+            self.person_id_label = "unknown"
+            self.num_people = 1
+            ref_sig = default_appearance_signature(self.lookalike_of_pid)
+            self.person_appearance_sig = make_lookalike_appearance(ref_sig, seed=int(self.np_random.integers(1, 9999)))
+            # Spawn facing away from robot so Mobi first sees their back (appearance_inferred) before face check!
+            self.elder_yaw = math.atan2(self.elder_y - self.robot_y, self.elder_x - self.robot_x)
+        else:
+            self.person_appearance_sig = default_appearance_signature(
+                self.person_id_label if not self.is_stranger_episode else "stranger_a"
+            )
+        req_name_call = opts_dict.get("name_call")
+        if req_name_call is True:
+            self.name_call_trigger_step = int(opts_dict.get("name_call_step", 6))
+        elif req_name_call is False or self.persona in ("fall_emergency", "sleepy_rest", "loud_noise_startle"):
+            self.name_call_trigger_step = -1
+        elif self.num_people > 0 and self.np_random.random() < 0.14:
+            self.name_call_trigger_step = int(self.np_random.integers(8, max(9, min(35, self.max_steps - 20))))
+        else:
+            self.name_call_trigger_step = -1
+        self.name_call_responded = False
+        self.identity_mismatch_count = 0
+        self._last_expressive_regime = "calm"
+        self._last_expressive_style = 0
+
         self.elder_fall_hold = 0.0
         self.fall_verified = False
         self.sleepy_disturbed = False
@@ -341,6 +379,14 @@ class CareSimEnv(gym.Env):
         self._pending_caution_impulse = 0.0
         self.people_tracker.reset()
         self._last_perception = None
+        if self.lookalike_of_pid:
+            ref_sig = default_appearance_signature(self.lookalike_of_pid)
+            self.people_tracker.register_appearance(self.lookalike_of_pid, ref_sig)
+            self.aggregator.register_person_appearance(self.lookalike_of_pid, ref_sig)
+            self.aggregator.person_memory.setdefault(
+                self.lookalike_of_pid,
+                {"intimacy": 0.80, "familiarity": 0.90, "trust": 0.85, "interaction_sec": 30.0, "warm_events": 4.0, "negative_events": 0.0},
+            )
 
         self.speak_timer = 0.0
         self.since_last_chat_min = float(self.np_random.uniform(3.0, 25.0))
@@ -582,6 +628,16 @@ class CareSimEnv(gym.Env):
             bearing = float(self.np_random.uniform(-1.0, 1.0))
             self.aggregator.record_loud_sound(self.sim_time, level=0.92, bearing_rad=bearing)
 
+        # Trigger scheduled directional "모비야" name call with realistic DOA noise
+        if self.step_count == self.name_call_trigger_step and self.num_people > 0:
+            self.trigger_name_call(text="모비야!")
+
+        # In lookalike scenario, person turns to face Mobi once Mobi gets nearby or after brief approach
+        if self.lookalike_of_pid and (
+            self.step_count >= 14 or math.hypot(self.elder_x - self.robot_x, self.elder_y - self.robot_y) <= 1.85
+        ):
+            self.elder_yaw = math.atan2(self.robot_y - self.elder_y, self.robot_x - self.elder_x)
+
         # Update spatial familiarity, world-model surprise proxy & multi-factor caution
         self.env_familiarity = self.aggregator.record_spatial_pose(self.robot_x, self.robot_y, dt=self.DT)
         loud_active = self.aggregator.is_loud_sound_active(self.sim_time)
@@ -807,6 +863,43 @@ class CareSimEnv(gym.Env):
             if raw_action.intent == HighLevelIntent.INITIATE_GREETING and self.since_last_chat_min < 2.0:
                 reward -= 0.2
 
+        # Reward organic relationship-conditioned response to "모비야" name-call & lookalike mismatch correction
+        if self.aggregator.is_name_call_active(self.sim_time) and not self.elder_falling:
+            if not self.last_person_visible:
+                # Reward turning toward DOA / moving toward inferred caller belief location
+                call_err = abs(
+                    self._wrap_angle(
+                        self.aggregator.mic.name_call_bearing_rad - self.neck_yaw
+                    )
+                )
+                if call_err < 0.55 or belief_progress > 0.02:
+                    reward += 0.22 + float(np.clip(belief_progress * 1.6, 0.0, 0.25))
+            else:
+                if (not self.is_stranger_episode) and self.intimacy >= 0.65:
+                    if 0.65 <= elder_dist <= 1.30 and bearing_err < 0.45:
+                        reward += 0.30
+                        self.name_call_responded = True
+                    elif cmd.intent == HighLevelIntent.APPROACH_FRONT:
+                        reward += 0.14
+                elif (not self.is_stranger_episode) and self.intimacy >= 0.35:
+                    if 1.15 <= elder_dist <= 1.75 and bearing_err < 0.45:
+                        reward += 0.22
+                        self.name_call_responded = True
+                else:
+                    # Stranger calling Mobi's name -> verify face cautiously at safe distance, NEVER rush in!
+                    if elder_dist >= 1.60 and bearing_err < 0.50:
+                        reward += 0.26
+                        self.name_call_responded = True
+                    elif elder_dist < 1.15:
+                        reward -= 0.45
+
+        if self.aggregator.camera.identity_mismatch:
+            # Lookalike turned out to be someone else -> strongly reward immediate brake / safe pullback!
+            if elder_dist >= 1.45 and cmd.intent != HighLevelIntent.INITIATE_GREETING:
+                reward += 0.32
+            elif elder_dist < 1.15 and raw_action.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING):
+                reward -= 0.55
+
         self._prev_person_visible = self.last_person_visible
         self._prev_belief_dist = belief_dist
         self._prev_threat_dist = elder_dist
@@ -857,6 +950,42 @@ class CareSimEnv(gym.Env):
         if not dropped:
             visible = in_fov and not occluded
             self.last_person_visible = visible
+            # Run vision-only appearance/face tracker so lookalike appearance_inferred -> identity_mismatch works in 2D too!
+            sp_list = []
+            if self.num_people > 0:
+                sp_list.append(
+                    ScenePersonTruth(
+                        slot_key="elder_01",
+                        true_person_id=self.person_id_label,
+                        x=self.elder_x,
+                        y=self.elder_y,
+                        yaw=self.elder_yaw,
+                        is_falling=self.elder_falling,
+                        is_stranger=self.is_stranger_episode,
+                        active=True,
+                        appearance_sig=self.person_appearance_sig,
+                    )
+                )
+            summary = self.people_tracker.step_perception(
+                robot_x=self.robot_x,
+                robot_y=self.robot_y,
+                robot_yaw=self.robot_yaw,
+                neck_yaw=self.neck_yaw,
+                neck_pitch=self.neck_pitch,
+                now_sec=self.sim_time,
+                dt=self.DT,
+                scene_people=sp_list,
+                has_clear_sight=lambda x0, y0, x1, y1: not self._is_occluded(x0, y0, x1, y1),
+                aggregator=self.aggregator,
+                allow_initial_body_face_hint=(not bool(self.lookalike_of_pid)),
+            )
+            self._last_perception = summary
+            if summary.just_mismatched_identity:
+                self.identity_mismatch_count += 1
+                self.wm_surprise = max(self.wm_surprise, 0.92)
+                self._pending_caution_impulse += 0.45 if self.is_stranger_episode else 0.22
+                self.joy = max(0.10, self.joy - 0.18)
+
             if visible and self.num_people > 0:
                 self.belief.update_visual(self.elder_x, self.elder_y, self.sim_time, is_falling=self.elder_falling)
             else:
@@ -885,19 +1014,32 @@ class CareSimEnv(gym.Env):
                 if (visible and self.elder_falling)
                 else ""
             )
+            primary = summary.primary
+            if self.lookalike_of_pid and primary is not None and visible:
+                out_pid = primary.resolved_person_id
+                out_conf = primary.face_match_conf
+                out_src = primary.identity_source
+            else:
+                out_pid = self.person_id_label if (visible and self.num_people > 0) else "unknown"
+                out_conf = (
+                    0.22 if (visible and self.is_stranger_episode) else (0.88 if (visible and self.num_people > 0) else 0.0)
+                )
+                out_src = primary.identity_source if (primary is not None and visible) else "unverified"
             self.aggregator.update_camera(
                 CameraPerceptionPacket(
                     stamp=self.sim_time,
                     person_detected=visible and self.num_people > 0,
                     num_people=self.num_people if visible else 0,
-                    person_id=(self.person_id_label if (visible and self.num_people > 0) else "unknown"),
+                    person_id=out_pid,
                     rel_dist_m=elder_dist if (visible and self.num_people > 0) else 5.0,
                     bearing_rad=self._wrap_angle(world_angle - self.robot_yaw) if (visible and self.num_people > 0) else 0.0,
-                    face_match_conf=(
-                        0.22 if (visible and self.is_stranger_episode) else (0.88 if (visible and self.num_people > 0) else 0.0)
-                    ),
+                    face_match_conf=out_conf,
                     face_emotion=face_emo,
                     qwen_action=qwen_act,
+                    appearance_sig=self.person_appearance_sig if visible else None,
+                    identity_source=out_src,
+                    identity_mismatch=bool(summary.mismatch_active),
+                    mismatched_from_pid=summary.mismatched_from_pid,
                     valence=self.elder_mood if (visible and self.num_people > 0) else 0.0,
                     arousal=0.65 if (visible and (self.elder_falling or self.elder_mood >= 0.7)) else 0.25,
                     fall_prob=0.92 if (visible and self.elder_falling) else 0.05,
@@ -960,6 +1102,10 @@ class CareSimEnv(gym.Env):
                 sudden_loud_sound=prev_mic.sudden_loud_sound,
                 sound_bearing_rad=prev_mic.sound_bearing_rad,
                 loud_sound_stamp=prev_mic.loud_sound_stamp,
+                name_call_active=prev_mic.name_call_active,
+                name_call_bearing_rad=prev_mic.name_call_bearing_rad,
+                name_call_stamp=prev_mic.name_call_stamp,
+                caller_hint_id=prev_mic.caller_hint_id,
             )
         )
         self.aggregator.update_emotion(
@@ -1033,6 +1179,45 @@ class CareSimEnv(gym.Env):
         """Trigger a sudden loud bang/noise from `bearing_rad` for live startle testing."""
         self.aggregator.record_loud_sound(self.sim_time, level=level, bearing_rad=bearing_rad)
         self._push_sensor_updates(force_camera=False)
+
+    def trigger_name_call(
+        self,
+        text: str = "모비야!",
+        bearing_rad: float | None = None,
+        caller_hint_id: str = "unknown",
+    ) -> tuple[float, float]:
+        """Trigger a directional name-call ("모비야") with realistic XVF3800 DOA noise and belief inference."""
+        if bearing_rad is None:
+            true_b = self._wrap_angle(
+                math.atan2(self.elder_y - self.robot_y, self.elder_x - self.robot_x) - self.robot_yaw
+            )
+            bearing_rad = self._wrap_angle(true_b + float(self.np_random.normal(0.0, 0.12)))
+        self.aggregator.record_name_call(
+            now_sec=self.sim_time,
+            bearing_rad=float(bearing_rad),
+            text=text,
+            caller_hint_id=caller_hint_id,
+        )
+        known_hint = self.people_tracker.find_known_person_along_bearing(
+            self.robot_x, self.robot_y, self.robot_yaw + float(bearing_rad)
+        )
+        bx, by = self.belief.update_from_name_call(
+            self.robot_x,
+            self.robot_y,
+            self.robot_yaw,
+            float(bearing_rad),
+            self.sim_time,
+            planner=None,
+            known_person_hint_xy=known_hint,
+        )
+        self._push_sensor_updates(force_camera=False)
+        return bx, by
+
+    def set_expressive_motion(self, expr_out: Any) -> None:
+        """Accept latest TD-MPC2 Style-Conditioned 6-DOF expressive motion telemetry."""
+        if expr_out is not None:
+            self._last_expressive_regime = str(getattr(expr_out, "emotion_regime", "calm"))
+            self._last_expressive_style = int(getattr(expr_out, "style_id", 0))
 
     def _compute_cover_point(self) -> tuple[float, float]:
         """Find a shelter spot strictly in the OPPOSITE direction away from the threat/sound source."""
@@ -1213,6 +1398,13 @@ class CareSimEnv(gym.Env):
             "total_collisions": self.collisions,
             "shield_overrides": self.shield_overrides,
             "elder_dist_m": math.hypot(self.elder_x - self.robot_x, self.elder_y - self.robot_y),
+            "identity_source": self.aggregator.camera.identity_source,
+            "identity_mismatch": self.aggregator.camera.identity_mismatch,
+            "identity_mismatch_count": self.identity_mismatch_count,
+            "name_call_active": self.aggregator.is_name_call_active(self.sim_time),
+            "name_call_responded": self.name_call_responded,
+            "emotion_regime": self._last_expressive_regime,
+            "expression_style_id": self._last_expressive_style,
         }
 
     def _render_depth_grid(self) -> np.ndarray:

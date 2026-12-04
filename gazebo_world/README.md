@@ -58,8 +58,9 @@ gazebo_world/
       │  └─ gazebo_care_env.py                # 3D Gazebo Harmonic 연동 Gymnasium 환경 (2배속, 비순간이동, 3단계 모드 게이트)
       ├─ world_model/
       │  ├─ storm.py                          # STORM v2 월드모델 (Two-Hot SymLog 분포 크리틱/보상, Slow EMA 타깃, 5-95% 리턴 정규화, 저크 억제)
-      │  ├─ tdmpc2.py                         # TD-MPC2 SimNorm 잠재동역학 + Two-Hot Twin-Q + 안전비용 + STORM Warm-Start Safe-MPPI
-      │  └─ hybrid.py                         # 계층적 STORM v2(장기 문맥·의도·KL) + TD-MPC2 Safe-MPPI(단기 안전 연속제어) 통합 조율자
+      │  ├─ expressive_motion.py              # 7개 상호배타 감정(비중첩) × 4스타일(DIAYN 복수 행동) 6-DOF RL 표현 모듈 + 반복 억제 스케줄러
+      │  ├─ tdmpc2.py                         # TD-MPC2 SimNorm 잠재동역학 + Two-Hot Twin-Q + 안전비용 + 스타일 조건부 표현 + Safe-MPPI
+      │  └─ hybrid.py                         # 계층적 STORM v2(장기 문맥·의도·KL) + TD-MPC2 Safe-MPPI(단기 안전 연속제어·6-DOF 표현) 조율자
       ├─ algorithms/train_storm.py            # 시간 제한(--max-minutes) 고속 오프라인 학습 + ONNX 자동 내보내기
       ├─ export/export_onnx.py                # 정적 ONNX 추출 및 수치 오차 검증
       ├─ scripts/train_gazebo_demo.py         # 3D Gazebo 실시간 학습/평가(--eval-only) 드라이버

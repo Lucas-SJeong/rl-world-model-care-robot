@@ -411,3 +411,71 @@ def test_vision_people_tracker_face_id_opposite_flee_and_dynamic_relationships()
     cx, cy = env._pick_cover_target(0.0, -2.5, 2.2, -2.5)
     assert cx < 0.0, f"Expected opposite (-X) cover target away from threat at +X, got ({cx}, {cy})"
     env.close()
+
+
+def test_reid_lookalike_mismatch_name_call_and_multimodal_expressive_tdmpc2() -> None:
+    """Verify portable Appearance Re-ID, lookalike mismatch correction, name-call DOA, and non-overlapping TD-MPC2 expressions."""
+    import torch
+
+    from rl_training.common.people_tracker import PerceivedPeopleTracker, ScenePersonTruth
+    from rl_training.common.schema import (
+        CONT_ACTION_DIM,
+        NUM_INTENTS,
+        STATE_DIM,
+        TOTAL_ACTION_DIM,
+        default_appearance_signature,
+        make_lookalike_appearance,
+    )
+    from rl_training.common.state_aggregator import StateAggregator
+    from rl_training.envs.gazebo_care_env import GazeboCareEnv, MockGazeboBackend
+    from rl_training.world_model.expressive_motion import ExpressiveStyleScheduler, verify_emotion_non_overlap
+    from rl_training.world_model.tdmpc2 import TDMPC2Config, TDMPC2WorldModel
+
+    agg = StateAggregator()
+    tracker = PerceivedPeopleTracker()
+    sig = default_appearance_signature("elder_01")
+    fake_sig = make_lookalike_appearance(sig, noise_scale=0.03, seed=5)
+    tracker.register_appearance("elder_01", sig)
+    agg.register_person_appearance("elder_01", sig)
+
+    s_back = tracker.step_perception(
+        robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.0,
+        now_sec=1.0, dt=0.1,
+        scene_people=[ScenePersonTruth("imp", "unknown", 2.5, 0.0, 0.0, is_stranger=True, appearance_sig=fake_sig)],
+        has_clear_sight=lambda *_: True, aggregator=agg,
+    )
+    assert s_back.primary is not None and s_back.primary.identity_source == "appearance_inferred"
+    assert s_back.primary.resolved_person_id == "elder_01"
+
+    s_face = tracker.step_perception(
+        robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.50,
+        now_sec=1.5, dt=0.1,
+        scene_people=[ScenePersonTruth("imp", "unknown", 1.8, 0.0, math.pi, is_stranger=True, appearance_sig=fake_sig)],
+        has_clear_sight=lambda *_: True, aggregator=agg,
+    )
+    assert s_face.just_mismatched_identity and s_face.primary is not None and s_face.primary.resolved_person_id == "unknown"
+
+    torch.manual_seed(11)
+    td = TDMPC2WorldModel(TDMPC2Config(state_dim=STATE_DIM, intent_dim=NUM_INTENTS, action_dim=CONT_ACTION_DIM, latent_dim=64, mlp_dim=128))
+    opt = torch.optim.AdamW(td.policy_parameters(), lr=3e-3)
+    for _ in range(35):
+        opt.zero_grad()
+        loss, _ = td.compute_policy_loss(torch.randn(16, 3, 64), states=torch.rand(16, 4, STATE_DIM))
+        loss.backward()
+        opt.step()
+    min_inter, mean_intra = verify_emotion_non_overlap(td.expressive_policy, torch.device("cpu"), 64)
+    assert min_inter >= 0.85 and mean_intra >= 0.18
+
+    mock = MockGazeboBackend(initial_min_lidar=2.5, robot_model_name="waffle")
+    env = GazeboCareEnv(
+        backend=mock, max_steps=25, fall_episode_prob=0.0, step_dt=0.10,
+        world_profile="unseen_studio", world_file=LIDAR_PKG_DIR / "worlds" / "unseen_studio.world",
+    )
+    env.reset(seed=9, options={"scenario": "name_call_seek"})
+    sched = ExpressiveStyleScheduler(seed=3)
+    ex = td.sample_expressive_motion(torch.zeros(1, STATE_DIM), torch.zeros(1, NUM_INTENTS), sched, now_sec=1.0)
+    env.set_expressive_motion(ex)
+    for _ in range(8):
+        _, _, _, _, inf = env.step(np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32))
+    assert inf["name_call_active"] and inf["emotion_regime"] == ex.emotion_regime
+    env.close()

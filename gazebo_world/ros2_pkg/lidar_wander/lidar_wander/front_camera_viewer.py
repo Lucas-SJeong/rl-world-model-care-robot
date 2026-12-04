@@ -72,6 +72,16 @@ PHASE_KO: dict[str, str] = {
     "return_to_owner": "주인복귀",
 }
 
+REGIME_KO: dict[str, str] = {
+    "calm": "평온",
+    "joy_affection": "기쁨",
+    "curious_playful": "호기심",
+    "comfort_empathy": "위로",
+    "wary_cautious": "경계",
+    "startled_fear": "놀람",
+    "panic_cower": "웅크림",
+}
+
 
 def _font_supports_hangul(font: ImageFont.FreeTypeFont) -> bool:
     """Verify the font actually renders Hangul glyphs instead of .notdef tofu boxes."""
@@ -175,9 +185,18 @@ def render_hud_frame(
     is_stranger = bool(status.get("is_stranger", False))
     n_people = int(status.get("perceived_num_people", status.get("num_people", 0)) or 0)
     id_src = str(status.get("identity_source", "none"))
-    id_tag = {"face_verified": "얼굴확인", "wm_inferred": "WM추정", "unverified": "미확인!"}.get(id_src, "탐색중")
+    id_tag = {
+        "face_verified": "얼굴확인",
+        "appearance_inferred": "외형추정",
+        "wm_inferred": "WM추정",
+        "unverified": "미확인!",
+    }.get(id_src, "탐색중")
     intimacy = float(status.get("intimacy", 0.78) or 0.78)
-    if n_people == 0:
+    id_mismatch = bool(status.get("identity_mismatch", False))
+    if id_mismatch:
+        rel_txt = f"! 착각정정! 낯선인물 ({n_people}명, 친밀 {intimacy:.2f})"
+        rel_col = (235, 65, 35, 240)
+    elif n_people == 0:
         rel_txt = "○ 인지 인원 0명 (시야 탐색 중)"
         rel_col = (52, 68, 92, 225)
     elif id_src == "unverified":
@@ -199,8 +218,11 @@ def render_hud_frame(
     neck_deg = float(status.get("neck_yaw_deg", 0.0) or 0.0)
     pitch_deg = float(status.get("neck_pitch_deg", 0.0) or 0.0)
     gest_ko = GESTURE_KO.get(str(status.get("robot_gesture", "none")), "대기")
+    expr_reg = REGIME_KO.get(str(status.get("emotion_regime", "")), "")
+    expr_sty = int(status.get("expression_style_id", 0) or 0)
+    arm_lbl = f"{expr_reg}#{expr_sty}" if expr_reg else gest_ko
     draw.rounded_rectangle([(492, 10), (width - 10, 43)], radius=8, fill=(28, 36, 52, 220))
-    draw.text((500, 17), f"목 Y:{neck_deg:+4.0f}° P:{pitch_deg:+3.0f}° | 팔:{gest_ko}", fill=(115, 235, 255, 255), font=f_md)
+    draw.text((500, 17), f"목 Y:{neck_deg:+4.0f}° P:{pitch_deg:+3.0f}° | {arm_lbl}", fill=(115, 235, 255, 255), font=f_md)
     # Mini yaw gauge bar (+/- 90 deg pan servo range)
     gx0, gx1, gy = 700, width - 16, 27
     gmid = (gx0 + gx1) // 2
@@ -220,6 +242,12 @@ def render_hud_frame(
         )
         draw.rounded_rectangle([(width // 2 - 210, 64), (width // 2 + 210, 98)], radius=10, fill=(220, 30, 30, 225))
         draw.text((width // 2 - 190, 71), fall_lbl, fill=(255, 255, 255, 255), font=f_lg)
+    elif id_mismatch:
+        draw.rounded_rectangle([(width // 2 - 210, 64), (width // 2 + 210, 98)], radius=10, fill=(230, 85, 25, 235))
+        draw.text((width // 2 - 190, 71), "외형 착각 감지! 얼굴 불일치 → 반응 정정", fill=(255, 255, 255, 255), font=f_lg)
+    elif status.get("name_call_active") and not cover_eyes:
+        draw.rounded_rectangle([(width // 2 - 195, 64), (width // 2 + 195, 98)], radius=10, fill=(35, 155, 215, 230))
+        draw.text((width // 2 - 175, 71), "'모비야' 호출 감지 — DOA 위치 탐색·응답", fill=(255, 255, 255, 255), font=f_lg)
     elif ("sound" in belief_src) and not status.get("person_visible") and not cover_eyes:
         draw.rounded_rectangle([(width // 2 - 195, 64), (width // 2 + 195, 98)], radius=10, fill=(220, 145, 20, 225))
         draw.text((width // 2 - 172, 71), "소리/WM 감지 — 카메라 확인 이동 중", fill=(255, 255, 255, 255), font=f_lg)

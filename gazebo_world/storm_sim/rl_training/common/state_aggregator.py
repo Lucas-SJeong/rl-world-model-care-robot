@@ -21,6 +21,8 @@ from rl_training.common.schema import (
     MicInteractionPacket,
     RpiBasePacket,
     Stm32BodyPacket,
+    appearance_cosine_similarity,
+    is_name_call,
 )
 
 
@@ -35,6 +37,7 @@ class StateAggregator:
 
     UTTERANCE_DECAY_SEC = 15.0
     LOUD_SOUND_DECAY_SEC = 3.0
+    NAME_CALL_DECAY_SEC = 10.0
     SPATIAL_CELL_M = 0.50
 
     def __init__(self) -> None:
@@ -46,6 +49,7 @@ class StateAggregator:
         self.emotion = EmotionInternalState()
         self._has_camera = False
         self.person_memory: dict[str, dict[str, float]] = {}
+        self.appearance_memory: dict[str, np.ndarray] = {}
         self.spatial_visits: dict[tuple[int, int], float] = {}
         self.last_affective: Any = None
 
@@ -61,7 +65,53 @@ class StateAggregator:
         self.last_affective = None
         if clear_memory:
             self.person_memory.clear()
+            self.appearance_memory.clear()
             self.spatial_visits.clear()
+
+    def register_person_appearance(
+        self,
+        person_id: str,
+        appearance_sig: tuple[float, ...] | np.ndarray | None,
+        alpha: float = 0.35,
+    ) -> None:
+        """Store or EMA-update verified person's outfit/build appearance signature for Re-ID."""
+        if not person_id or person_id == "unknown" or appearance_sig is None:
+            return
+        vec = np.asarray(appearance_sig, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if vec.size == 0 or norm < 1e-6:
+            return
+        vec = vec / norm
+        prev = self.appearance_memory.get(person_id)
+        if prev is None or prev.shape != vec.shape:
+            self.appearance_memory[person_id] = vec.copy()
+        else:
+            blended = (1.0 - alpha) * prev + alpha * vec
+            bn = float(np.linalg.norm(blended))
+            self.appearance_memory[person_id] = (blended / bn) if bn > 1e-6 else vec.copy()
+
+    def match_person_by_appearance(
+        self,
+        appearance_sig: tuple[float, ...] | np.ndarray | None,
+        threshold: float = 0.86,
+        rejected_pids: set[str] | None = None,
+    ) -> tuple[str, float]:
+        """Return (best_pid, cosine_sim) if appearance matches a memorized person, else ('unknown', 0.0)."""
+        if appearance_sig is None:
+            return "unknown", 0.0
+        best_pid = "unknown"
+        best_sim = 0.0
+        rej = rejected_pids or set()
+        for pid, mem_sig in self.appearance_memory.items():
+            if not pid or pid == "unknown" or pid in rej:
+                continue
+            sim = appearance_cosine_similarity(appearance_sig, mem_sig)
+            if sim > best_sim:
+                best_sim = sim
+                best_pid = pid
+        if best_pid != "unknown" and best_sim >= threshold:
+            return best_pid, float(best_sim)
+        return "unknown", 0.0
 
     def seed_familiar_room(self, half_extent: float = 3.0, visit_sec: float = 10.0) -> None:
         """Mark a known home living-room footprint as familiar (env_familiarity ~ 1.0)."""
@@ -220,6 +270,38 @@ class StateAggregator:
             self.mic.sudden_loud_sound and 0.0 <= (now_sec - self.mic.loud_sound_stamp) <= self.LOUD_SOUND_DECAY_SEC
         )
 
+    def record_name_call(
+        self,
+        now_sec: float,
+        bearing_rad: float,
+        text: str = "모비야",
+        caller_hint_id: str = "unknown",
+        voice_level: float = 0.42,
+    ) -> None:
+        """Record a directional wake-word / name-call ("모비야") with XVF3800 DOA bearing."""
+        self.mic.stamp = now_sec
+        self.mic.last_utterance_text = text
+        self.mic.utterance_sentiment = max(self.mic.utterance_sentiment, 0.85)
+        self.mic.utterance_stamp = now_sec
+        self.mic.since_last_chat_min = 0.0
+        self.mic.name_call_active = True
+        self.mic.name_call_bearing_rad = float(bearing_rad)
+        self.mic.name_call_stamp = now_sec
+        self.mic.caller_hint_id = str(caller_hint_id or "unknown")
+        # Moderate speech loudness (< 0.65 so it NEVER triggers loud-bang panic!)
+        self.mic.ambient_noise_level = float(np.clip(max(self.mic.ambient_noise_level, voice_level), 0.0, 0.60))
+
+    def clear_name_call(self) -> None:
+        """Clear active name-call flag once caller has been located and responded to."""
+        self.mic.name_call_active = False
+
+    def is_name_call_active(self, now_sec: float) -> bool:
+        """True while inside the directional name-call seek/response window (default 10.0s)."""
+        return bool(
+            self.mic.name_call_active
+            and 0.0 <= (now_sec - self.mic.name_call_stamp) <= self.NAME_CALL_DECAY_SEC
+        )
+
     def update_camera(self, pkt: CameraPerceptionPacket) -> None:
         grid = np.asarray(pkt.depth_grid, dtype=np.float32)
         if grid.shape == (DEPTH_GRID_SIZE, DEPTH_GRID_SIZE):
@@ -252,6 +334,12 @@ class StateAggregator:
             pkt.is_speaking = True
         elif pkt.interaction_state in ("listening", "thinking"):
             pkt.is_listening = True
+        # Preserve active directional name-call metadata when callers reconstruct MicInteractionPacket without it
+        if pkt.name_call_stamp < -50.0 and self.mic.name_call_active:
+            pkt.name_call_active = self.mic.name_call_active
+            pkt.name_call_bearing_rad = self.mic.name_call_bearing_rad
+            pkt.name_call_stamp = self.mic.name_call_stamp
+            pkt.caller_hint_id = self.mic.caller_hint_id
         self.mic = pkt
 
     def update_emotion(self, pkt: EmotionInternalState) -> None:
@@ -284,7 +372,8 @@ class StateAggregator:
 
         # /interaction/heard utterance sentiment with decay window
         utt_fresh = (now_sec - self.mic.utterance_stamp) <= self.UTTERANCE_DECAY_SEC
-        utt_pos = 1.0 if (utt_fresh and self.mic.utterance_sentiment > 0.2) else 0.0
+        name_call_active = self.is_name_call_active(now_sec)
+        utt_pos = 1.0 if ((utt_fresh and self.mic.utterance_sentiment > 0.2) or name_call_active) else 0.0
         utt_neg = 1.0 if (utt_fresh and self.mic.utterance_sentiment < -0.2) else 0.0
 
         fall_confirmed = 1.0 if self.camera.fall_level == "confirmed" else 0.0
@@ -311,14 +400,19 @@ class StateAggregator:
             else 0.0
         )
 
-        # Acoustic startle context (loud sound active window + direction)
+        # Acoustic startle OR gentle directional name-call context (keeps STATE_DIM=52 100% compatible!)
+        # - Loud bang: obs[49] >= 0.65, obs[50] = 1.0, obs[51] = bang bearing
+        # - Name call ("모비야"): obs[41] = 1.0, obs[49] ~ 0.42, obs[50] = 0.0, obs[51] = caller DOA bearing
         loud_active = self.is_loud_sound_active(now_sec)
-        noise_level = float(np.clip(self.mic.ambient_noise_level, 0.0, 1.0)) if loud_active else float(
-            np.clip(self.mic.ambient_noise_level * 0.25, 0.0, 1.0)
-        )
-        sound_bearing_norm = (
-            float(np.clip(self.mic.sound_bearing_rad / math.pi, -1.0, 1.0)) if loud_active else 0.0
-        )
+        if loud_active:
+            noise_level = float(np.clip(self.mic.ambient_noise_level, 0.0, 1.0))
+            sound_bearing_norm = float(np.clip(self.mic.sound_bearing_rad / math.pi, -1.0, 1.0))
+        elif name_call_active:
+            noise_level = float(np.clip(max(self.mic.ambient_noise_level, 0.42), 0.0, 0.60))
+            sound_bearing_norm = float(np.clip(self.mic.name_call_bearing_rad / math.pi, -1.0, 1.0))
+        else:
+            noise_level = float(np.clip(self.mic.ambient_noise_level * 0.25, 0.0, 1.0))
+            sound_bearing_norm = 0.0
 
         obs = np.array(
             [
