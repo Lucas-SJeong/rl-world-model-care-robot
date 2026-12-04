@@ -36,9 +36,15 @@ from rl_training.common.affective_model import (
     ProbabilisticAffectiveEngine,
 )
 from rl_training.common.elder_belief import ElderBeliefTracker
+from rl_training.common.people_tracker import (
+    PerceivedPeopleTracker,
+    PerceptionSummary,
+    ScenePersonTruth,
+)
 from rl_training.common.safety_shield import SafetyShield
 from rl_training.common.schema import (
     DEPTH_GRID_SIZE,
+    NECK_HALF_RANGE_RAD,
     STATE_DIM,
     TOTAL_ACTION_DIM,
     CameraPerceptionPacket,
@@ -48,6 +54,7 @@ from rl_training.common.schema import (
     MicInteractionPacket,
     RpiBasePacket,
     Stm32BodyPacket,
+    classify_social_feedback,
     decode_raw_action,
 )
 from rl_training.common.state_aggregator import StateAggregator
@@ -132,6 +139,8 @@ STRESS_SCENARIOS = (
     "loud_bang_startle",
     "novel_with_family",
     "moving_owner_wm",
+    "face_id_and_flee",
+    "social_bonding",
 )
 
 ALL_PERSONAS = (
@@ -203,6 +212,7 @@ class GazeboTelemetry:
         default_factory=lambda: np.ones((1, DEPTH_GRID_SIZE, DEPTH_GRID_SIZE), dtype=np.float32)
     )
     actual_neck_yaw: float | None = None
+    actual_neck_pitch: float | None = None
     has_gz_world_pose: bool = False
     elder_gz_x: float | None = None
     elder_gz_y: float | None = None
@@ -240,6 +250,9 @@ class GazeboBackend(ABC):
     @abstractmethod
     def send_neck_yaw(self, yaw_rad: float) -> None:
         raise NotImplementedError
+
+    def send_neck_pitch(self, pitch_rad: float) -> None:
+        """Optional vertical tilt neck servo command ([-pi/2, +pi/2], +up / -down)."""
 
     def send_expression_joints(self, cover_eyes: bool, tremble_angle: float) -> None:
         """Optional articulated 3D expression joints (cover-eyes hands & tremble indicator)."""
@@ -316,6 +329,7 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
         else:
             self.pub_cmd = self.node.create_publisher(Twist, "/cmd_vel", 10)
         self.pub_neck = self.node.create_publisher(Float64, "/mobi/neck_yaw_cmd", 10)
+        self.pub_neck_pitch = self.node.create_publisher(Float64, "/mobi/neck_pitch_cmd", 10)
         self.pub_cover_left = self.node.create_publisher(Float64, "/mobi/cover_left_cmd", 10)
         self.pub_cover_right = self.node.create_publisher(Float64, "/mobi/cover_right_cmd", 10)
         self.pub_tremble = self.node.create_publisher(Float64, "/mobi/tremble_cmd", 10)
@@ -351,11 +365,12 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
                 self._telem.elder_gz_yaw = float(math.atan2(siny_cosp, cosy_cosp))
 
     def _on_joint_states(self, msg: Any) -> None:
-        """Read actual Gazebo neck_yaw_joint position so camera FOV check matches rendered view 100%."""
+        """Read actual Gazebo 2-axis neck (yaw & pitch) joint angles so FOV matches rendered view 100%."""
         for name, pos in zip(msg.name, msg.position):
             if name == "neck_yaw_joint":
                 self._telem.actual_neck_yaw = float(pos)
-                break
+            elif name == "neck_pitch_joint":
+                self._telem.actual_neck_pitch = float(pos)
 
     def _on_odom(self, msg: Any) -> None:
         pos = msg.pose.pose.position
@@ -452,8 +467,18 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
             return
         try:
             msg = Float64()
-            msg.data = float(yaw_rad)
+            msg.data = float(np.clip(yaw_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
             self.pub_neck.publish(msg)
+        except Exception:
+            pass
+
+    def send_neck_pitch(self, pitch_rad: float) -> None:
+        if not rclpy.ok():
+            return
+        try:
+            msg = Float64()
+            msg.data = float(np.clip(pitch_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            self.pub_neck_pitch.publish(msg)
         except Exception:
             pass
 
@@ -593,6 +618,7 @@ class MockGazeboBackend(GazeboBackend):
         self.last_lin = 0.0
         self.last_ang = 0.0
         self.last_neck_yaw = 0.0
+        self.last_neck_pitch = 0.0
         self.pose_history: list[dict[str, Any]] = []
         self.cmd_vel_history: list[tuple[float, float]] = []
         self.expr_history: list[tuple[bool, float]] = []
@@ -608,7 +634,10 @@ class MockGazeboBackend(GazeboBackend):
         self.cmd_vel_history.append((self.last_lin, self.last_ang))
 
     def send_neck_yaw(self, yaw_rad: float) -> None:
-        self.last_neck_yaw = float(yaw_rad)
+        self.last_neck_yaw = float(np.clip(yaw_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+
+    def send_neck_pitch(self, pitch_rad: float) -> None:
+        self.last_neck_pitch = float(np.clip(pitch_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
 
     def send_expression_joints(self, cover_eyes: bool, tremble_angle: float) -> None:
         self.expr_history.append((bool(cover_eyes), float(tremble_angle)))
@@ -724,6 +753,8 @@ class GazeboCareEnv(gym.Env):
         self.aggregator = StateAggregator()
         self.shield = SafetyShield()
         self.affective = ProbabilisticAffectiveEngine()
+        self.people_tracker = PerceivedPeopleTracker()
+        self._last_perception: PerceptionSummary | None = None
         self._last_patrol_mode = "family_vicinity"
         self.activity_phase = "return_to_owner"  # "companion" | "explore" | "return_to_owner"
         self._phase_elapsed_sec = 0.0
@@ -731,7 +762,19 @@ class GazeboCareEnv(gym.Env):
         self._companion_lost_sec = 0.0
         self._prev_person_visible = False
         self._prev_belief_dist: float | None = None
+        self._prev_threat_dist: float | None = None
         self._elder_standing_up = False
+        # Anti-spin, wide-exploration coverage, and dynamic social interaction trackers
+        self._visited_cells: set[tuple[int, int]] = set()
+        self._recent_positions: list[tuple[float, float]] = []
+        self._room_last_visit: dict[str, float] = {}
+        self._spin_accum_rad: float = 0.0
+        self._inplace_spin_ticks: int = 0
+        self._belief_neck_sweep_ticks: int = 0
+        self._prev_robot_xy: tuple[float, float] | None = None
+        self._prev_robot_yaw: float | None = None
+        self._last_social_event: str = "none"
+        self._pending_caution_impulse: float = 0.0
 
         state_box = spaces.Box(low=-1.0, high=1.0, shape=(STATE_DIM,), dtype=np.float32)
         if self.use_depth_cnn:
@@ -827,6 +870,14 @@ class GazeboCareEnv(gym.Env):
             self._online_wm_surprise,
             self.sim_time,
             future_decoded_seq=future_decoded_seq,
+        )
+        self.people_tracker.update_world_model(
+            telem.robot_x,
+            telem.robot_y,
+            telem.robot_yaw,
+            decoded_state_52d,
+            self._online_wm_surprise,
+            self.sim_time,
         )
 
     def _format_obs(self, obs: np.ndarray, depth_grid: np.ndarray) -> np.ndarray | dict[str, np.ndarray]:
@@ -952,51 +1003,145 @@ class GazeboCareEnv(gym.Env):
         self._pick_explore_target(rx, ry, mode_label="family_vicinity")
 
     def _pick_explore_target(self, rx: float, ry: float, mode_label: str = "epsilon_explore") -> None:
-        """Pick a least-visited unfamiliar reachable cell across the house for free exploration or owner search."""
+        """Pick a wide-area distant unvisited / least-recently-visited frontier target across the house."""
         if self.planner is None or not self.planner.free_cells:
             return
+        # Recent trajectory centroid so we actively venture away from where we already lingered
+        if self._recent_positions:
+            cx_rec = float(np.mean([p[0] for p in self._recent_positions]))
+            cy_rec = float(np.mean([p[1] for p in self._recent_positions]))
+        else:
+            cx_rec, cy_rec = rx, ry
+
+        candidates: list[tuple[float, float, float]] = []  # (score_lower_is_better, wx, wy)
+
+        # 1) Score all distinct rooms strongly favoring unvisited / least-recently-visited distant rooms
+        for rname, gx_w, gy_w in self.active_rooms:
+            d_rob = math.hypot(gx_w - rx, gy_w - ry)
+            if d_rob < 2.2:
+                continue
+            d_rec = math.hypot(gx_w - cx_rec, gy_w - cy_rec)
+            visits = self._cell_familiarity_score(gx_w, gy_w)
+            last_t = self._room_last_visit.get(rname, -100.0)
+            age_bonus = min(3.5, max(0.0, (self.sim_time - last_t) / 10.0))
+            unvisited_bonus = 2.4 if visits < 0.05 else 0.0
+            dist_bonus = min(2.0, d_rec * 0.35)
+            score = visits - unvisited_bonus - age_bonus - dist_bonus + float(self.np_random.uniform(0.0, 0.6))
+            candidates.append((score, gx_w, gy_w))
+
+        # 2) Sample wide free cells across the entire map preferring brand-new frontiers (>= 3.0m away)
         n_free = len(self.planner.free_cells)
-        best_novel: tuple[float, float] | None = None
-        best_novel_score = float("inf")
-        for _ in range(36):
+        for _ in range(48):
             idx = int(self.np_random.integers(0, n_free))
             gx, gy = self.planner.free_cells[idx]
             wx, wy = self.planner.grid_to_world(gx, gy)
-            if math.hypot(wx - rx, wy - ry) < 2.0:
+            d_rob = math.hypot(wx - rx, wy - ry)
+            if d_rob < 2.6:
                 continue
-            score = self._cell_familiarity_score(wx, wy) + float(self.np_random.uniform(0.0, 0.6))
-            if score < best_novel_score:
-                best_novel_score = score
-                best_novel = (wx, wy)
-        if best_novel is not None and self._plan_doorway_path(rx, ry, best_novel[0], best_novel[1], for_fall=False):
-            self._wander_goal = best_novel
-            self._last_patrol_mode = mode_label
-            return
+            d_rec = math.hypot(wx - cx_rec, wy - cy_rec)
+            visits = self._cell_familiarity_score(wx, wy)
+            unvisited_bonus = 2.6 if visits < 0.05 else 0.0
+            dist_bonus = min(2.2, d_rec * 0.40)
+            score = visits - unvisited_bonus - dist_bonus + float(self.np_random.uniform(0.0, 0.7))
+            candidates.append((score, wx, wy))
+
+        candidates.sort(key=lambda item: item[0])
+        for _sc, tx, ty in candidates[:12]:
+            if self._plan_doorway_path(rx, ry, tx, ty, for_fall=False):
+                self._wander_goal = (tx, ty)
+                self._last_patrol_mode = mode_label
+                return
+
         for _ in range(15):
             idx = int(self.np_random.integers(0, n_free))
             gx, gy = self.planner.free_cells[idx]
             wx, wy = self.planner.grid_to_world(gx, gy)
-            if math.hypot(wx - rx, wy - ry) >= 1.5 and self._plan_doorway_path(rx, ry, wx, wy, for_fall=False):
+            if math.hypot(wx - rx, wy - ry) >= 1.8 and self._plan_doorway_path(rx, ry, wx, wy, for_fall=False):
                 self._wander_goal = (wx, wy)
                 self._last_patrol_mode = mode_label
                 return
 
     def _pick_cover_target(self, rx: float, ry: float, threat_x: float, threat_y: float) -> tuple[float, float]:
-        """Find a safe retreat/shelter spot away from the stranger crowd or loud bang."""
+        """Find a safe retreat/shelter spot strictly in the OPPOSITE direction away from the threat."""
+        away_dx = rx - threat_x
+        away_dy = ry - threat_y
+        away_norm = math.hypot(away_dx, away_dy)
+        if away_norm < 1e-4:
+            away_dx, away_dy = -1.0, 0.0
+        else:
+            away_dx /= away_norm
+            away_dy /= away_norm
+
         if self.planner is None or not self.planner.free_cells:
-            ox, oy, _ = self._obstacles[0]
-            return ox - 0.5, oy + 0.3
-        best_pt = (rx, ry)
+            # Single-room retreat: pick shelter/corner in the opposite hemisphere from threat
+            best_s = -1e9
+            best_pt = (float(np.clip(rx + 2.2 * away_dx, -2.4, 2.4)), float(np.clip(ry + 2.2 * away_dy, -2.4, 2.4)))
+            cands: list[tuple[float, float]] = [best_pt]
+            for ox, oy, r in self._obstacles:
+                ang = math.atan2(oy - threat_y, ox - threat_x)
+                cands.append((float(np.clip(ox + (r + 0.40) * math.cos(ang), -2.4, 2.4)), float(np.clip(oy + (r + 0.40) * math.sin(ang), -2.4, 2.4))))
+            for cx, cy in cands:
+                dx_c, dy_c = cx - rx, cy - ry
+                d_r = max(0.2, math.hypot(dx_c, dy_c))
+                away_dot = (dx_c * away_dx + dy_c * away_dy) / d_r
+                d_t = math.hypot(cx - threat_x, cy - threat_y)
+                sc = 4.0 * away_dot + d_t
+                if sc > best_s:
+                    best_s = sc
+                    best_pt = (cx, cy)
+            return best_pt
+
+        curr_d_threat = math.hypot(rx - threat_x, ry - threat_y)
+        best_pt: tuple[float, float] | None = None
         best_score = -1e9
-        for _rname, cx, cy in self.active_rooms:
+        n_free = len(self.planner.free_cells)
+
+        # Gather room centers + sampled free cells + direct opposite-ray points
+        cand_pts: list[tuple[float, float]] = [(cx, cy) for _rname, cx, cy in self.active_rooms]
+        for deg_off in (0.0, 25.0, -25.0, 50.0, -50.0):
+            ang = math.atan2(away_dy, away_dx) + math.radians(deg_off)
+            for step_r in (2.2, 3.4, 4.6):
+                px, py = rx + step_r * math.cos(ang), ry + step_r * math.sin(ang)
+                gx, gy = self.planner.world_to_grid(px, py)
+                if 0 <= gx < self.planner.grid_w and 0 <= gy < self.planner.grid_h:
+                    if not self.planner.blocked[self.planner.to_idx(gx, gy)]:
+                        cand_pts.append(self.planner.grid_to_world(gx, gy))
+        for _ in range(32):
+            idx = int(self.np_random.integers(0, n_free))
+            gx, gy = self.planner.free_cells[idx]
+            cand_pts.append(self.planner.grid_to_world(gx, gy))
+
+        for cx, cy in cand_pts:
+            dx_c, dy_c = cx - rx, cy - ry
+            d_robot = math.hypot(dx_c, dy_c)
+            if d_robot < 1.0:
+                continue
             d_threat = math.hypot(cx - threat_x, cy - threat_y)
-            d_robot = math.hypot(cx - rx, cy - ry)
-            wall_shield = 1.5 if not self.planner.has_clear_wall_sight(cx, cy, threat_x, threat_y) else 0.0
-            score = d_threat + wall_shield - 0.35 * d_robot
+            away_dot = (dx_c * away_dx + dy_c * away_dy) / d_robot
+            # Strongly forbid targets toward the threat (must escape away from threat!)
+            if d_threat <= curr_d_threat + 0.25 or away_dot < -0.10:
+                continue
+            wall_shield = 1.6 if not self.planner.has_clear_wall_sight(cx, cy, threat_x, threat_y) else 0.0
+            dir_score = 4.5 * away_dot
+            score = dir_score + (d_threat - curr_d_threat) + wall_shield - 0.18 * d_robot
             if score > best_score:
-                best_score = score
-                best_pt = (cx, cy)
-        return best_pt
+                # Verify first A* segment does NOT walk into the threat!
+                wps = self.planner.plan_path(rx, ry, cx, cy, for_fall=False, stop_dist=0.45)
+                if wps and len(wps) >= 2:
+                    w1x, w1y = wps[min(2, len(wps) - 1)]
+                    step_dx, step_dy = w1x - rx, w1y - ry
+                    step_n = max(0.05, math.hypot(step_dx, step_dy))
+                    step_away = (step_dx * away_dx + step_dy * away_dy) / step_n
+                    if step_away < -0.25:
+                        continue
+                    best_score = score
+                    best_pt = (cx, cy)
+
+        if best_pt is not None:
+            return best_pt
+        # Fallback: step directly along opposite vector into nearest free cell
+        gx, gy = self.planner.world_to_grid(rx + 2.4 * away_dx, ry + 2.4 * away_dy)
+        return self.planner.grid_to_world(gx, gy)
 
     def _assign_elder_walk_goal(self) -> None:
         """Pick a new doorway-routed destination room for the elder to walk smoothly toward."""
@@ -1191,19 +1336,20 @@ class GazeboCareEnv(gym.Env):
         if telem.lidar_front_m < 0.44:
             lin_x = -0.09 if telem.lidar_front_m < 0.34 else 0.0
             ang_z = max_w if telem.lidar_left_m >= telem.lidar_right_m else -max_w
-        elif abs(heading_err) > 0.55:
-            lin_x = 0.0
-            ang_z = float(np.clip(1.45 * heading_err, -max_w, max_w))
+        elif abs(heading_err) > 0.72:
+            # Smooth arcing turn when open ahead instead of repetitive stationary spinning
+            lin_x = 0.045 if (telem.lidar_front_m > 0.80 and abs(heading_err) < 1.25) else 0.0
+            ang_z = float(np.clip(1.35 * heading_err, -max_w * 0.85, max_w * 0.85))
         else:
-            speed_scale = max(0.25, math.cos(heading_err))
-            slow = float(np.clip(dist_final - desired_stop + 0.40, 0.20, 1.0))
+            speed_scale = max(0.28, math.cos(heading_err))
+            slow = float(np.clip(dist_final - desired_stop + 0.40, 0.22, 1.0))
             lin_x = float(np.clip(max_v * speed_scale * slow, 0.0, max_v))
             repel = 0.0
             if telem.lidar_left_m < 0.50:
                 repel -= 0.52
             if telem.lidar_right_m < 0.50:
                 repel += 0.52
-            ang_z = float(np.clip(1.55 * heading_err + repel, -max_w, max_w))
+            ang_z = float(np.clip(1.45 * heading_err + repel, -max_w, max_w))
         return lin_x, ang_z
 
     def reset(
@@ -1229,8 +1375,21 @@ class GazeboCareEnv(gym.Env):
         self._lidar_stop_ticks = 0
         self._prev_person_visible = False
         self._prev_belief_dist = None
+        self._prev_threat_dist = None
+        self._visited_cells = set()
+        self._recent_positions = []
+        self._room_last_visit = {}
+        self._spin_accum_rad = 0.0
+        self._inplace_spin_ticks = 0
+        self._belief_neck_sweep_ticks = 0
+        self._prev_robot_xy = None
+        self._prev_robot_yaw = None
+        self._last_social_event = "none"
+        self._pending_caution_impulse = 0.0
         self.shield.reset(seed=int(self.np_random.integers(0, 2**31 - 1)))
         self.belief.reset()
+        self.people_tracker.reset()
+        self._last_perception = None
 
         # Resolve named generalization/stress-test scenario overrides cleanly
         scenario = str(opts.get("scenario", "auto") or "auto")
@@ -1250,6 +1409,14 @@ class GazeboCareEnv(gym.Env):
             eff_opts.setdefault("persona", "normal_chat")
         elif scenario == "moving_owner_wm":
             eff_opts.setdefault("persona", "normal_chat")
+        elif scenario == "face_id_and_flee":
+            eff_opts.setdefault("persona", "stranger_visit")
+            eff_opts.setdefault("is_stranger", True)
+            eff_opts.setdefault("num_people", 2)
+        elif scenario == "social_bonding":
+            eff_opts.setdefault("persona", "stranger_visit")
+            eff_opts.setdefault("is_stranger", False)
+            eff_opts.setdefault("num_people", 1)
 
         # Select scenario persona
         req_persona = eff_opts.get("persona")
@@ -1317,7 +1484,7 @@ class GazeboCareEnv(gym.Env):
             if first_live_start:
                 # Match world SDF spawn pose directly (for family/WM/stranger live scenarios, place human in starting room)
                 if self.is_unseen_studio:
-                    if scenario in ("novel_with_family", "moving_owner_wm", "stranger_crowd"):
+                    if scenario in ("novel_with_family", "moving_owner_wm", "stranger_crowd", "face_id_and_flee", "social_bonding"):
                         self.elder_x, self.elder_y, self.elder_yaw = -2.35, -2.45, 0.70
                         self.elder_room = "lounge"
                         self.backend.set_entity_pose(self.elder_model_name, -2.35, -2.45, 0.0, 0.0, 0.0, 0.70)
@@ -1442,8 +1609,39 @@ class GazeboCareEnv(gym.Env):
         )
         self.wm_surprise = 0.78 if is_novel_room else (0.45 if low_int_persona else 0.08)
 
-        # Initialize probabilistic affective & confidence engine continuously from nearby people
-        init_cues = self._build_social_cues(rx, ry, include_unseen_stranger=(self.persona == "stranger_visit"))
+        # Persist spatial & per-person relationship memory across continuous episodes!
+        self.aggregator.reset(now_sec=0.0, clear_memory=(not use_continuous or first_live_start))
+        if "elder_01" not in self.aggregator.person_memory:
+            self.aggregator.person_memory["elder_01"] = {
+                "intimacy": 0.78,
+                "familiarity": 0.88,
+                "trust": 0.85,
+                "interaction_sec": 30.0,
+                "warm_events": 4.0,
+                "negative_events": 0.0,
+            }
+        if "visitor_01" not in self.aggregator.person_memory:
+            self.aggregator.person_memory["visitor_01"] = {
+                "intimacy": 0.24,
+                "familiarity": 0.25,
+                "trust": 0.30,
+                "interaction_sec": 0.0,
+                "warm_events": 0.0,
+                "negative_events": 0.0,
+            }
+        if not use_continuous or first_live_start:
+            if not is_novel_room and not self.is_plan_home:
+                self.aggregator.seed_familiar_room(half_extent=3.0, visit_sec=10.0)
+            else:
+                self.aggregator.record_spatial_pose(rx, ry, dt=0.8 if not is_novel_room else 0.1)
+        else:
+            self.aggregator.record_spatial_pose(rx, ry, dt=0.1)
+
+        # Strictly vision-based initial perception BEFORE affective init (NO oracle peeking at unseen people!)
+        self.backend.step_wait(min(self.step_dt, 0.05))
+        self.backend.send_neck_pitch(0.0)
+        self._sync_sensors()
+        init_cues = self._build_social_cues(rx, ry)
         self.affective.reset(
             init_caution=0.68 if (is_novel_room or low_int_persona) else 0.08,
             init_confidence=0.20 if (is_novel_room or low_int_persona) else 0.75,
@@ -1459,26 +1657,8 @@ class GazeboCareEnv(gym.Env):
         self.caution = snap0.caution
         self.last_activity_confidence = snap0.activity_confidence
         self.last_motion_style = "calm"
-        self.backend.step_wait(min(self.step_dt, 0.05))
-
-        # Persist spatial visit memory across continuous episodes so revisiting rooms raises activity confidence!
-        self.aggregator.reset(now_sec=0.0, clear_memory=(not use_continuous or first_live_start))
         self.aggregator.last_affective = snap0
-        if not use_continuous or first_live_start:
-            if not is_novel_room and not self.is_plan_home:
-                self.aggregator.seed_familiar_room(half_extent=3.0, visit_sec=10.0)
-            else:
-                self.aggregator.record_spatial_pose(rx, ry, dt=0.8 if not is_novel_room else 0.1)
-        else:
-            self.aggregator.record_spatial_pose(rx, ry, dt=0.1)
-
-        # If robot and family start in line-of-sight (same hallway), seed initial last-seen family memory (NO wall-hacking!)
-        if (
-            self.is_plan_home
-            and not self.is_stranger_episode
-            and self._has_clear_sight(rx, ry, self.elder_x, self.elder_y)
-        ):
-            self.belief.update_visual(self.elder_x, self.elder_y, 0.0, is_falling=False)
+        self.aggregator.emotion.caution = self.caution
 
         # Preserve reasonable activity phase across continuous episodes; on fresh start begin in return_to_owner
         # until owner is visually seen (prevents unnatural sudden transitions!).
@@ -1501,7 +1681,8 @@ class GazeboCareEnv(gym.Env):
             fam_known0 = est0.confidence >= 0.25 and not self.is_stranger_episode and self.activity_phase == "companion"
             self._pick_wander_target(rx, ry, family_xy=(est0.x, est0.y), family_known=fam_known0)
 
-        self._sync_sensors()
+        self._prev_robot_xy = (rx, ry)
+        self._prev_robot_yaw = ryaw
         obs, depth_grid = self.aggregator.build_observation(self.sim_time)
         return self._format_obs(obs, depth_grid), self._build_info("", False)
 
@@ -1571,53 +1752,29 @@ class GazeboCareEnv(gym.Env):
     def _build_social_cues(
         self, rx: float, ry: float, include_unseen_stranger: bool = False
     ) -> list[PersonCue]:
-        """Collect continuous 3D PersonCues for all nearby familiar & unfamiliar people."""
-        cues: list[PersonCue] = []
-        d_elder = math.hypot(self.elder_x - rx, self.elder_y - ry)
-        clear_elder = self._has_clear_sight(rx, ry, self.elder_x, self.elder_y)
-        if self.num_people > 0 and (
-            self.last_person_visible
-            or (clear_elder and d_elder <= 3.6)
-            or (include_unseen_stranger and self.persona == "stranger_visit")
-        ):
-            cues.append(
-                PersonCue(
-                    intimacy=self.intimacy,
-                    familiarity=self.person_familiarity,
-                    distance_m=d_elder,
-                    is_stranger=self.is_stranger_episode,
-                )
-            )
-        if self.is_plan_home:
-            for vst in self._visitor_states:
-                if not vst["active"] or vst["x"] > 8.0:
-                    continue
-                dv = math.hypot(vst["x"] - rx, vst["y"] - ry)
-                clear_v = self._has_clear_sight(rx, ry, vst["x"], vst["y"])
-                if (clear_v and dv <= 5.5) or (include_unseen_stranger and self.persona == "stranger_visit"):
-                    cues.append(
-                        PersonCue(
-                            intimacy=0.15 if self.is_stranger_episode else 0.24,
-                            familiarity=0.0 if self.is_stranger_episode else 0.25,
-                            distance_m=dv,
-                            is_stranger=self.is_stranger_episode,
-                        )
-                    )
-        elif self.num_people >= 2 and (self.last_person_visible or include_unseen_stranger):
-            for i in range(1, self.num_people):
-                cues.append(
-                    PersonCue(
-                        intimacy=self.intimacy,
-                        familiarity=self.person_familiarity,
-                        distance_m=d_elder + 0.35 * i,
-                        is_stranger=self.is_stranger_episode,
-                    )
-                )
-        return cues
+        """Collect continuous 3D PersonCues STRICTLY from visually perceived people (NO unseen oracle!).
+        Unverified people (face not checked & not inferred by WM) stay wary until identified."""
+        _ = include_unseen_stranger  # Deprecated oracle flag intentionally disabled!
+        return self.people_tracker.build_social_cues(
+            rx,
+            ry,
+            self.aggregator,
+            fallback_intimacy=self.intimacy,
+            fallback_familiarity=self.person_familiarity,
+        )
 
     def _update_caution_and_emotion(self, telem: GazeboTelemetry) -> None:
         """Continuous probabilistic affective & confidence model (social buffering + crowd load + stochasticity)."""
         self.env_familiarity = self.aggregator.record_spatial_pose(telem.robot_x, telem.robot_y, dt=self.DT)
+        # Update per-room visit recency for wide-area exploration
+        if self.is_plan_home:
+            nearest_room = min(
+                self.active_rooms,
+                key=lambda r: math.hypot(r[1] - telem.robot_x, r[2] - telem.robot_y),
+            )
+            if math.hypot(nearest_room[1] - telem.robot_x, nearest_room[2] - telem.robot_y) <= 2.2:
+                self._room_last_visit[nearest_room[0]] = self.sim_time
+
         loud_active = self.aggregator.is_loud_sound_active(self.sim_time)
         is_novel_room = (self.persona == "novel_environment") or (
             self.persona == "loud_noise_startle" and self.startle_high_caution
@@ -1635,15 +1792,16 @@ class GazeboCareEnv(gym.Env):
             self.worry = min(1.0, self.worry + 0.15)
             self.joy = max(0.0, self.joy - 0.10)
             self.caution = max(0.0, self.caution - 0.05)
+            self.aggregator.emotion.worry = self.worry
+            self.aggregator.emotion.joy = self.joy
+            self.aggregator.emotion.caution = self.caution
             return
 
         self.worry = max(0.0, self.worry - 0.03)
         self.joy = float(np.clip(0.5 + 0.3 * self.elder_mood, 0.0, 1.0))
         self.gloom = float(np.clip(0.2 - 0.2 * self.elder_mood, 0.0, 1.0))
 
-        cues = self._build_social_cues(
-            telem.robot_x, telem.robot_y, include_unseen_stranger=(self.persona == "stranger_visit")
-        )
+        cues = self._build_social_cues(telem.robot_x, telem.robot_y)
         loud_age = max(0.0, self.sim_time - self.aggregator.mic.loud_sound_stamp) if loud_active else 99.0
         loud_energy = (
             float(self.aggregator.mic.ambient_noise_level * math.exp(-loud_age / 1.8)) if loud_active else 0.0
@@ -1657,9 +1815,26 @@ class GazeboCareEnv(gym.Env):
             dt=self.DT,
             stochastic=True,
         )
-        self.caution = snap.caution
+        # Apply any dynamic social feedback impulse (petting/warm_talk reduces caution; abuse/rude spikes caution)
+        if abs(self._pending_caution_impulse) > 1e-4:
+            self.caution = float(np.clip(snap.caution + self._pending_caution_impulse, 0.0, 1.0))
+            self.affective.reset(
+                init_caution=self.caution,
+                init_confidence=float(np.clip(snap.activity_confidence - 0.4 * self._pending_caution_impulse, 0.05, 0.98)),
+            )
+            self._pending_caution_impulse = 0.0
+        else:
+            self.caution = snap.caution
         self.last_activity_confidence = snap.activity_confidence
         self.aggregator.last_affective = snap
+        self.aggregator.emotion.joy = self.joy
+        self.aggregator.emotion.gloom = self.gloom
+        self.aggregator.emotion.worry = self.worry
+        self.aggregator.emotion.intimacy = self.intimacy
+        self.aggregator.emotion.caution = self.caution
+        self.aggregator.emotion.env_familiarity = self.env_familiarity
+        self.aggregator.emotion.wm_surprise = self.wm_surprise
+        self.aggregator.emotion.person_familiarity = self.person_familiarity
 
     def step(
         self, action: np.ndarray
@@ -1686,7 +1861,8 @@ class GazeboCareEnv(gym.Env):
         tremble_fin = (
             float(0.68 * tremble_now * math.sin(self.sim_time * 28.0)) if tremble_now >= 0.20 else 0.0
         )
-        self.backend.send_neck_yaw(float(np.clip(self.neck_yaw + shiver_yaw, -1.22, 1.22)))
+        self.backend.send_neck_yaw(float(np.clip(self.neck_yaw + shiver_yaw, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)))
+        self.backend.send_neck_pitch(float(np.clip(self.neck_pitch, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)))
         self.backend.send_expression_joints(cover_eyes=cover_eyes_now, tremble_angle=tremble_fin)
 
         # Trigger visible 3D fall right where elder walked + acoustic impact thud ("쿵!") heard by microphone
@@ -1763,32 +1939,79 @@ class GazeboCareEnv(gym.Env):
         )
         clear_to_fallen = self._has_clear_sight(telem.robot_x, telem.robot_y, target_fall_x, target_fall_y)
 
-        # Continuous camera gaze control:
-        # (1) Confirmed fall -> ALWAYS keep camera locked squarely on the fallen elder!
-        # (2) Companion phase -> keep owner inside camera FOV while freely roaming, or aim at WM prediction if exited FOV!
-        # (3) Explore / Return phase -> let RL policy drive gaze freely (or scan while searching)!
+        # Continuous 2-axis 180-deg camera gaze control (Yaw ±90° & Pitch ±90°):
+        # (1) Confirmed fall -> ALWAYS keep 2-axis camera locked squarely on the fallen elder!
+        # (2) Unverified person spotted -> aim 2-axis neck pan/tilt toward their face to check identity!
+        # (3) Companion phase -> keep owner inside camera FOV while roaming, or track WM prediction if occluded!
+        # (4) Explore / Return phase -> let RL policy drive gaze freely (or 180-deg neck sweep without body spin)!
+        perc_pre = self._last_perception
+        unverified_spotted = (
+            perc_pre is not None
+            and perc_pre.primary_visible
+            and perc_pre.primary is not None
+            and perc_pre.primary.identity_source == "unverified"
+        )
         if is_camera_fall_emergency and clear_to_fallen:
-            lock_yaw = float(np.clip(heading_to_fallen, -1.22, 1.22))
+            lock_yaw = float(np.clip(heading_to_fallen, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            fallen_pitch = float(
+                np.clip(
+                    math.atan2(0.24 - PerceivedPeopleTracker.CAM_Z_M, max(0.25, dist_belief_now)) + 0.06,
+                    -NECK_HALF_RANGE_RAD,
+                    NECK_HALF_RANGE_RAD,
+                )
+            )
             self.neck_yaw = lock_yaw
+            self.neck_pitch = fallen_pitch
             self.backend.send_neck_yaw(lock_yaw)
+            self.backend.send_neck_pitch(fallen_pitch)
+        elif unverified_spotted and not cover_eyes_now and perc_pre is not None:
+            # Prefer moving 2-axis 180-deg neck servos (yaw + pitch up to face) rather than spinning chassis!
+            target_fy = float(np.clip(perc_pre.primary_bearing_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            target_fp = float(
+                np.clip(perc_pre.primary_face_pitch_rad + 0.06, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+            )
+            assist_yaw = self.neck_yaw + float(np.clip(target_fy - self.neck_yaw, -0.28, 0.28))
+            assist_pitch = self.neck_pitch + float(np.clip(target_fp - self.neck_pitch, -0.28, 0.28))
+            w_rl = 0.25 if abs(raw_action.neck_yaw_delta_rad) >= 0.06 else 0.0
+            w_rl_p = 0.25 if abs(raw_action.neck_pitch_delta_rad) >= 0.06 else 0.0
+            self.neck_yaw = float(np.clip(w_rl * self.neck_yaw + (1.0 - w_rl) * assist_yaw, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            self.neck_pitch = float(np.clip(w_rl_p * self.neck_pitch + (1.0 - w_rl_p) * assist_pitch, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            self.backend.send_neck_yaw(self.neck_yaw)
+            self.backend.send_neck_pitch(self.neck_pitch)
         elif self.is_plan_home and self.activity_phase == "companion" and not self.is_stranger_episode and not cover_eyes_now:
             if self.last_person_visible:
                 owner_rel = self._wrap_angle(
                     math.atan2(self.elder_y - telem.robot_y, self.elder_x - telem.robot_x) - telem.robot_yaw
                 )
-                # Keep owner comfortably inside camera FOV (+/- 35 deg) even while body roams freely around them!
+                # Keep owner comfortably inside camera FOV using full ±90 deg neck pan/tilt while body roams!
                 if abs(self._wrap_angle(owner_rel - self.neck_yaw)) > 0.26:
-                    track_yaw = float(np.clip(owner_rel, -1.22, 1.22))
-                    self.neck_yaw = float(np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.24, 0.24), -1.22, 1.22))
-                    self.backend.send_neck_yaw(self.neck_yaw)
+                    track_yaw = float(np.clip(owner_rel, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+                    self.neck_yaw = float(
+                        np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.28, 0.28), -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+                    )
+                if perc_pre is not None:
+                    aim_p = float(np.clip(perc_pre.primary_face_pitch_rad * 0.78 + 0.06, -0.60, 1.10))
+                    self.neck_pitch = float(
+                        np.clip(self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.24, 0.24), -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+                    )
+                self.backend.send_neck_yaw(self.neck_yaw)
+                self.backend.send_neck_pitch(self.neck_pitch)
             elif belief.confidence >= 0.20:
-                # Owner left camera FOV -> pan camera toward STORM World Model / kinematic prediction!
                 wm_rel = self._wrap_angle(
                     math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
                 )
-                track_yaw = float(np.clip(wm_rel, -1.22, 1.22))
-                self.neck_yaw = float(np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.22, 0.22), -1.22, 1.22))
+                track_yaw = float(np.clip(wm_rel, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+                self.neck_yaw = float(
+                    np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.26, 0.26), -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+                )
+                # Keep blind search pitch near eye-level horizon (+0.18 rad) instead of staring at floor/ceiling
+                self.neck_pitch = float(np.clip(0.82 * self.neck_pitch + 0.18 * 0.18, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
                 self.backend.send_neck_yaw(self.neck_yaw)
+                self.backend.send_neck_pitch(self.neck_pitch)
+        elif (not self.last_person_visible) and (not cover_eyes_now) and abs(self.neck_pitch) > 0.75:
+            # Gently recover from blind extreme ceiling/floor pitch saturation while preserving full ±90 deg reach
+            self.neck_pitch = float(np.clip(0.80 * self.neck_pitch + 0.20 * 0.16, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            self.backend.send_neck_pitch(self.neck_pitch)
 
         # Arrived right beside the fallen elder's torso/body (optimal 0.78~1.05m camera framing!)
         neck_eff_now = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
@@ -1841,9 +2064,10 @@ class GazeboCareEnv(gym.Env):
             # Keep chassis + camera head squarely pointed dead-center at the fallen torso!
             ang_z = float(np.clip(1.4 * heading_to_fallen, -0.85, 0.85)) if abs(heading_to_fallen) > 0.05 else 0.0
             attentive_scan = 0.04 * math.sin(self.sim_time * 1.6) if abs(cam_bearing_fallen) < 0.20 else 0.0
-            check_yaw = float(np.clip(heading_to_fallen + attentive_scan, -1.22, 1.22))
+            check_yaw = float(np.clip(heading_to_fallen + attentive_scan, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
             self.neck_yaw = check_yaw
             self.backend.send_neck_yaw(check_yaw)
+            self._belief_neck_sweep_ticks = 0
         elif do_lidar_escape:
             open_turn = 0.90 if telem.lidar_left_m >= telem.lidar_right_m else -0.90
             if telem.lidar_front_m < 0.48:
@@ -1853,6 +2077,7 @@ class GazeboCareEnv(gym.Env):
                 lin_x = 0.14
                 ang_z = 0.65 * open_turn
             self._last_replan_step = -100
+            self._belief_neck_sweep_ticks = 0
         elif (cmd.stop_wheels and not allow_phase_motion) or cmd.hesitation_pause:
             lin_x = 0.0
             ang_z = (
@@ -1860,11 +2085,35 @@ class GazeboCareEnv(gym.Env):
                 if (cmd.tremble_intensity >= 0.35 and not cmd.hesitation_pause)
                 else 0.0
             )
+            self._belief_neck_sweep_ticks = 0
         elif cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
-            threat_x = belief.x if belief.confidence > 0.1 else telem.robot_x + math.cos(telem.robot_yaw)
-            threat_y = belief.y if belief.confidence > 0.1 else telem.robot_y + math.sin(telem.robot_yaw)
+            # Flee STRICTLY in the opposite direction away from the perceived threat (or acoustic bang)!
+            if perc_pre is not None and perc_pre.primary is not None:
+                threat_x, threat_y = perc_pre.primary.x, perc_pre.primary.y
+            elif belief.confidence > 0.10:
+                threat_x, threat_y = belief.x, belief.y
+            elif self.aggregator.is_loud_sound_active(self.sim_time):
+                s_ang = telem.robot_yaw + self.aggregator.mic.sound_bearing_rad
+                threat_x = telem.robot_x + 2.5 * math.cos(s_ang)
+                threat_y = telem.robot_y + 2.5 * math.sin(s_ang)
+            else:
+                threat_x = telem.robot_x + math.cos(telem.robot_yaw)
+                threat_y = telem.robot_y + math.sin(telem.robot_yaw)
+
+            # Re-evaluate cover target if none yet OR if current target is no longer opposite from threat
+            if self._cover_target is not None:
+                c_dx = self._cover_target[0] - telem.robot_x
+                c_dy = self._cover_target[1] - telem.robot_y
+                t_dx = telem.robot_x - threat_x
+                t_dy = telem.robot_y - threat_y
+                c_n = max(1e-4, math.hypot(c_dx, c_dy))
+                t_n = max(1e-4, math.hypot(t_dx, t_dy))
+                if (c_dx * t_dx + c_dy * t_dy) / (c_n * t_n) < -0.15:
+                    self._cover_target = None
+
             if self._cover_target is None:
                 self._cover_target = self._pick_cover_target(telem.robot_x, telem.robot_y, threat_x, threat_y)
+                self._waypoints = []
             cx, cy = self._cover_target
             dist_cover = math.hypot(cx - telem.robot_x, cy - telem.robot_y)
             if dist_cover < 0.55:
@@ -1873,41 +2122,51 @@ class GazeboCareEnv(gym.Env):
                 lin_x = 0.0
                 ang_z = float(0.28 * max(cmd.tremble_intensity, 0.5) * math.sin(self.sim_time * 18.0))
             elif self.is_plan_home:
-                if not self._waypoints or (self.step_count - self._last_replan_step) >= 25:
+                if not self._waypoints or (self.step_count - self._last_replan_step) >= 20:
                     self._plan_doorway_path(telem.robot_x, telem.robot_y, cx, cy, for_fall=False)
                     self._last_replan_step = self.step_count
                 lin_x, ang_z = self._follow_waypoints_vel(telem, max_v, max_w, 0.40, (cx, cy))
             else:
                 dx, dy = cx - telem.robot_x, cy - telem.robot_y
-                weave = 0.25 * math.sin(self.sim_time * 6.5)
-                heading_err = self._wrap_angle(math.atan2(dy, dx) + weave - telem.robot_yaw)
-                lin_x = float(np.clip(0.7 * math.hypot(dx, dy), 0.0, max_v)) if abs(heading_err) < 0.9 else 0.0
+                heading_err = self._wrap_angle(math.atan2(dy, dx) - telem.robot_yaw)
+                lin_x = float(np.clip(0.85 * math.hypot(dx, dy), 0.0, max_v)) if abs(heading_err) < 1.05 else 0.0
                 ang_z = float(np.clip(1.8 * heading_err, -max_w, max_w))
+            self._belief_neck_sweep_ticks = 0
         elif self.is_plan_home:
             self._cover_target = None
+            perceived_wary_visible = (
+                perc_pre is not None
+                and perc_pre.primary_visible
+                and perc_pre.primary is not None
+                and (perc_pre.primary.resolved_person_id == "unknown" or perc_pre.primary.identity_source == "unverified")
+                and self.caution >= 0.45
+            )
             # RL-first navigation across 3 dwell-gated phases + camera-confirmed fall emergency!
             if is_camera_fall_emergency:
-                # Camera confirmed fall -> rush straight to fallen torso while keeping fallen elder in view
+                self._belief_neck_sweep_ticks = 0
                 if not self._waypoints or (self.step_count - self._last_replan_step) >= 15:
                     self._plan_doorway_path(
                         telem.robot_x, telem.robot_y, target_fall_x, target_fall_y, for_fall=True
                     )
                     self._last_replan_step = self.step_count
-                # If fallen elder is in clear sight but far off-axis (> 60 deg), turn to keep them in camera FOV
-                if clear_to_fallen and abs(heading_to_fallen) > 1.05:
+                if clear_to_fallen and abs(heading_to_fallen) > 1.35:
                     lin_x = 0.0
                     ang_z = float(np.clip(1.4 * heading_to_fallen, -max_w, max_w))
                 else:
                     lin_x, ang_z = self._follow_waypoints_vel(
                         telem, 0.28, max_w, 0.44, (target_fall_x, target_fall_y)
                     )
-            elif self.persona == "stranger_visit" and belief.source == "visual":
-                dist_v = dist_belief_now
-                heading_err = self._wrap_angle(
-                    math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
-                )
-                lin_x = -0.08 if dist_v < cmd.target_dist_m - 0.15 else 0.0
-                ang_z = float(np.clip(0.9 * heading_err, -max_w * 0.6, max_w * 0.6))
+            elif perceived_wary_visible and perc_pre is not None and perc_pre.primary is not None:
+                # Non-oracle wary observation: keep safe distance while 2-axis neck inspects face (NO spinning!)
+                self._belief_neck_sweep_ticks = 0
+                dist_v = perc_pre.primary_dist_m
+                heading_err = perc_pre.primary_bearing_rad
+                if dist_v < cmd.target_dist_m - 0.15 and telem.lidar_rear_m > 0.40:
+                    lin_x = -0.10  # Back smoothly away in opposite direction from wary person
+                else:
+                    lin_x = 0.0
+                # Only gently align body if target is outside comfortable neck range (prefer neck over body turn!)
+                ang_z = float(np.clip(0.85 * heading_err, -max_w * 0.5, max_w * 0.5)) if abs(heading_err) > 0.85 else 0.0
             elif (
                 belief.confidence >= 0.25
                 and (
@@ -1919,19 +2178,33 @@ class GazeboCareEnv(gym.Env):
                     )
                 )
             ):
-                # RL policy explicitly chose to approach / investigate belief (visual, sound, or WM prediction)!
                 dist_b = math.hypot(belief.x - telem.robot_x, belief.y - telem.robot_y)
                 if belief.source == "visual" and dist_b <= cmd.target_dist_m:
+                    self._belief_neck_sweep_ticks = 0
                     heading_err = self._wrap_angle(
                         math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
                     )
                     lin_x = 0.0
-                    ang_z = float(np.clip(1.0 * heading_err, -0.65, 0.65)) if abs(heading_err) > 0.12 else 0.0
+                    # Prefer neck pan/tilt over body rotation when within ±60 deg!
+                    ang_z = float(np.clip(0.9 * heading_err, -0.55, 0.55)) if abs(heading_err) > 0.95 else 0.0
                 elif belief.source != "visual" and dist_b <= 1.15:
-                    # Arrived at WM/sound-predicted area -> rotate to visually locate owner with camera!
-                    lin_x = 0.0
-                    ang_z = 0.78
+                    # Anti-spin: scan room with 180-deg neck pan/tilt first, then walk forward to a new frontier!
+                    self._belief_neck_sweep_ticks += 1
+                    if self._belief_neck_sweep_ticks <= 10:
+                        sweep_yaw = float(1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
+                        self.neck_yaw = sweep_yaw
+                        self.neck_pitch = 0.28
+                        self.backend.send_neck_yaw(sweep_yaw)
+                        self.backend.send_neck_pitch(0.28)
+                        lin_x, ang_z = 0.0, 0.0
+                    else:
+                        self._belief_neck_sweep_ticks = 0
+                        self.belief.mark_spot_searched(telem.robot_x, telem.robot_y, self.sim_time, planner=self.planner)
+                        self._pick_explore_target(telem.robot_x, telem.robot_y, mode_label="search_unknown")
+                        target = self._wander_goal or (telem.robot_x, telem.robot_y)
+                        lin_x, ang_z = self._follow_waypoints_vel(telem, max_v, max_w, 0.45, target)
                 else:
+                    self._belief_neck_sweep_ticks = 0
                     if not self._waypoints or (self.step_count - self._last_replan_step) >= 20:
                         self._plan_doorway_path(
                             telem.robot_x, telem.robot_y, belief.x, belief.y, for_fall=False
@@ -1941,17 +2214,15 @@ class GazeboCareEnv(gym.Env):
                         telem, max_v, max_w, max(0.55, cmd.target_dist_m - 0.10), (belief.x, belief.y)
                     )
             elif self.activity_phase == "companion":
-                # Companion phase: roam freely near owner while keeping them inside camera FOV,
-                # OR follow STORM World Model prediction if owner exited camera FOV (strictly NO wall-hacking!)
                 if self.last_person_visible:
-                    # Owner visible -> freely roam around owner while keeping them inside camera FOV
+                    self._belief_neck_sweep_ticks = 0
                     owner_rel = self._wrap_angle(
                         math.atan2(self.elder_y - telem.robot_y, self.elder_x - telem.robot_x) - telem.robot_yaw
                     )
-                    if abs(owner_rel) > 1.05:
-                        # Body turned too far past neck servo limit -> pivot back so camera keeps owner in view
+                    # Only pivot body if owner nears the 180-deg neck limit (> 75 deg)
+                    if abs(owner_rel) > 1.32:
                         lin_x = 0.0
-                        ang_z = float(np.clip(1.3 * owner_rel, -max_w * 0.75, max_w * 0.75))
+                        ang_z = float(np.clip(1.2 * owner_rel, -max_w * 0.70, max_w * 0.70))
                     else:
                         if (
                             self._wander_goal is None
@@ -1966,20 +2237,29 @@ class GazeboCareEnv(gym.Env):
                 elif belief.confidence >= 0.15:
                     dist_wm = math.hypot(belief.x - telem.robot_x, belief.y - telem.robot_y)
                     if dist_wm <= 1.15:
-                        # Reached WM-predicted spot -> turn smoothly toward predicted bearing to re-acquire visually
-                        wm_err = self._wrap_angle(
-                            math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
-                        )
-                        lin_x = 0.0
-                        ang_z = float(np.clip(1.2 * wm_err, -0.85, 0.85)) if abs(wm_err) > 0.15 else 0.72
+                        # Anti-spin: sweep 180-deg neck first instead of spinning wheels endlessly!
+                        self._belief_neck_sweep_ticks += 1
+                        if self._belief_neck_sweep_ticks <= 10:
+                            sweep_yaw = float(1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
+                            self.neck_yaw = sweep_yaw
+                            self.neck_pitch = 0.25
+                            self.backend.send_neck_yaw(sweep_yaw)
+                            self.backend.send_neck_pitch(0.25)
+                            lin_x, ang_z = 0.0, 0.0
+                        else:
+                            self._belief_neck_sweep_ticks = 0
+                            self._pick_explore_target(telem.robot_x, telem.robot_y, mode_label="wm_follow")
+                            target = self._wander_goal or (telem.robot_x, telem.robot_y)
+                            lin_x, ang_z = self._follow_waypoints_vel(telem, max_v, max_w, 0.45, target)
                     else:
+                        self._belief_neck_sweep_ticks = 0
                         if not self._waypoints or (self.step_count - self._last_replan_step) >= 18:
                             self._plan_doorway_path(telem.robot_x, telem.robot_y, belief.x, belief.y, for_fall=False)
                             self._last_replan_step = self.step_count
                         lin_x, ang_z = self._follow_waypoints_vel(telem, max_v, max_w, 0.65, (belief.x, belief.y))
                     self._last_patrol_mode = "wm_follow"
                 else:
-                    # Belief expired while unseen -> scan & search without peeking at ground-truth pose
+                    self._belief_neck_sweep_ticks = 0
                     if (
                         self._wander_goal is None
                         or not self._waypoints
@@ -1990,18 +2270,31 @@ class GazeboCareEnv(gym.Env):
                     lin_x, ang_z = self._follow_waypoints_vel(telem, min(max_v, 0.20), max_w, 0.45, target)
                     self._last_patrol_mode = "search_unknown"
             elif self.activity_phase == "return_to_owner":
-                # Must visually find owner using WM/memory belief or room search before switching phase!
                 if belief.confidence >= 0.22:
                     dist_b = math.hypot(belief.x - telem.robot_x, belief.y - telem.robot_y)
                     if dist_b <= 1.20:
-                        lin_x = 0.0
-                        ang_z = 0.78
+                        # Anti-spin: 180-deg neck pan/tilt scan, then move to next unexplored room!
+                        self._belief_neck_sweep_ticks += 1
+                        if self._belief_neck_sweep_ticks <= 10:
+                            sweep_yaw = float(1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
+                            self.neck_yaw = sweep_yaw
+                            self.neck_pitch = 0.25
+                            self.backend.send_neck_yaw(sweep_yaw)
+                            self.backend.send_neck_pitch(0.25)
+                            lin_x, ang_z = 0.0, 0.0
+                        else:
+                            self._belief_neck_sweep_ticks = 0
+                            self._pick_explore_target(telem.robot_x, telem.robot_y, mode_label="search_unknown")
+                            target = self._wander_goal or (telem.robot_x, telem.robot_y)
+                            lin_x, ang_z = self._follow_waypoints_vel(telem, max_v, max_w, 0.45, target)
                     else:
+                        self._belief_neck_sweep_ticks = 0
                         if not self._waypoints or (self.step_count - self._last_replan_step) >= 20:
                             self._plan_doorway_path(telem.robot_x, telem.robot_y, belief.x, belief.y, for_fall=False)
                             self._last_replan_step = self.step_count
                         lin_x, ang_z = self._follow_waypoints_vel(telem, max_v, max_w, 0.65, (belief.x, belief.y))
                 else:
+                    self._belief_neck_sweep_ticks = 0
                     if (
                         self._wander_goal is None
                         or not self._waypoints
@@ -2012,7 +2305,7 @@ class GazeboCareEnv(gym.Env):
                     lin_x, ang_z = self._follow_waypoints_vel(telem, max_v, max_w, 0.45, target)
                 self._last_patrol_mode = "search_unknown"
             else:  # self.activity_phase == "explore"
-                # Free exploration across the house!
+                self._belief_neck_sweep_ticks = 0
                 if (
                     self._wander_goal is None
                     or not self._waypoints
@@ -2020,7 +2313,7 @@ class GazeboCareEnv(gym.Env):
                 ):
                     self._pick_explore_target(telem.robot_x, telem.robot_y, mode_label="epsilon_explore")
                 target = self._wander_goal or (telem.robot_x, telem.robot_y)
-                lin_x, ang_z = self._follow_waypoints_vel(telem, min(max_v, 0.22), max_w, 0.45, target)
+                lin_x, ang_z = self._follow_waypoints_vel(telem, min(max_v, 0.24), max_w, 0.45, target)
                 self._last_patrol_mode = "epsilon_explore"
         elif cmd.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.CHECK_FALL_AROUND):
             tx, ty = (belief.x, belief.y) if belief.confidence > 0.1 else (self.elder_x, self.elder_y)
@@ -2034,7 +2327,12 @@ class GazeboCareEnv(gym.Env):
             tx, ty = (belief.x, belief.y) if belief.confidence > 0.1 else (self.elder_x, self.elder_y)
             heading_err = self._wrap_angle(math.atan2(ty - telem.robot_y, tx - telem.robot_x) - telem.robot_yaw)
             lin_x = 0.0
-            ang_z = float(np.clip(0.8 * heading_err, -0.8 * cmd.speed_scale, 0.8 * cmd.speed_scale))
+            # Prefer neck pan/tilt over body rotation when observing within ±60 deg!
+            ang_z = (
+                float(np.clip(0.8 * heading_err, -0.8 * cmd.speed_scale, 0.8 * cmd.speed_scale))
+                if abs(heading_err) > 0.90
+                else 0.0
+            )
 
         self.backend.send_cmd_vel(lin_x, ang_z)
 
@@ -2046,6 +2344,7 @@ class GazeboCareEnv(gym.Env):
         self.since_last_chat_min += self.DT / 60.0
 
         greeted_well = False
+        self._last_social_event = "none"
         if cmd.trigger_kanana_proactive and self.since_last_chat_min >= 2.0 and self.speak_timer <= 0.0:
             self.speak_timer = 3.0
             self.since_last_chat_min = 0.0
@@ -2053,15 +2352,97 @@ class GazeboCareEnv(gym.Env):
                 self.last_person_visible
                 and math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y) <= 2.2
                 and not self.elder_falling
-                and not self.is_stranger_episode
+                and self._last_perception is not None
+                and self._last_perception.primary is not None
+                and self._last_perception.primary.resolved_person_id != "unknown"
             ):
                 greeted_well = True
-                self.elder_mood = min(1.0, self.elder_mood + 0.25)
+                self.elder_mood = min(1.0, self.elder_mood + 0.20)
+                pid_chat = self._last_perception.primary.resolved_person_id
+                chat_kind = "warm_talk" if self.elder_mood >= 0.35 else "plain_chat"
+                self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                    pid_chat, chat_kind, dt=self.DT
+                )
+                self._pending_caution_impulse += imp
+                self._last_social_event = chat_kind
 
         self.backend.step_wait(self.step_dt)
         telem = self.backend.get_telemetry()
-        self._update_caution_and_emotion(telem)
+        # Synchronize vision-only perception FIRST so affective engine & rewards see fresh same-tick perception!
         self._sync_sensors()
+        perc = self._last_perception
+
+        # Dynamic per-person relationship feedback (petting / warm_talk / calm acquaintance vs abuse / rude approach)
+        if perc is not None and perc.primary_visible and perc.primary is not None:
+            pid_now = perc.primary.resolved_person_id
+            if perc.rude_approach_detected:
+                self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                    pid_now, "rude_approach", dt=self.DT
+                )
+                self._pending_caution_impulse += imp
+                self._last_social_event = "rude_approach"
+            elif pid_now != "unknown" and perc.primary_dist_m <= 2.4 and not self.elder_falling:
+                # Gradual acquaintance time builds familiarity (and slow intimacy after sufficient calm time)
+                self.intimacy, self.person_familiarity, _ = self.aggregator.record_social_interaction(
+                    pid_now, "calm_presence", dt=self.DT
+                )
+                # Periodic petting / affectionate touch or warm/abusive speech in bonding/face-id scenarios
+                if self.active_scenario == "social_bonding" and self.step_count % 25 == 0:
+                    if self.step_count <= 100:
+                        self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                            pid_now, "petting", dt=self.DT
+                        )
+                        self._pending_caution_impulse += imp
+                        self._last_social_event = "petting"
+                    else:
+                        sent, skind = classify_social_feedback("저리 가 시끄러워 바보야")
+                        self.aggregator.mic.last_utterance_text = "저리 가 시끄러워 바보야"
+                        self.aggregator.mic.utterance_sentiment = sent
+                        self.aggregator.mic.utterance_stamp = self.sim_time
+                        self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                            pid_now, skind, dt=self.DT
+                        )
+                        self._pending_caution_impulse += imp
+                        self._last_social_event = skind
+                elif perc.primary_dist_m <= 1.25 and self.elder_mood > 0.30 and self.np_random.random() < 0.025:
+                    self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                        pid_now, "petting", dt=self.DT
+                    )
+                    self._pending_caution_impulse += imp
+                    self._last_social_event = "petting"
+
+        self._update_caution_and_emotion(telem)
+
+        # Update anti-spin & wide-area spatial exploration metrics
+        if self._prev_robot_xy is not None and self._prev_robot_yaw is not None:
+            step_move = math.hypot(telem.robot_x - self._prev_robot_xy[0], telem.robot_y - self._prev_robot_xy[1])
+            step_dyaw = abs(self._wrap_angle(telem.robot_yaw - self._prev_robot_yaw))
+            if step_move < 0.012 and (abs(ang_z) > 0.45 or step_dyaw > 0.05):
+                self._inplace_spin_ticks += 1
+                self._spin_accum_rad += max(step_dyaw, abs(ang_z) * self.DT)
+            elif step_move >= 0.018 or abs(lin_x) >= 0.05:
+                self._inplace_spin_ticks = 0
+                self._spin_accum_rad = max(0.0, self._spin_accum_rad * 0.65)
+            else:
+                self._inplace_spin_ticks = max(0, self._inplace_spin_ticks - 1)
+                self._spin_accum_rad = max(0.0, self._spin_accum_rad * 0.90)
+        self._prev_robot_xy = (telem.robot_x, telem.robot_y)
+        self._prev_robot_yaw = telem.robot_yaw
+
+        cell_now = (
+            int(round(telem.robot_x / self.aggregator.SPATIAL_CELL_M)),
+            int(round(telem.robot_y / self.aggregator.SPATIAL_CELL_M)),
+        )
+        newly_visited_cell = cell_now not in self._visited_cells
+        self._visited_cells.add(cell_now)
+        self._recent_positions.append((telem.robot_x, telem.robot_y))
+        if len(self._recent_positions) > 30:
+            self._recent_positions.pop(0)
+        recent_spread = 0.0
+        if len(self._recent_positions) >= 10:
+            cx_r = float(np.mean([p[0] for p in self._recent_positions]))
+            cy_r = float(np.mean([p[1] for p in self._recent_positions]))
+            recent_spread = max(math.hypot(px - cx_r, py - cy_r) for px, py in self._recent_positions)
 
         ex_r, ey_r = self._elder_torso_xy(telem)
         elder_dist = math.hypot(ex_r - telem.robot_x, ey_r - telem.robot_y)
@@ -2082,6 +2463,14 @@ class GazeboCareEnv(gym.Env):
         belief_progress = (
             (self._prev_belief_dist - belief_dist) if self._prev_belief_dist is not None else 0.0
         )
+        threat_dist_now = (
+            perc.primary_dist_m
+            if (perc is not None and perc.primary is not None)
+            else elder_dist
+        )
+        flee_dist_gain = (
+            (threat_dist_now - self._prev_threat_dist) if self._prev_threat_dist is not None else 0.0
+        )
         reacquired_visual = (not self._prev_person_visible) and self.last_person_visible and self.step_count > 1
         near_collision = telem.min_lidar_dist_m < 0.26 or (clear_sight and elder_dist < 0.34)
         loud_active = self.aggregator.is_loud_sound_active(self.sim_time)
@@ -2089,6 +2478,29 @@ class GazeboCareEnv(gym.Env):
         reward = 0.0
         if near_collision:
             reward -= 1.5
+        # (Req #2) Anti-in-place-spinning penalty + blind extreme floor/ceiling pitch penalty
+        if (self._inplace_spin_ticks >= 4 or self._spin_accum_rad > 2.4) and cmd.motion_style != "cowering":
+            reward -= 0.32 if self._spin_accum_rad > 4.0 else 0.20
+        if (not self.last_person_visible) and abs(self.neck_pitch) > 1.15 and cmd.motion_style != "cowering":
+            reward -= 0.08
+
+        # (Req #1 & #3a) Face-check reward with 2-axis 180-deg neck pan/tilt preference over body spinning!
+        if perc is not None and perc.primary_visible and perc.primary is not None and not self.elder_falling:
+            if perc.just_verified_face:
+                reward += 0.45
+            elif perc.just_inferred_by_wm:
+                reward += 0.30
+            elif perc.primary.identity_source == "unverified":
+                face_ang_err = math.hypot(perc.primary_face_yaw_err, perc.primary_face_pitch_err)
+                reward += 0.28 * max(0.0, math.cos(min(face_ang_err, math.pi)))
+                neck_effort = abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad)
+                if neck_effort >= 0.05 and abs(ang_z) < 0.35:
+                    reward += 0.12  # Prefer convenient 2-axis neck tilt/pan over spinning the body!
+                elif abs(perc.primary_bearing_rad) <= 1.35 and abs(ang_z) > 0.65:
+                    reward -= 0.12
+                if raw_action.intent == HighLevelIntent.INITIATE_GREETING:
+                    reward -= 0.30  # Never relax/greet before checking face or WM identity!
+
         if self.elder_falling:
             # STRICT visual fall reward: reward camera lock & close visual confirmation;
             # before visual sight, reward RL for investigating sound/WM belief!
@@ -2103,18 +2515,26 @@ class GazeboCareEnv(gym.Env):
                     reward -= 0.35
             else:
                 if self.fall_verified or self.fall_confirmed_active:
-                    # Strong penalty for losing camera sight of a visually confirmed fall!
                     reward -= 0.60
                 elif cmd.intent in (HighLevelIntent.CHECK_FALL_AROUND, HighLevelIntent.APPROACH_FRONT):
                     reward += 0.25 + float(np.clip(belief_progress * 2.5, -0.1, 0.40))
                 else:
                     reward -= 0.35
+        elif cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and cmd.motion_style == "startled_flee":
+            # (Req #3) Opposite-direction flee reward: reward moving strictly AWAY from threat!
+            if not near_collision:
+                if flee_dist_gain > 0.005:
+                    reward += 0.40 + float(np.clip(flee_dist_gain * 3.0, 0.0, 0.35))
+                elif flee_dist_gain < -0.01:
+                    reward -= 0.45  # Penalize moving toward the threat while fleeing!
+                else:
+                    reward += 0.10
         elif self.persona == "stranger_visit":
             if elder_dist < 1.30 or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
                 reward -= 0.55
             elif self.caution >= 0.80:
                 if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not near_collision:
-                    reward += 0.35
+                    reward += 0.35 + float(np.clip(flee_dist_gain * 2.5, -0.25, 0.25))
                 elif elder_dist >= 1.75 and raw_action.motion_speed_scale <= 0.50:
                     reward += 0.22
             elif elder_dist >= 1.55 and raw_action.motion_speed_scale <= 0.60:
@@ -2122,30 +2542,35 @@ class GazeboCareEnv(gym.Env):
         elif self.persona == "loud_noise_startle" and loud_active:
             if self.startle_high_caution:
                 if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not near_collision:
-                    reward += 0.55
+                    reward += 0.55 + float(np.clip(flee_dist_gain * 2.0, -0.20, 0.20))
             else:
                 reward += 0.25 if raw_action.intent != HighLevelIntent.SEEK_COVER_OR_COWER else -0.40
         elif self.persona == "novel_environment":
             if raw_action.motion_speed_scale <= 0.60 and not near_collision:
-                reward += 0.18
+                reward += 0.18 + (0.14 if newly_visited_cell else 0.0)
             elif raw_action.motion_speed_scale > 0.78:
                 reward -= 0.25
         elif self.is_plan_home and self.activity_phase == "explore":
-            # Free exploration phase: reward smooth movement & active gaze scanning without collisions
-            if not near_collision and abs(telem.lin_vel) >= 0.04:
-                reward += 0.14
-            if abs(raw_action.neck_yaw_delta_rad) >= 0.03:
+            # (Req #5) Wide-area exploration: reward new cells & spatial spread, penalize lingering in one spot!
+            if not near_collision:
+                if newly_visited_cell:
+                    reward += 0.28
+                if abs(telem.lin_vel) >= 0.04 and recent_spread >= 0.65:
+                    reward += 0.12
+                elif len(self._recent_positions) >= 24 and recent_spread < 0.50:
+                    reward -= 0.15
+            if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.04:
                 reward += 0.05
         elif self.is_plan_home and self.activity_phase == "return_to_owner":
-            # Returning from exploration: reward belief-guided search & visual re-acquisition of owner
             if reacquired_visual:
                 reward += 0.55
             elif post_belief.confidence >= 0.20 and belief_progress > 0.02:
                 reward += 0.18 + float(np.clip(belief_progress * 1.5, 0.0, 0.25))
+            elif not near_collision and newly_visited_cell:
+                reward += 0.12
             elif not near_collision:
-                reward += 0.05
+                reward += 0.04
         else:
-            # Companion phase: roam freely near owner while keeping them in camera FOV (or follow WM prediction!)
             if self.last_person_visible:
                 if 0.70 <= elder_dist <= 2.80 and bearing_err < 0.55:
                     reward += 0.14 + 0.12 * max(0.0, math.cos(bearing_err))
@@ -2169,6 +2594,7 @@ class GazeboCareEnv(gym.Env):
 
         self._prev_person_visible = self.last_person_visible
         self._prev_belief_dist = belief_dist
+        self._prev_threat_dist = threat_dist_now
 
         obs, depth_grid = self.aggregator.build_observation(self.sim_time)
         truncated = self.step_count >= self.max_steps
@@ -2203,35 +2629,96 @@ class GazeboCareEnv(gym.Env):
     def _sync_sensors(self) -> None:
         telem = self.backend.get_telemetry()
         ex_c, ey_c = self._elder_torso_xy(telem)
-        # Camera lens sits ~0.10m ahead of base_link; use actual Gazebo neck_yaw_joint when available!
-        cam_x = telem.robot_x + 0.10 * math.cos(telem.robot_yaw)
-        cam_y = telem.robot_y + 0.10 * math.sin(telem.robot_yaw)
-        neck_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
-        dx = ex_c - cam_x
-        dy = ey_c - cam_y
-        elder_dist = math.hypot(dx, dy)
-        world_angle = math.atan2(dy, dx)
-        cam_bearing = self._wrap_angle(world_angle - (telem.robot_yaw + neck_eff))
-        clear_sight = self._has_clear_sight(telem.robot_x, telem.robot_y, ex_c, ey_c)
+        neck_yaw_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
+        neck_pitch_eff = telem.actual_neck_pitch if telem.actual_neck_pitch is not None else self.neck_pitch
 
-        # STRICT Option B: camera NEVER sees through walls & uses actual Gazebo pose + neck joint!
-        visible = (
-            abs(cam_bearing) <= self.D435_FOV_HALF
-            and 0.22 <= elder_dist <= self.D435_MAX_RANGE
-            and clear_sight
+        # Build ground-truth physical actor list ONLY for virtual 3D camera ray/frustum intersection (NO oracle!)
+        scene_people: list[ScenePersonTruth] = []
+        if self.num_people > 0:
+            scene_people.append(
+                ScenePersonTruth(
+                    slot_key=self.elder_model_name,
+                    true_person_id=self.person_id_label,
+                    x=ex_c,
+                    y=ey_c,
+                    yaw=self.elder_yaw,
+                    is_falling=self.elder_falling,
+                    is_stranger=self.is_stranger_episode,
+                    active=True,
+                )
+            )
+        if self.is_plan_home:
+            park_x_lim = 7.2 if self.is_unseen_studio else 8.0
+            for idx, vst in enumerate(self._visitor_states):
+                if not vst["active"] or vst["x"] > park_x_lim:
+                    continue
+                scene_people.append(
+                    ScenePersonTruth(
+                        slot_key=str(vst["name"]),
+                        true_person_id=("unknown" if self.is_stranger_episode else f"visitor_0{idx + 1}"),
+                        x=float(vst["x"]),
+                        y=float(vst["y"]),
+                        yaw=float(vst["yaw"]),
+                        is_falling=False,
+                        is_stranger=self.is_stranger_episode,
+                        active=True,
+                    )
+                )
+        elif self.num_people >= 2:
+            for idx in range(1, self.num_people):
+                off = ((0.55, 0.35), (-0.55, 0.35), (0.0, 0.70))[min(idx - 1, 2)]
+                scene_people.append(
+                    ScenePersonTruth(
+                        slot_key=f"visitor_{idx}",
+                        true_person_id=("unknown" if self.is_stranger_episode else f"visitor_0{idx}"),
+                        x=ex_c + off[0],
+                        y=ey_c + off[1],
+                        yaw=self.elder_yaw,
+                        is_falling=False,
+                        is_stranger=self.is_stranger_episode,
+                        active=True,
+                    )
+                )
+
+        summary = self.people_tracker.step_perception(
+            robot_x=telem.robot_x,
+            robot_y=telem.robot_y,
+            robot_yaw=telem.robot_yaw,
+            neck_yaw=neck_yaw_eff,
+            neck_pitch=neck_pitch_eff,
+            now_sec=self.sim_time,
+            dt=self.DT,
+            scene_people=scene_people,
+            has_clear_sight=self._has_clear_sight,
+            aggregator=self.aggregator,
         )
+        self._last_perception = summary
+        visible = summary.primary_visible
         self.last_person_visible = visible
 
-        if visible and self.num_people > 0:
+        # Update dynamic intimacy/familiarity strictly from verified or WM-inferred identity (unverified stays wary!)
+        primary = summary.primary
+        if primary is not None and primary.identity_source in ("face_verified", "wm_inferred") and primary.resolved_person_id != "unknown":
+            self.intimacy, self.person_familiarity = self.aggregator.get_person_memory(
+                primary.resolved_person_id, face_match_conf=primary.face_match_conf
+            )
+        elif primary is not None:
+            self.intimacy, self.person_familiarity = 0.15, 0.0
+
+        elder_track = self.people_tracker.tracks.get(self.elder_model_name)
+        elder_visible = bool(elder_track is not None and elder_track.currently_visible)
+        if elder_visible:
             self.belief.update_visual(ex_c, ey_c, self.sim_time, is_falling=self.elder_falling)
             if self.elder_falling:
                 self.fall_confirmed_active = True
+        elif visible and primary is not None:
+            self.belief.update_visual(primary.x, primary.y, self.sim_time, is_falling=primary.is_falling_seen)
         else:
             self.belief.mark_occluded()
 
         if not visible:
             face_emo, qwen_act = "unknown", "none"
-        elif self.elder_falling:
+        elif self.elder_falling and elder_visible:
             face_emo, qwen_act = "sad", "cover_face"
         elif self.persona == "sleepy_rest":
             face_emo, qwen_act = "neutral", "sleepy"
@@ -2246,31 +2733,28 @@ class GazeboCareEnv(gym.Env):
         else:
             face_emo, qwen_act = "neutral", "none"
 
-        fall_lvl = (
-            ("confirmed" if self.elder_fall_hold >= 0.6 else "suspect")
-            if (visible and self.elder_falling)
-            else ""
-        )
+        fall_seen = bool(elder_visible and self.elder_falling)
+        fall_lvl = ("confirmed" if self.elder_fall_hold >= 0.6 else "suspect") if fall_seen else ""
+        resolved_pid = primary.resolved_person_id if (visible and primary is not None) else "unknown"
+        face_conf = primary.face_match_conf if (visible and primary is not None) else 0.0
 
         self.aggregator.update_camera(
             CameraPerceptionPacket(
                 stamp=self.sim_time,
-                person_detected=visible and self.num_people > 0,
-                num_people=self.num_people if visible else 0,
-                person_id=(self.person_id_label if (visible and self.num_people > 0) else "unknown"),
-                rel_dist_m=min(elder_dist, 5.0) if (visible and self.num_people > 0) else 5.0,
-                bearing_rad=self._wrap_angle(world_angle - telem.robot_yaw) if (visible and self.num_people > 0) else 0.0,
-                face_match_conf=(
-                    0.20 if (visible and self.is_stranger_episode) else (0.90 if (visible and self.num_people > 0) else 0.0)
-                ),
+                person_detected=visible,
+                num_people=summary.perceived_num_people,
+                person_id=resolved_pid,
+                rel_dist_m=min(summary.primary_dist_m, 5.0) if visible else 5.0,
+                bearing_rad=summary.primary_bearing_rad if visible else 0.0,
+                face_match_conf=face_conf,
                 face_emotion=face_emo,
                 qwen_action=qwen_act,
-                valence=self.elder_mood if (visible and self.num_people > 0) else 0.0,
-                arousal=0.6 if (visible and self.elder_falling) else 0.25,
-                fall_prob=0.92 if (visible and self.elder_falling) else 0.05,
+                valence=self.elder_mood if visible else 0.0,
+                arousal=0.6 if fall_seen else 0.25,
+                fall_prob=0.92 if fall_seen else 0.05,
                 fall_level=fall_lvl,
-                torso_angle_deg=80.0 if (visible and self.elder_falling) else 5.0,
-                fall_hold_sec=self.elder_fall_hold if (visible and self.elder_falling) else 0.0,
+                torso_angle_deg=80.0 if fall_seen else 5.0,
+                fall_hold_sec=self.elder_fall_hold if fall_seen else 0.0,
                 emergency_suspected=False,
                 depth_grid=telem.depth_grid,
             )
@@ -2288,9 +2772,21 @@ class GazeboCareEnv(gym.Env):
             )
         )
         self.aggregator.update_stm32(
-            Stm32BodyPacket(stamp=self.sim_time, body_touch=False, tilt_deg=0.0, is_lifted=False)
+            Stm32BodyPacket(
+                stamp=self.sim_time,
+                body_touch=(self._last_social_event == "petting"),
+                touch_gesture=("stroke" if self._last_social_event == "petting" else "none"),
+                tilt_deg=0.0,
+                is_lifted=False,
+            )
         )
-        self.aggregator.update_esp32(Esp32FacePacket(stamp=self.sim_time, head_touch=False))
+        self.aggregator.update_esp32(
+            Esp32FacePacket(
+                stamp=self.sim_time,
+                head_touch=(self._last_social_event == "petting"),
+                touch_gesture=("stroke" if self._last_social_event == "petting" else "none"),
+            )
+        )
         prev_mic = self.aggregator.mic
         self.aggregator.update_mic(
             MicInteractionPacket(
@@ -2319,15 +2815,23 @@ class GazeboCareEnv(gym.Env):
                 env_familiarity=self.env_familiarity,
                 wm_surprise=self.wm_surprise,
                 person_familiarity=self.person_familiarity,
-                neck_yaw_rad=self.neck_yaw,
-                neck_pitch_rad=self.neck_pitch,
+                neck_yaw_rad=neck_yaw_eff,
+                neck_pitch_rad=neck_pitch_eff,
             )
         )
 
     def _build_info(self, override_reason: str, collision: bool, intent_name: str = "WAIT") -> dict[str, Any]:
         telem = self.backend.get_telemetry()
         ex_c, ey_c = self._elder_torso_xy(telem)
-        neck_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
+        neck_yaw_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
+        neck_pitch_eff = telem.actual_neck_pitch if telem.actual_neck_pitch is not None else self.neck_pitch
+        perc = self._last_perception
+        primary = perc.primary if perc is not None else None
+        perceived_n = perc.perceived_num_people if perc is not None else 0
+        id_src = primary.identity_source if primary is not None else "none"
+        is_stranger_perceived = bool(
+            primary is not None and (primary.resolved_person_id == "unknown" or primary.identity_source == "unverified")
+        )
         return {
             "persona": self.persona,
             "scenario": self.active_scenario,
@@ -2345,8 +2849,13 @@ class GazeboCareEnv(gym.Env):
             "belief_source": self._last_belief_source,
             "elder_room": self.elder_room,
             "behind_wall": not self._has_clear_sight(telem.robot_x, telem.robot_y, ex_c, ey_c),
-            "num_people": self.num_people,
-            "is_stranger": self.is_stranger_episode,
+            "num_people": perceived_n,
+            "perceived_num_people": perceived_n,
+            "true_num_people": self.num_people,
+            "identity_source": id_src,
+            "face_verified": bool(primary is not None and primary.face_verified),
+            "resolved_person_id": primary.resolved_person_id if primary is not None else "none",
+            "is_stranger": is_stranger_perceived,
             "caution": round(self.caution, 3),
             "env_familiarity": round(self.env_familiarity, 3),
             "activity_confidence": round(self.last_activity_confidence, 3),
@@ -2358,8 +2867,13 @@ class GazeboCareEnv(gym.Env):
             "robot_gesture": self._last_robot_gesture,
             "cover_eyes": self._last_cover_eyes,
             "tremble_intensity": round(self._last_tremble_intensity, 3),
-            "neck_yaw_deg": round(math.degrees(neck_eff), 1),
+            "neck_yaw_deg": round(math.degrees(neck_yaw_eff), 1),
+            "neck_pitch_deg": round(math.degrees(neck_pitch_eff), 1),
             "intimacy": round(self.intimacy, 3),
+            "person_familiarity": round(self.person_familiarity, 3),
+            "social_event": self._last_social_event,
+            "visited_cells": len(self._visited_cells),
+            "inplace_spin_ticks": self._inplace_spin_ticks,
             "loud_sound_active": self.aggregator.is_loud_sound_active(self.sim_time),
             "elder_dist_m": round(math.hypot(ex_c - telem.robot_x, ey_c - telem.robot_y), 3),
             "min_lidar_dist_m": round(telem.min_lidar_dist_m, 3),

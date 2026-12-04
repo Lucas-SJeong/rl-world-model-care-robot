@@ -64,7 +64,7 @@ def test_sdf_worlds_waffle_model_cpp_pkg_and_bridges() -> None:
     assert "<gz_frame_id>base_scan</gz_frame_id>" not in waffle_txt
     assert "<pose>0.074 0.0 -0.002 0 0.06 0</pose>" in waffle_txt
     assert "<pose>0.075 0.0 0.044 0 0 0</pose>" in waffle_txt
-    for part in ("gaze_head_link", "hand_left_link", "hand_right_link", "tremble_fin_link", "/camera/image_raw"):
+    for part in ("gaze_head_link", "neck_pitch_joint", "/mobi/neck_pitch_cmd", "hand_left_link", "hand_right_link", "tremble_fin_link", "/camera/image_raw"):
         assert part in waffle_txt
 
     # 3b) Launch files set frame_prefix="" (connected TF tree without leading '/' disconnect!)
@@ -75,7 +75,7 @@ def test_sdf_worlds_waffle_model_cpp_pkg_and_bridges() -> None:
     # 4) Bridge & STORM configs parse cleanly
     waffle_bridge = yaml.safe_load((LIDAR_PKG_DIR / "config" / "waffle_bridge.yaml").read_text(encoding="utf-8"))
     topics = {item["ros_topic_name"] for item in waffle_bridge}
-    for req in ("/scan", "/odom", "/cmd_vel", "/mobi/neck_yaw_cmd", "/mobi/cover_left_cmd", "/mobi/tremble_cmd"):
+    for req in ("/scan", "/odom", "/cmd_vel", "/mobi/neck_yaw_cmd", "/mobi/neck_pitch_cmd", "/mobi/cover_left_cmd", "/mobi/tremble_cmd"):
         assert req in topics
 
     storm_cfg = yaml.safe_load((LIDAR_PKG_DIR / "config" / "storm_config.yaml").read_text(encoding="utf-8"))
@@ -305,3 +305,63 @@ def test_social_buffering_hud_renderer_and_storm_train_eval_smoke(tmp_path: Path
         scenario="stress_all",
     )
     assert not out_eval.exists()
+
+
+def test_vision_people_tracker_face_id_opposite_flee_and_dynamic_relationships() -> None:
+    """Verify vision-only people count, 2-axis face check/WM inference, opposite flee & relationship updates."""
+    from rl_training.common.people_tracker import PerceivedPeopleTracker, ScenePersonTruth
+    from rl_training.common.schema import NECK_HALF_RANGE_RAD, classify_social_feedback
+
+    assert np.isclose(SafetyShield.NECK_YAW_LIMIT, NECK_HALF_RANGE_RAD, atol=1e-4)
+    assert np.isclose(SafetyShield.NECK_PITCH_MAX, NECK_HALF_RANGE_RAD, atol=1e-4)
+
+    agg = StateAggregator()
+    agg.reset(0.0)
+    agg.person_memory["elder_01"] = {"intimacy": 0.80, "familiarity": 0.90, "trust": 0.85, "interaction_sec": 20.0, "warm_events": 2.0, "negative_events": 0.0}
+    tracker = PerceivedPeopleTracker()
+    clear_all = lambda _x0, _y0, _x1, _y1: True
+
+    # Unseen person behind robot -> 0 perceived
+    s0 = tracker.step_perception(
+        robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.0,
+        now_sec=0.1, dt=0.1,
+        scene_people=[ScenePersonTruth("elder", "elder_01", -2.0, 0.0, 0.0)],
+        has_clear_sight=clear_all, aggregator=agg,
+    )
+    assert s0.perceived_num_people == 0
+
+    # Body seen at pitch=0 -> unverified (wary), then neck pitch UP (+0.62) -> face verified!
+    s1 = tracker.step_perception(
+        robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.0,
+        now_sec=0.2, dt=0.1,
+        scene_people=[ScenePersonTruth("elder", "elder_01", 2.0, 0.0, math.pi)],
+        has_clear_sight=clear_all, aggregator=agg,
+    )
+    assert s1.perceived_num_people == 1 and s1.primary is not None and s1.primary.identity_source == "unverified"
+    s2 = tracker.step_perception(
+        robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.62,
+        now_sec=0.3, dt=0.1,
+        scene_people=[ScenePersonTruth("elder", "elder_01", 2.0, 0.0, math.pi)],
+        has_clear_sight=clear_all, aggregator=agg,
+    )
+    assert s2.just_verified_face and s2.primary is not None and s2.primary.resolved_person_id == "elder_01"
+
+    # Relationship updates: plain_chat << petting, verbal_abuse drops intimacy
+    agg.person_memory["v1"] = {"intimacy": 0.30, "familiarity": 0.30, "trust": 0.30, "interaction_sec": 0.0, "warm_events": 0.0, "negative_events": 0.0}
+    i_pl, _, _ = agg.record_social_interaction("v1", "plain_chat")
+    i_pt, _, _ = agg.record_social_interaction("v1", "petting")
+    sent_ab, kind_ab = classify_social_feedback("꺼져 바보야")
+    assert sent_ab < -0.5 and kind_ab == "verbal_abuse"
+    i_ab, _, c_ab = agg.record_social_interaction("v1", kind_ab)
+    assert i_pt > i_pl + 0.05 and i_ab < i_pt - 0.10 and c_ab > 0.15
+
+    # Opposite-direction cover selection in unseen_studio
+    mock = MockGazeboBackend(initial_min_lidar=2.5, robot_model_name="waffle")
+    env = GazeboCareEnv(
+        backend=mock, max_steps=30, fall_episode_prob=0.0, step_dt=0.10,
+        world_profile="unseen_studio", world_file=LIDAR_PKG_DIR / "worlds" / "unseen_studio.world",
+    )
+    env.reset(seed=7, options={"scenario": "face_id_and_flee"})
+    cx, cy = env._pick_cover_target(0.0, -2.5, 2.2, -2.5)
+    assert cx < 0.0, f"Expected opposite (-X) cover target away from threat at +X, got ({cx}, {cy})"
+    env.close()

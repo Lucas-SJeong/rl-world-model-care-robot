@@ -251,6 +251,30 @@ class StormWorldModel(nn.Module):
         continue_logit = self.continue_head(x).squeeze(-1)
         return prior_logits, reward_symlog, continue_logit
 
+    def predict_prior_state(
+        self,
+        h: torch.Tensor,
+        z_flat: torch.Tensor,
+        action: torch.Tensor,
+        token_history: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance 1 step purely in World Model prior space and decode predicted 52D state.
+
+        Unlike posterior reconstruction (which mirrors current occluded observations), this yields
+        the World Model's true predictive expectation of unseen people, identity familiarity & departures.
+        """
+        prior_logits, _, _ = self.predict_transition(h, z_flat, action)
+        next_z, _ = self.sample_stoch(prior_logits, deterministic=True)
+        next_tok = self.encode_tokens(next_z, action).unsqueeze(1)
+        next_ctx = (
+            torch.cat([token_history[:, 1:, :], next_tok], dim=1)
+            if token_history.shape[1] >= self.cfg.context_len
+            else torch.cat([token_history, next_tok], dim=1)
+        )
+        next_h = self.run_transformer(next_ctx)[:, -1, :]
+        decoded = self.state_decoder(torch.cat([next_h, next_z], dim=-1))
+        return prior_logits, decoded, next_h, next_z, next_ctx
+
     def compute_world_model_loss(
         self,
         states: torch.Tensor,
@@ -380,22 +404,34 @@ class StormActorCritic(nn.Module):
         log_probs = []
         entropies = []
 
-        for _ in range(self.cfg.imagination_horizon):
-            feat = feats[-1]
-            act, lp, ent = self.sample_action(feat.detach(), deterministic=False)
-            prior_logits, rew_sym, cont_logit = wm.predict_transition(h, z, act)
-            next_z, _ = wm.sample_stoch(prior_logits, deterministic=False)
+        # Freeze World Model weights cleanly during Actor-Critic imagination so AC gradients never pollute WM
+        wm_req_grad = [p.requires_grad for p in wm.parameters()]
+        for p in wm.parameters():
+            p.requires_grad_(False)
+        try:
+            for _ in range(self.cfg.imagination_horizon):
+                feat = feats[-1]
+                act, lp, ent = self.sample_action(feat.detach(), deterministic=False)
+                prior_logits, rew_sym, cont_logit = wm.predict_transition(h, z, act)
+                next_z, _ = wm.sample_stoch(prior_logits, deterministic=False)
 
-            next_tok = wm.encode_tokens(next_z, act).unsqueeze(1)
-            ctx = torch.cat([ctx[:, 1:, :], next_tok], dim=1) if ctx.shape[1] >= self.cfg.context_len else torch.cat([ctx, next_tok], dim=1)
-            h = wm.run_transformer(ctx)[:, -1, :]
-            z = next_z
+                next_tok = wm.encode_tokens(next_z, act).unsqueeze(1)
+                ctx = (
+                    torch.cat([ctx[:, 1:, :], next_tok], dim=1)
+                    if ctx.shape[1] >= self.cfg.context_len
+                    else torch.cat([ctx, next_tok], dim=1)
+                )
+                h = wm.run_transformer(ctx)[:, -1, :]
+                z = next_z
 
-            feats.append(torch.cat([h, z], dim=-1))
-            rew_preds.append(symexp(rew_sym))
-            cont_preds.append(torch.sigmoid(cont_logit))
-            log_probs.append(lp)
-            entropies.append(ent)
+                feats.append(torch.cat([h, z], dim=-1))
+                rew_preds.append(symexp(rew_sym))
+                cont_preds.append(torch.sigmoid(cont_logit))
+                log_probs.append(lp)
+                entropies.append(ent)
+        finally:
+            for p, req in zip(wm.parameters(), wm_req_grad):
+                p.requires_grad_(req)
 
         feat_seq = torch.stack(feats, dim=1)  # (B, H+1, feat_dim)
         values = symexp(self.forward_critic(feat_seq))  # (B, H+1)
@@ -412,8 +448,10 @@ class StormActorCritic(nn.Module):
             next_ret = rews[:, t] + self.cfg.gamma * conts[:, t] * bootstrap
             returns[:, t] = next_ret
 
-        advantage = (returns - values[:, :-1]).detach()
-        actor_loss = -(lp_seq * advantage + 1e-3 * ent_seq).mean()
+        raw_adv = (returns - values[:, :-1]).detach()
+        adv_scale = raw_adv.std().clamp_min(1.0)
+        advantage = raw_adv / adv_scale
+        actor_loss = -(lp_seq * advantage + 2e-3 * ent_seq).mean()
         critic_loss = F.mse_loss(self.forward_critic(feat_seq[:, :-1].detach()), symlog(returns.detach()))
 
         metrics = {
@@ -487,8 +525,11 @@ class StormDeployPolicy(nn.Module):
         ac_in = torch.cat([h_t, z_flat], dim=-1)
         ac_feat = self.actor_net(ac_in)
         intent_logits = self.intent_head(ac_feat)
-        # Convert intent logits to [-1, 1] scores while keeping argmax identical
-        intent_scores = torch.tanh(intent_logits)
+        # Match training distribution exactly (discrete one-hot in {-1, +1}) so WM prior_head sees zero shift!
+        intent_max = intent_logits.max(dim=-1, keepdim=True).values
+        intent_oh = (intent_logits >= intent_max).to(intent_logits.dtype)
+        intent_oh = intent_oh / intent_oh.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        intent_scores = intent_oh * 2.0 - 1.0
         cont_mean = torch.tanh(self.cont_mean_head(ac_feat))
         raw_action = torch.cat([intent_scores, cont_mean], dim=-1)
 

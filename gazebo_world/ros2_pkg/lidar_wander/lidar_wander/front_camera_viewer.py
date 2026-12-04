@@ -150,33 +150,41 @@ def render_hud_frame(
     draw.rounded_rectangle([(10, 9), (185, 44)], radius=8, fill=(*style_rgb, 235))
     draw.text((22, 16), style_txt, fill=(255, 255, 255, 255), font=f_lg)
 
-    # Person relationship badge in HUD
+    # Person relationship & identity verification badge in HUD (strictly vision-perceived count!)
     is_stranger = bool(status.get("is_stranger", False))
-    n_people = int(status.get("num_people", 1) or 1)
+    n_people = int(status.get("perceived_num_people", status.get("num_people", 0)) or 0)
+    id_src = str(status.get("identity_source", "none"))
+    id_tag = {"face_verified": "얼굴확인", "wm_inferred": "WM추정", "unverified": "미확인!"}.get(id_src, "탐색중")
     intimacy = float(status.get("intimacy", 0.78) or 0.78)
-    if is_stranger:
-        rel_txt = f"◆ 낯선 외부인 {n_people}명 (친밀 {intimacy:.2f})"
+    if n_people == 0:
+        rel_txt = "○ 인지 인원 0명 (시야 탐색 중)"
+        rel_col = (52, 68, 92, 225)
+    elif id_src == "unverified":
+        rel_txt = f"? 미확인 {n_people}명 [얼굴확인중] (경계유지)"
+        rel_col = (210, 120, 20, 235)
+    elif is_stranger:
+        rel_txt = f"◆ 낯선 외부인 {n_people}명 [{id_tag}] (친밀 {intimacy:.2f})"
         rel_col = (225, 48, 48, 230)
     elif intimacy < 0.45:
-        rel_txt = f"◆ 저친밀 방문자 {n_people}명 (친밀 {intimacy:.2f})"
+        rel_txt = f"◆ 방문자 {n_people}명 [{id_tag}] (친밀 {intimacy:.2f})"
         rel_col = (230, 135, 25, 230)
     else:
-        rel_txt = f"● 가족 / 어르신 (친밀 {intimacy:.2f})"
+        rel_txt = f"● 가족 {n_people}명 [{id_tag}] (친밀 {intimacy:.2f})"
         rel_col = (28, 175, 82, 230)
-    draw.rounded_rectangle([(198, 10), (470, 43)], radius=8, fill=rel_col)
-    draw.text((210, 17), rel_txt, fill=(255, 255, 255, 255), font=f_md)
+    draw.rounded_rectangle([(198, 10), (485, 43)], radius=8, fill=rel_col)
+    draw.text((208, 17), rel_txt, fill=(255, 255, 255, 255), font=f_md)
 
-    # Top-right gaze yaw compass indicator
+    # Top-right 2-axis 180-deg neck gaze (Yaw & Pitch) indicator
     neck_deg = float(status.get("neck_yaw_deg", 0.0) or 0.0)
-    draw.rounded_rectangle([(482, 10), (width - 10, 43)], radius=8, fill=(28, 36, 52, 220))
-    draw.text((494, 17), f"응시 시선 Yaw: {neck_deg:+5.1f}°", fill=(115, 235, 255, 255), font=f_md)
-    # Mini yaw gauge bar
-    gx0, gx1, gy = 655, width - 22, 27
+    pitch_deg = float(status.get("neck_pitch_deg", 0.0) or 0.0)
+    draw.rounded_rectangle([(492, 10), (width - 10, 43)], radius=8, fill=(28, 36, 52, 220))
+    draw.text((502, 17), f"목 Y:{neck_deg:+5.1f}° P:{pitch_deg:+5.1f}°", fill=(115, 235, 255, 255), font=f_md)
+    # Mini yaw gauge bar (+/- 90 deg full 180-deg servo range)
+    gx0, gx1, gy = 678, width - 20, 27
     gmid = (gx0 + gx1) // 2
     draw.line([(gx0, gy), (gx1, gy)], fill=(120, 140, 165, 220), width=3)
     draw.line([(gmid, gy - 6), (gmid, gy + 6)], fill=(200, 215, 230, 220), width=2)
-    # Positive yaw = look left
-    marker_x = int(np.clip(gmid - (neck_deg / 70.0) * ((gx1 - gx0) // 2), gx0, gx1))
+    marker_x = int(np.clip(gmid - (neck_deg / 90.0) * ((gx1 - gx0) // 2), gx0, gx1))
     draw.ellipse([(marker_x - 5, gy - 5), (marker_x + 5, gy + 5)], fill=(45, 235, 255, 255))
 
     # Center alerts: Camera-Confirmed Fall Emergency, Sound/WM Investigation, Cover Eyes, or Trembling

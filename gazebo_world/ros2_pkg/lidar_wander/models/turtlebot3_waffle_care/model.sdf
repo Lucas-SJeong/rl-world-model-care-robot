@@ -366,7 +366,23 @@
       </inertial>
     </link>
 
-    <!-- [응시 방향 소형 카메라 헤드] LiDAR 평면(z=0.121) 위 z=0.21에 장착하여 LiDAR 간섭 제로 -->
+    <!-- [2축 180도 목 팬/틸트 서보 + 응시 카메라 헤드] LiDAR 평면(z=0.121) 위 z=0.21에 장착 -->
+    <link name="neck_pan_link">
+      <pose>0.03 0.0 0.21 0 0 0</pose>
+      <inertial>
+        <inertia>
+          <ixx>0.0001</ixx><ixy>0.0</ixy><ixz>0.0</ixz>
+          <iyy>0.0001</iyy><iyz>0.0</iyz><izz>0.0001</izz>
+        </inertia>
+        <mass>0.015</mass>
+      </inertial>
+      <visual name="neck_pedestal_v">
+        <pose>0.0 0.0 -0.025 0 0 0</pose>
+        <geometry><cylinder><radius>0.018</radius><length>0.045</length></cylinder></geometry>
+        <material><ambient>0.22 0.25 0.30 1</ambient><diffuse>0.22 0.25 0.30 1</diffuse></material>
+      </visual>
+    </link>
+
     <link name="gaze_head_link">
       <pose>0.03 0.0 0.21 0 0 0</pose>
       <inertial>
@@ -573,13 +589,24 @@
       </axis>
     </joint>
 
-    <!-- 관절: 응시 카메라 헤드 Yaw + 양손 눈가림 + 떨림 안테나 -->
+    <!-- 관절: 2축 180도 목(Yaw ±90°, Pitch ±90°) + 양손 눈가림 + 떨림 안테나 -->
     <joint name="neck_yaw_joint" type="revolute">
       <parent>base_link</parent>
-      <child>gaze_head_link</child>
+      <child>neck_pan_link</child>
       <axis>
         <xyz>0 0 1</xyz>
-        <limit><lower>-1.25</lower><upper>1.25</upper><effort>2.0</effort><velocity>4.0</velocity></limit>
+        <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.5</effort><velocity>5.0</velocity></limit>
+        <dynamics><damping>0.12</damping></dynamics>
+      </axis>
+    </joint>
+
+    <!-- Pitch 축을 (0, -1, 0)으로 정의: +pitch = 위쪽(사람 얼굴 쳐다보기), -pitch = 아래쪽(바닥/낙상자 주시) -->
+    <joint name="neck_pitch_joint" type="revolute">
+      <parent>neck_pan_link</parent>
+      <child>gaze_head_link</child>
+      <axis>
+        <xyz>0 -1 0</xyz>
+        <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.5</effort><velocity>5.0</velocity></limit>
         <dynamics><damping>0.12</damping></dynamics>
       </axis>
     </joint>
@@ -643,6 +670,7 @@
       <joint_name>wheel_left_joint</joint_name>
       <joint_name>wheel_right_joint</joint_name>
       <joint_name>neck_yaw_joint</joint_name>
+      <joint_name>neck_pitch_joint</joint_name>
       <joint_name>cover_left_joint</joint_name>
       <joint_name>cover_right_joint</joint_name>
       <joint_name>tremble_joint</joint_name>
@@ -651,6 +679,13 @@
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>neck_yaw_joint</joint_name>
       <topic>/mobi/neck_yaw_cmd</topic>
+      <p_gain>6.0</p_gain>
+      <d_gain>0.4</d_gain>
+    </plugin>
+
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>neck_pitch_joint</joint_name>
+      <topic>/mobi/neck_pitch_cmd</topic>
       <p_gain>6.0</p_gain>
       <d_gain>0.4</d_gain>
     </plugin>

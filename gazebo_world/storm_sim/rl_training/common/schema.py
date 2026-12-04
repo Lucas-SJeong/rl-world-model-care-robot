@@ -45,6 +45,7 @@ DEPTH_GRID_SIZE = 64
 NUM_INTENTS = 6  # WAIT, APPROACH, OBSERVE, GREET, CHECK_FALL, SEEK_COVER_OR_COWER
 CONT_ACTION_DIM = 5  # dist_offset, neck_yaw, neck_pitch, expressiveness, motion_speed_scale
 TOTAL_ACTION_DIM = NUM_INTENTS + CONT_ACTION_DIM  # 11
+NECK_HALF_RANGE_RAD = 1.5707963267948966  # +/- 90 deg (full 180-deg pan & tilt servo range)
 
 
 class HighLevelIntent(IntEnum):
@@ -212,25 +213,62 @@ def decode_raw_action(vec: np.ndarray) -> PolicyAction:
     return PolicyAction(
         intent=HighLevelIntent(intent_idx),
         target_dist_offset_m=float(cont[0] * 0.6),
-        neck_yaw_delta_rad=float(cont[1] * 0.20),
-        neck_pitch_delta_rad=float(cont[2] * 0.15),
+        neck_yaw_delta_rad=float(cont[1] * 0.28),
+        neck_pitch_delta_rad=float(cont[2] * 0.28),
         expressiveness_gain=float((cont[3] + 1.0) * 0.5),
         motion_speed_scale=float(0.25 + 0.375 * (cont[4] + 1.0)),
     )
 
 
-def classify_utterance_sentiment(text: str) -> float:
-    """Lightweight Korean sentiment/intent tagger for /interaction/heard (Utterance.msg)."""
+def classify_social_feedback(text: str) -> tuple[float, str]:
+    """Classify Korean utterance into (sentiment in [-1, 1], interaction_kind).
+
+    Distinguishes:
+      - 'verbal_abuse': insults, profanity, hostile dismissal -> negative relationship feedback
+      - 'mild_refusal': polite rest/quiet requests -> mild negative sentiment, no abuse penalty
+      - 'warm_talk': affectionate/intimate praise or gratitude -> improves relationship intimacy
+      - 'plain_chat': casual greeting/small-talk -> familiarity only, negligible intimacy gain
+    """
     cleaned = (text or "").strip().lower()
     if not cleaned:
-        return 0.0
-    negative_kw = ("그만", "싫어", "됐어", "쉴게", "조용히", "가만히", "괜찮으니", "피곤", "저리")
-    positive_kw = ("모비", "이리와", "고마워", "좋아", "반가워", "재밌", "예쁘", "잘했", "안녕")
-    if any(k in cleaned for k in negative_kw):
-        return -1.0
-    if any(k in cleaned for k in positive_kw):
-        return 1.0
-    return 0.0
+        return 0.0, "none"
+    abusive_kw = (
+        "바보",
+        "멍청",
+        "꺼져",
+        "닥쳐",
+        "쓸모없",
+        "짜증",
+        "시끄러",
+        "미친",
+        "죽어",
+        "개새",
+        "씨발",
+        "병신",
+        "저리 가",
+        "저리가",
+        "고철",
+        "망가져",
+        "최악",
+    )
+    mild_refusal_kw = ("그만", "싫어", "됐어", "쉴게", "조용히", "가만히", "괜찮으니", "피곤", "저리")
+    warm_kw = ("사랑", "고마워", "고맙", "좋아", "반가워", "재밌", "예쁘", "예뻐", "잘했", "착하", "최고", "기특", "이리와", "모비")
+    plain_kw = ("안녕", "날씨", "밥", "뭐해", "시간", "몇시", "오늘")
+    if any(k in cleaned for k in abusive_kw):
+        return -1.0, "verbal_abuse"
+    if any(k in cleaned for k in mild_refusal_kw):
+        return -0.6, "mild_refusal"
+    if any(k in cleaned for k in warm_kw):
+        return 1.0, "warm_talk"
+    if any(k in cleaned for k in plain_kw):
+        return 0.15, "plain_chat"
+    return 0.0, "plain_chat"
+
+
+def classify_utterance_sentiment(text: str) -> float:
+    """Lightweight Korean sentiment/intent tagger for /interaction/heard (Utterance.msg)."""
+    sentiment, _kind = classify_social_feedback(text)
+    return sentiment
 
 
 def camera_optical_to_polar(x_right: float, y_down: float, z_forward: float) -> tuple[float, float]:

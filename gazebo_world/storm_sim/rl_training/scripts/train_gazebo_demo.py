@@ -182,6 +182,8 @@ def run_gazebo_storm_training(
         "loud_bang_startle",
         "novel_with_family",
         "moving_owner_wm",
+        "face_id_and_flee",
+        "social_bonding",
     )
 
     def _ep_options(idx: int) -> dict[str, object] | None:
@@ -238,22 +240,18 @@ def run_gazebo_storm_training(
                 act_t, _, _ = ac.sample_action(feat, deterministic=eval_only)
                 action = act_t.squeeze(0).cpu().numpy().astype(np.float32)
 
-                # Decode STORM's predicted 52D elder state + 3-step imagined future path & next prior
-                next_prior_logits, _, _ = wm.predict_transition(h_t, z_flat, act_t)
+                # Decode STORM's prior-predicted 52D state + 3-step imagined future path & next prior
+                next_prior_logits, decoded_prior_t, h_f, z_f, ctx_f = wm.predict_prior_state(
+                    h_t, z_flat, act_t, token_history
+                )
                 prev_prior_logits = next_prior_logits
-                decoded_now = wm.state_decoder(feat).squeeze(0).cpu().numpy().astype(np.float32)
-                future_decoded: list[np.ndarray] = []
-                h_f, z_f, ctx_f = h_t, z_flat, token_history
+                decoded_now = decoded_prior_t.squeeze(0).cpu().numpy().astype(np.float32)
+                future_decoded: list[np.ndarray] = [decoded_now]
                 a_f = act_t
-                for _ in range(3):
-                    pr_f, _, _ = wm.predict_transition(h_f, z_f, a_f)
-                    z_f, _ = wm.sample_stoch(pr_f, deterministic=True)
-                    tok_f = wm.encode_tokens(z_f, a_f).unsqueeze(1)
-                    ctx_f = torch.cat([ctx_f[:, 1:, :], tok_f], dim=1)
-                    h_f = wm.run_transformer(ctx_f)[:, -1, :]
-                    feat_f = torch.cat([h_f, z_f], dim=-1)
-                    future_decoded.append(wm.state_decoder(feat_f).squeeze(0).cpu().numpy().astype(np.float32))
-                    a_f, _, _ = ac.sample_action(feat_f, deterministic=True)
+                for _ in range(2):
+                    a_f, _, _ = ac.sample_action(torch.cat([h_f, z_f], dim=-1), deterministic=True)
+                    _, dec_f_t, h_f, z_f, ctx_f = wm.predict_prior_state(h_f, z_f, a_f, ctx_f)
+                    future_decoded.append(dec_f_t.squeeze(0).cpu().numpy().astype(np.float32))
 
             # Feed online STORM surprise + predicted elder position/path into environment's belief tracker
             env.update_world_model_prediction(online_surprise, decoded_now, future_decoded_seq=future_decoded)
@@ -327,7 +325,12 @@ def run_gazebo_storm_training(
                 phase_map = {"companion": "주인동행", "explore": "자유탐험", "return_to_owner": "주인복귀"}
                 phase_tag = phase_map.get(str(info.get("activity_phase", "")), str(info.get("activity_phase", "")))
                 vis_tag = "시야감지" if info.get("person_visible") else f"가림({info.get('belief_source', 'none')})"
-                crowd_tag = f"{info.get('num_people', 1)}명({'외부인' if info.get('is_stranger') else '가족'})"
+                id_map = {"face_verified": "얼굴확인", "wm_inferred": "WM추정", "unverified": "미확인", "none": "없음"}
+                id_tag = id_map.get(str(info.get("identity_source", "none")), str(info.get("identity_source", "")))
+                n_perc = int(info.get("perceived_num_people", info.get("num_people", 0)))
+                crowd_tag = f"인지{n_perc}명({id_tag}|{'외부' if info.get('is_stranger') else '가족'})"
+                neck_y = float(info.get("neck_yaw_deg", 0.0))
+                neck_p = float(info.get("neck_pitch_deg", 0.0))
                 caut = info.get("caution", 0.0)
                 conf = info.get("activity_confidence", 0.7)
                 fam = info.get("env_familiarity", 0.5)
@@ -339,7 +342,7 @@ def run_gazebo_storm_training(
                 print(
                     f"[Ep {ep_idx:02d} | Step {step:04d}] [{info.get('persona', ''):<16}] "
                     f"의도={info['intent']:<20} | {crowd_tag} 경계={caut:.2f}({style}) "
-                    f"| 친숙={fam:.2f}/확신={conf:.2f}/완충={buf:.2f} | [{phase_tag}]{pmode}(ε={eps:.2f}) "
+                    f"| 목(Y:{neck_y:+.0f}°/P:{neck_p:+.0f}°) | 친숙={fam:.2f}/확신={conf:.2f}/완충={buf:.2f} | [{phase_tag}]{pmode}(ε={eps:.2f}) "
                     f"| {vis_tag} | 거리={info['elder_dist_m']:.2f}m "
                     f"| 상태={fall_tag} | WM놀람={info.get('wm_surprise', 0.0):.2f} | Shield={shield_tag}",
                     flush=True,
@@ -421,6 +424,8 @@ def main() -> int:
             "loud_bang_startle",
             "novel_with_family",
             "moving_owner_wm",
+            "face_id_and_flee",
+            "social_bonding",
             "stress_all",
         ),
         default="auto",

@@ -206,6 +206,7 @@ def evaluate_storm(
             ep_idx += 1
             prev_act = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
             hist = torch.zeros(1, storm_cfg.context_len, storm_cfg.d_model, device=device)
+            prev_prior_eval = torch.zeros(1, storm_cfg.stoch_dims, storm_cfg.stoch_classes, device=device)
             ep_rew = 0.0
             info: dict = {}
             for _ in range(max_steps):
@@ -217,12 +218,19 @@ def evaluate_storm(
                     dg_t = None
                 pa_t = torch.from_numpy(prev_act).unsqueeze(0).to(device)
                 post = wm_raw.encode_posterior_logits(st_t, dg_t)
-                z_flat, _ = wm_raw.sample_stoch(post, deterministic=True)
+                z_flat, post_probs = wm_raw.sample_stoch(post, deterministic=True)
+                unimix = 0.01 / float(storm_cfg.stoch_classes)
+                prior_u = 0.99 * torch.softmax(prev_prior_eval, dim=-1) + unimix
+                kl_v = (post_probs * (torch.log(post_probs.clamp_min(1e-6)) - torch.log(prior_u.clamp_min(1e-6)))).sum(dim=-1).mean()
+                eval_surp = float(torch.tanh(kl_v.clamp_min(0.0) / 1.5).item())
                 tok = wm_raw.encode_tokens(z_flat, pa_t).unsqueeze(1)
                 hist = torch.cat([hist[:, 1:, :], tok], dim=1)
                 h_t = wm_raw.run_transformer(hist)[:, -1, :]
                 act_t, _, _ = ac_raw.sample_action(torch.cat([h_t, z_flat], dim=-1), deterministic=True)
                 action = act_t.squeeze(0).cpu().numpy().astype(np.float32)
+                next_prior_eval, decoded_prior, _, _, _ = wm_raw.predict_prior_state(h_t, z_flat, act_t, hist)
+                prev_prior_eval = next_prior_eval
+                env.update_world_model_prediction(eval_surp, decoded_prior.squeeze(0).cpu().numpy().astype(np.float32))
                 obs, reward, term, trunc, info = env.step(action)
                 ep_rew += reward
                 prev_act = action
@@ -430,9 +438,11 @@ def train(
                 act_t, _, _ = ac_raw.sample_action(feat, deterministic=False)
                 action = act_t.squeeze(0).cpu().numpy().astype(np.float32)
 
-                next_prior_logits, _, _ = wm_raw.predict_transition(h_t, z_flat, act_t)
+                next_prior_logits, decoded_prior_t, _, _, _ = wm_raw.predict_prior_state(
+                    h_t, z_flat, act_t, token_history
+                )
                 prev_prior_logits = next_prior_logits
-                decoded_now = wm_raw.state_decoder(feat).squeeze(0).cpu().numpy().astype(np.float32)
+                decoded_now = decoded_prior_t.squeeze(0).cpu().numpy().astype(np.float32)
 
             env.update_world_model_prediction(online_surprise, decoded_now)
 

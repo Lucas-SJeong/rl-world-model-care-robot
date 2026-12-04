@@ -10,6 +10,7 @@ import numpy as np
 from rl_training.common.schema import (
     ALL_QWEN_ACTIONS,
     DEPTH_GRID_SIZE,
+    NECK_HALF_RANGE_RAD,
     STATE_DIM,
     CameraPerceptionPacket,
     EmotionInternalState,
@@ -92,9 +93,16 @@ class StateAggregator:
             return 0.15, 0.0
         entry = self.person_memory.get(person_id)
         if entry is None:
-            entry = {"intimacy": 0.55, "familiarity": 0.70}
+            entry = {
+                "intimacy": 0.55,
+                "familiarity": 0.70,
+                "trust": 0.60,
+                "interaction_sec": 0.0,
+                "warm_events": 0.0,
+                "negative_events": 0.0,
+            }
             self.person_memory[person_id] = entry
-        return entry["intimacy"], entry["familiarity"]
+        return float(entry["intimacy"]), float(entry["familiarity"])
 
     def update_person_memory(
         self,
@@ -106,10 +114,87 @@ class StateAggregator:
         if not person_id or person_id == "unknown":
             return 0.15, 0.0
         intimacy, familiarity = self.get_person_memory(person_id)
-        intimacy = float(np.clip(intimacy + intimacy_delta, 0.0, 1.0))
-        familiarity = float(np.clip(familiarity + familiarity_delta, 0.0, 1.0))
-        self.person_memory[person_id] = {"intimacy": intimacy, "familiarity": familiarity}
-        return intimacy, familiarity
+        entry = self.person_memory[person_id]
+        entry["intimacy"] = float(np.clip(intimacy + intimacy_delta, 0.0, 1.0))
+        entry["familiarity"] = float(np.clip(familiarity + familiarity_delta, 0.0, 1.0))
+        return entry["intimacy"], entry["familiarity"]
+
+    def record_social_interaction(
+        self,
+        person_id: str,
+        kind: str,
+        intensity: float = 1.0,
+        dt: float = 0.1,
+    ) -> tuple[float, float, float]:
+        """Update per-person relationship dynamically based on qualitative social interaction.
+
+        Returns (intimacy, familiarity, caution_impulse):
+          - 'plain_chat': neutral small talk alone barely improves intimacy (slight familiarity only).
+          - 'calm_presence': cumulative safe acquaintance time gradually builds familiarity and,
+            once sufficient acquaintance time (>= 8s) accrues, slowly nurtures intimacy.
+          - 'petting': affectionate head/body stroking strongly improves intimacy & lowers caution.
+          - 'warm_talk': warm/affectionate dialogue improves intimacy, familiarity, and trust.
+          - 'verbal_abuse': insults/profanity sharply degrade intimacy/trust and spike caution.
+          - 'rude_approach': aggressive/intrusive crowding or rough handling degrades intimacy & spikes caution.
+        """
+        scale = float(np.clip(intensity, 0.1, 2.0))
+        if not person_id or person_id == "unknown":
+            if kind == "verbal_abuse":
+                return 0.08, 0.0, 0.28 * scale
+            if kind == "rude_approach":
+                return 0.08, 0.0, 0.24 * scale
+            return 0.15, 0.0, 0.0
+
+        self.get_person_memory(person_id, face_match_conf=1.0)
+        entry = self.person_memory[person_id]
+        entry.setdefault("trust", float(entry["intimacy"]))
+        entry.setdefault("interaction_sec", 0.0)
+        entry.setdefault("warm_events", 0.0)
+        entry.setdefault("negative_events", 0.0)
+
+        caution_impulse = 0.0
+        if kind == "plain_chat":
+            # Casual small-talk alone does NOT rapidly earn intimacy; only modest familiarity
+            entry["interaction_sec"] += max(0.5, dt)
+            entry["familiarity"] = float(np.clip(entry["familiarity"] + 0.005 * scale, 0.0, 1.0))
+            entry["intimacy"] = float(np.clip(entry["intimacy"] + 0.0015 * scale, 0.0, 1.0))
+        elif kind == "calm_presence":
+            # Getting-to-know-you cumulative safe time slowly improves familiarity, then gentle intimacy
+            inc_t = max(0.0, float(dt))
+            entry["interaction_sec"] += inc_t
+            entry["familiarity"] = float(np.clip(entry["familiarity"] + 0.0035 * inc_t * scale, 0.0, 1.0))
+            if entry["interaction_sec"] >= 8.0 and entry["negative_events"] <= entry["warm_events"] + 1.0:
+                entry["intimacy"] = float(np.clip(entry["intimacy"] + 0.0022 * inc_t * scale, 0.0, 1.0))
+        elif kind == "petting":
+            entry["interaction_sec"] += max(0.5, dt)
+            entry["warm_events"] += 1.0
+            entry["intimacy"] = float(np.clip(entry["intimacy"] + 0.065 * scale, 0.0, 1.0))
+            entry["familiarity"] = float(np.clip(entry["familiarity"] + 0.045 * scale, 0.0, 1.0))
+            entry["trust"] = float(np.clip(entry["trust"] + 0.055 * scale, 0.0, 1.0))
+            caution_impulse = -0.14 * scale
+        elif kind == "warm_talk":
+            entry["interaction_sec"] += max(0.5, dt)
+            entry["warm_events"] += 1.0
+            entry["intimacy"] = float(np.clip(entry["intimacy"] + 0.045 * scale, 0.0, 1.0))
+            entry["familiarity"] = float(np.clip(entry["familiarity"] + 0.030 * scale, 0.0, 1.0))
+            entry["trust"] = float(np.clip(entry["trust"] + 0.040 * scale, 0.0, 1.0))
+            caution_impulse = -0.09 * scale
+        elif kind == "verbal_abuse":
+            entry["negative_events"] += 1.0
+            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.14 * scale, 0.0, 1.0))
+            entry["trust"] = float(np.clip(entry["trust"] - 0.18 * scale, 0.0, 1.0))
+            entry["familiarity"] = float(np.clip(entry["familiarity"] - 0.03 * scale, 0.0, 1.0))
+            caution_impulse = 0.26 * scale
+        elif kind == "rude_approach":
+            entry["negative_events"] += 1.0
+            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.10 * scale, 0.0, 1.0))
+            entry["trust"] = float(np.clip(entry["trust"] - 0.14 * scale, 0.0, 1.0))
+            caution_impulse = 0.22 * scale
+        elif kind == "mild_refusal":
+            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.015 * scale, 0.0, 1.0))
+            caution_impulse = 0.04 * scale
+
+        return float(entry["intimacy"]), float(entry["familiarity"]), float(caution_impulse)
 
     def update_wm_surprise(self, raw_surprise: float, alpha: float = 0.30) -> float:
         """Exponentially smooth online STORM world-model KL surprise into [0, 1]."""
@@ -255,8 +340,8 @@ class StateAggregator:
                 float(np.clip(self.rpi.lidar_left_m / 5.0, 0.0, 1.0)),
                 float(np.clip(self.rpi.lidar_front_m / 5.0, 0.0, 1.0)),
                 float(np.clip(self.rpi.lidar_right_m / 5.0, 0.0, 1.0)),
-                float(np.clip(self.emotion.neck_yaw_rad / 1.22, -1.0, 1.0)),
-                float(np.clip(self.emotion.neck_pitch_rad / 0.61, -1.0, 1.0)),
+                float(np.clip(self.emotion.neck_yaw_rad / NECK_HALF_RANGE_RAD, -1.0, 1.0)),
+                float(np.clip(self.emotion.neck_pitch_rad / NECK_HALF_RANGE_RAD, -1.0, 1.0)),
                 # [20..25] Touch & interaction lock
                 head_touch,
                 body_touch,

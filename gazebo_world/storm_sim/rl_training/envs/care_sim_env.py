@@ -14,6 +14,11 @@ from rl_training.common.affective_model import (
     build_people_cues_from_summary,
 )
 from rl_training.common.elder_belief import ElderBeliefTracker
+from rl_training.common.people_tracker import (
+    PerceivedPeopleTracker,
+    PerceptionSummary,
+    ScenePersonTruth,
+)
 from rl_training.common.safety_shield import SafetyShield
 from rl_training.common.schema import (
     DEPTH_GRID_SIZE,
@@ -67,7 +72,14 @@ class CareSimEnv(gym.Env):
         self.shield = SafetyShield()
         self.belief = ElderBeliefTracker()
         self.affective = ProbabilisticAffectiveEngine()
+        self.people_tracker = PerceivedPeopleTracker()
+        self._last_perception: PerceptionSummary | None = None
         self._online_wm_surprise: float | None = None
+        self._visited_cells: set[tuple[int, int]] = set()
+        self._spin_accum_rad: float = 0.0
+        self._inplace_spin_ticks: int = 0
+        self._prev_threat_dist: float | None = None
+        self._pending_caution_impulse: float = 0.0
 
         state_box = spaces.Box(low=-1.0, high=1.0, shape=(STATE_DIM,), dtype=np.float32)
         if self.use_depth_cnn:
@@ -241,6 +253,8 @@ class CareSimEnv(gym.Env):
                 self.elder_x, self.elder_y = ex, ey
                 break
         self.elder_yaw = float(self.np_random.uniform(-math.pi, math.pi))
+        if self.persona == "stranger_visit":
+            self.robot_yaw = math.atan2(self.elder_y - self.robot_y, self.elder_x - self.robot_x)
 
         self.is_stranger_episode = False
         self.person_id_label = "elder_01"
@@ -310,6 +324,13 @@ class CareSimEnv(gym.Env):
         self.startle_responded_well = False
         self._prev_person_visible = False
         self._prev_belief_dist = None
+        self._prev_threat_dist = None
+        self._visited_cells = set()
+        self._spin_accum_rad = 0.0
+        self._inplace_spin_ticks = 0
+        self._pending_caution_impulse = 0.0
+        self.people_tracker.reset()
+        self._last_perception = None
 
         self.speak_timer = 0.0
         self.since_last_chat_min = float(self.np_random.uniform(3.0, 25.0))
@@ -365,6 +386,22 @@ class CareSimEnv(gym.Env):
         self.robot_trail = [(self.robot_x, self.robot_y)]
 
         self.aggregator.reset(now_sec=0.0)
+        self.aggregator.person_memory["elder_01"] = {
+            "intimacy": 0.78,
+            "familiarity": 0.88,
+            "trust": 0.85,
+            "interaction_sec": 30.0,
+            "warm_events": 4.0,
+            "negative_events": 0.0,
+        }
+        self.aggregator.person_memory["visitor_01"] = {
+            "intimacy": 0.24,
+            "familiarity": 0.25,
+            "trust": 0.30,
+            "interaction_sec": 0.0,
+            "warm_events": 0.0,
+            "negative_events": 0.0,
+        }
         if not is_novel_room:
             self.aggregator.seed_familiar_room(half_extent=self.ROOM_HALF_EXTENT, visit_sec=10.0)
         else:
@@ -399,14 +436,13 @@ class CareSimEnv(gym.Env):
                 else 0.0
             )
         elif cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
-            # Frantically scurry/weave toward shelter behind nearest furniture away from threat
+            # Flee strictly in the OPPOSITE direction away from threat toward shelter!
             cx, cy = self._compute_cover_point()
             dx, dy = cx - self.robot_x, cy - self.robot_y
             dist_c = math.hypot(dx, dy)
-            weave = 0.35 * math.sin(self.sim_time * 7.0)
-            heading_err = self._wrap_angle(math.atan2(dy, dx) + weave - self.robot_yaw)
-            target_v = float(np.clip(0.8 * dist_c, 0.0, max_v)) if (dist_c > 0.25 and abs(heading_err) < 0.9) else 0.0
-            target_w = float(np.clip(2.0 * heading_err, -max_w, max_w))
+            heading_err = self._wrap_angle(math.atan2(dy, dx) - self.robot_yaw)
+            target_v = float(np.clip(0.95 * dist_c, 0.0, max_v)) if (dist_c > 0.25 and abs(heading_err) < 1.05) else 0.0
+            target_w = float(np.clip(1.9 * heading_err, -max_w, max_w))
         elif cmd.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.CHECK_FALL_AROUND):
             # Option B realism: when occluded/unseen, move toward multi-modal belief (sound + memory + WM), NOT ground truth!
             est = self.belief.get_belief(self.sim_time)
@@ -426,16 +462,21 @@ class CareSimEnv(gym.Env):
             target_v = float(np.clip(0.60 * dist_err, -0.06, max_v)) if abs(heading_err) < 0.7 else 0.0
             target_w = float(np.clip(1.8 * heading_err, -max_w, max_w))
         else:
-            # KEEP_DISTANCE_OBSERVE: turn gently toward elder if known, or slowly scan when cautious
+            # KEEP_DISTANCE_OBSERVE: prefer 2-axis 180-deg neck pan/tilt over body rotation when within ±60 deg!
             rel_x = self.elder_x - self.robot_x
             rel_y = self.elder_y - self.robot_y
             heading_err = self._wrap_angle(math.atan2(rel_y, rel_x) - self.robot_yaw)
             target_v = 0.0
-            target_w = float(np.clip(0.8 * heading_err, -0.8 * cmd.speed_scale, 0.8 * cmd.speed_scale))
+            target_w = (
+                float(np.clip(0.8 * heading_err, -0.8 * cmd.speed_scale, 0.8 * cmd.speed_scale))
+                if abs(heading_err) > 0.95
+                else 0.0
+            )
 
         self.lin_vel = 0.6 * self.lin_vel + 0.4 * target_v
         self.ang_vel = 0.6 * self.ang_vel + 0.4 * target_w
 
+        prev_x, prev_y = self.robot_x, self.robot_y
         next_x = self.robot_x + self.lin_vel * math.cos(self.robot_yaw) * self.DT
         next_y = self.robot_y + self.lin_vel * math.sin(self.robot_yaw) * self.DT
         self.robot_yaw = self._wrap_angle(self.robot_yaw + self.ang_vel * self.DT)
@@ -447,6 +488,22 @@ class CareSimEnv(gym.Env):
         else:
             self.robot_x = next_x
             self.robot_y = next_y
+        step_move = math.hypot(self.robot_x - prev_x, self.robot_y - prev_y)
+        if step_move < 0.012 and abs(self.ang_vel) > 0.45:
+            self._inplace_spin_ticks += 1
+            self._spin_accum_rad += abs(self.ang_vel) * self.DT
+        elif step_move >= 0.018:
+            self._inplace_spin_ticks = 0
+            self._spin_accum_rad = max(0.0, self._spin_accum_rad * 0.65)
+        else:
+            self._inplace_spin_ticks = max(0, self._inplace_spin_ticks - 1)
+            self._spin_accum_rad = max(0.0, self._spin_accum_rad * 0.90)
+        cell_now = (
+            int(round(self.robot_x / self.aggregator.SPATIAL_CELL_M)),
+            int(round(self.robot_y / self.aggregator.SPATIAL_CELL_M)),
+        )
+        newly_visited_cell = cell_now not in self._visited_cells
+        self._visited_cells.add(cell_now)
         self.robot_trail.append((self.robot_x, self.robot_y))
         if len(self.robot_trail) > 150:
             self.robot_trail.pop(0)
@@ -457,7 +514,10 @@ class CareSimEnv(gym.Env):
         if self.manual_touch_timer > 0.0:
             self.manual_touch_timer = max(0.0, self.manual_touch_timer - self.DT)
             self.elder_mood = min(1.0, self.elder_mood + 0.04)
-            self.intimacy = min(1.0, self.intimacy + 0.01)
+            self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                self.person_id_label, "petting", intensity=0.35, dt=self.DT
+            )
+            self._pending_caution_impulse += imp
 
         # Update elder state (fall trigger + realistic impact thud sound, or gentle wandering)
         if self.step_count == self.elder_fall_trigger_step:
@@ -501,7 +561,11 @@ class CareSimEnv(gym.Env):
                 if elder_dist <= 2.2 and self.elder_receptivity >= 0.4 and not self.elder_falling:
                     greeted_well = True
                     self.elder_mood = min(1.0, self.elder_mood + 0.25)
-                    self.intimacy = min(1.0, self.intimacy + 0.05)
+                    chat_kind = "warm_talk" if self.elder_mood >= 0.35 else "plain_chat"
+                    self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                        self.person_id_label, chat_kind, dt=self.DT
+                    )
+                    self._pending_caution_impulse += imp
 
         # Trigger scheduled sudden loud sound event
         if self.step_count == self.loud_sound_trigger_step:
@@ -562,8 +626,10 @@ class CareSimEnv(gym.Env):
         # Push simulated sensor streams into StateAggregator
         self._push_sensor_updates(force_camera=False)
 
-        # Compute RL shaped reward (teaches STORM neural policy: visual fall lock, companion gaze, WM re-acquisition!)
+        # Compute RL shaped reward (aligned 1:1 with GazeboCareEnv: anti-spin, 2-axis neck face check,
+        # opposite-direction flee, wide exploration, visual fall lock, companion gaze & WM re-acquisition!)
         elder_dist = math.hypot(self.elder_x - self.robot_x, self.elder_y - self.robot_y)
+        flee_dist_gain = (elder_dist - self._prev_threat_dist) if self._prev_threat_dist is not None else 0.0
         bearing_err = abs(self._wrap_angle(math.atan2(self.elder_y - self.robot_y, self.elder_x - self.robot_x) - (self.robot_yaw + self.neck_yaw)))
         est = self.belief.get_belief(self.sim_time)
         belief_dist = math.hypot(est.x - self.robot_x, est.y - self.robot_y) if est.confidence > 0.15 else elder_dist
@@ -575,6 +641,17 @@ class CareSimEnv(gym.Env):
         reward = 0.0
         if collision or elder_dist < 0.40:
             reward -= 1.5
+        if (self._inplace_spin_ticks >= 4 or self._spin_accum_rad > 2.4) and cmd.motion_style != "cowering":
+            reward -= 0.28 if self._spin_accum_rad > 4.0 else 0.18
+        if (not self.last_person_visible) and abs(self.neck_pitch) > 1.15 and cmd.motion_style != "cowering":
+            reward -= 0.08
+        if self.last_person_visible and not self.elder_falling:
+            desired_fp = math.atan2(1.29, max(0.35, elder_dist))
+            face_pitch_err = abs(desired_fp - (self.neck_pitch - 0.06))
+            if self.is_stranger_episode and face_pitch_err < 0.34 and bearing_err < 0.36:
+                reward += 0.14
+            if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.05 and abs(self.ang_vel) < 0.35:
+                reward += 0.06
         if self.elder_falling:
             if self.last_person_visible:
                 # Camera visually sees fallen elder -> strongly reward approaching close & keeping camera locked on!
@@ -598,9 +675,9 @@ class CareSimEnv(gym.Env):
                     reward -= 0.35
         elif self.persona == "loud_noise_startle" and loud_active:
             if self.startle_high_caution:
-                # High-caution startle: reward seeking cover or cowering/covering eyes instead of rushing in
+                # High-caution startle: reward seeking cover strictly AWAY from threat or cowering
                 if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                    reward += 0.55
+                    reward += 0.55 + float(np.clip(flee_dist_gain * 2.5, -0.25, 0.30))
                     self.startle_responded_well = True
                 elif raw_action.intent == HighLevelIntent.APPROACH_FRONT or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
                     reward -= 0.50
@@ -621,7 +698,7 @@ class CareSimEnv(gym.Env):
                 self.stranger_rushed = True
             elif self.caution >= 0.80:
                 if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                    reward += 0.35
+                    reward += 0.35 + float(np.clip(flee_dist_gain * 2.5, -0.30, 0.30))
                 elif elder_dist >= 1.75 and raw_action.motion_speed_scale <= 0.50:
                     reward += 0.22
                 elif raw_action.motion_speed_scale > 0.70:
@@ -637,10 +714,10 @@ class CareSimEnv(gym.Env):
             if abs(self.neck_yaw) >= 0.28:
                 self.novel_env_scanned = True
             if raw_action.motion_speed_scale <= 0.60 and not collision:
-                reward += 0.18
+                reward += 0.18 + (0.18 if newly_visited_cell else 0.0)
                 self.novel_env_careful_steps += 1
-                if abs(raw_action.neck_yaw_delta_rad) >= 0.04:
-                    reward += 0.06  # active cautious look-around
+                if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.04:
+                    reward += 0.06  # active cautious 2-axis look-around
             elif raw_action.motion_speed_scale > 0.78:
                 reward -= 0.25
         elif self.persona == "sleepy_rest":
@@ -699,6 +776,7 @@ class CareSimEnv(gym.Env):
 
         self._prev_person_visible = self.last_person_visible
         self._prev_belief_dist = belief_dist
+        self._prev_threat_dist = elder_dist
         self.last_reward = float(reward)
         self.episode_reward += self.last_reward
 
@@ -890,6 +968,14 @@ class CareSimEnv(gym.Env):
             self.sim_time,
             future_decoded_seq=future_decoded_seq,
         )
+        self.people_tracker.update_world_model(
+            self.robot_x,
+            self.robot_y,
+            self.robot_yaw,
+            decoded_state_52d,
+            self._online_wm_surprise,
+            self.sim_time,
+        )
 
     def trigger_fall(self) -> None:
         """Immediately trigger an elder fall event for live simulation testing."""
@@ -916,14 +1002,57 @@ class CareSimEnv(gym.Env):
         self._push_sensor_updates(force_camera=False)
 
     def _compute_cover_point(self) -> tuple[float, float]:
-        """Find a shelter spot behind the sofa/obstacle opposite the person/sound source."""
-        ox, oy, r = self._obstacles[0]
-        away_angle = math.atan2(oy - self.elder_y, ox - self.elder_x)
-        standoff = r + self.ROBOT_RADIUS + 0.22
+        """Find a shelter spot strictly in the OPPOSITE direction away from the threat/sound source."""
+        if self.num_people > 0:
+            tx, ty = self.elder_x, self.elder_y
+        elif self.aggregator.is_loud_sound_active(self.sim_time):
+            ang = self.robot_yaw + self.aggregator.mic.sound_bearing_rad
+            tx = self.robot_x + 2.2 * math.cos(ang)
+            ty = self.robot_y + 2.2 * math.sin(ang)
+        else:
+            tx, ty = self.elder_x, self.elder_y
+
+        away_dx = self.robot_x - tx
+        away_dy = self.robot_y - ty
+        away_n = max(1e-4, math.hypot(away_dx, away_dy))
+        away_dx /= away_n
+        away_dy /= away_n
+
         lim = self.ROOM_HALF_EXTENT - self.ROBOT_RADIUS - 0.15
-        cx = float(np.clip(ox + standoff * math.cos(away_angle), -lim, lim))
-        cy = float(np.clip(oy + standoff * math.sin(away_angle), -lim, lim))
-        return cx, cy
+        cands: list[tuple[float, float]] = [
+            (
+                float(np.clip(self.robot_x + 2.4 * away_dx, -lim, lim)),
+                float(np.clip(self.robot_y + 2.4 * away_dy, -lim, lim)),
+            ),
+            (-lim, -lim),
+            (-lim, lim),
+            (lim, -lim),
+            (lim, lim),
+        ]
+        for ox, oy, r in self._obstacles:
+            ang = math.atan2(oy - ty, ox - tx)
+            standoff = r + self.ROBOT_RADIUS + 0.22
+            cands.append(
+                (
+                    float(np.clip(ox + standoff * math.cos(ang), -lim, lim)),
+                    float(np.clip(oy + standoff * math.sin(ang), -lim, lim)),
+                )
+            )
+
+        best_pt = cands[0]
+        best_score = -1e9
+        for cx, cy in cands:
+            if self._check_point_blocked(cx, cy, self.ROBOT_RADIUS):
+                continue
+            dx_c, dy_c = cx - self.robot_x, cy - self.robot_y
+            d_r = max(0.15, math.hypot(dx_c, dy_c))
+            away_dot = (dx_c * away_dx + dy_c * away_dy) / d_r
+            d_t = math.hypot(cx - tx, cy - ty)
+            score = 4.5 * away_dot + d_t - 0.15 * d_r
+            if score > best_score:
+                best_score = score
+                best_pt = (cx, cy)
+        return best_pt
 
     def move_elder_to(self, x: float, y: float) -> None:
         """Move elder inside living room bounds (used by interactive map click)."""

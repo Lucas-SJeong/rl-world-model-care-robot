@@ -9,6 +9,7 @@ import numpy as np
 from rl_training.common.affective_model import AffectiveSnapshot, _sigmoid
 from rl_training.common.schema import (
     ESP32_FACES,
+    NECK_HALF_RANGE_RAD,
     HighLevelIntent,
     PolicyAction,
     RobotCommand,
@@ -41,10 +42,10 @@ class SafetyShield:
     CHAT_COOLDOWN_MIN = 2.0
     EMERGENCY_KEYWORDS = ("도와줘", "살려", "아이고", "넘어졌", "쓰러졌", "아파", "119")
 
-    NECK_YAW_LIMIT = 1.22
-    NECK_PITCH_MIN = -0.44
-    NECK_PITCH_MAX = 0.61
-    NECK_MAX_SLEW_RAD = 0.18
+    NECK_YAW_LIMIT = NECK_HALF_RANGE_RAD  # +/- 90 deg (full 180-deg pan servo)
+    NECK_PITCH_MIN = -NECK_HALF_RANGE_RAD  # -90 deg down (full 180-deg tilt servo)
+    NECK_PITCH_MAX = NECK_HALF_RANGE_RAD  # +90 deg up (full 180-deg tilt servo)
+    NECK_MAX_SLEW_RAD = 0.28
 
     def __init__(self, delegate_confirmed_fall: bool = False, seed: int | None = None) -> None:
         self.delegate_confirmed_fall = delegate_confirmed_fall
@@ -87,7 +88,9 @@ class SafetyShield:
         yielded_to_fall_response = False
         overrides: list[str] = []
 
-        # Base neck target from current position + policy delta, clamped & slew-limited
+        # Base 2-axis 180-deg neck target from RL policy delta, clamped & slew-limited (RL-first!)
+        rl_yaw_cmd = abs(float(action.neck_yaw_delta_rad))
+        rl_pitch_cmd = abs(float(action.neck_pitch_delta_rad))
         desired_yaw = emo.neck_yaw_rad + float(
             np.clip(action.neck_yaw_delta_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
         )
@@ -95,11 +98,20 @@ class SafetyShield:
             np.clip(action.neck_pitch_delta_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
         )
 
+        # Gentle 2-axis neck assist ONLY when RL isn't actively steering the neck itself:
+        # - For an unverified person (face_match_conf < 0.45), gently tilt camera toward their face height!
         if cam.person_detected:
-            yaw_err = float(
-                np.clip(cam.bearing_rad - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
-            )
-            desired_yaw = 0.5 * desired_yaw + 0.5 * (emo.neck_yaw_rad + yaw_err)
+            if rl_yaw_cmd < 0.05:
+                yaw_err = float(
+                    np.clip(cam.bearing_rad - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+                )
+                desired_yaw = 0.70 * desired_yaw + 0.30 * (emo.neck_yaw_rad + yaw_err)
+            if rl_pitch_cmd < 0.05 and cam.face_match_conf < 0.45 and cam.fall_prob < 0.5:
+                est_face_pitch = math.atan2(1.29, max(0.45, float(cam.rel_dist_m)))
+                pitch_step = float(
+                    np.clip(est_face_pitch - emo.neck_pitch_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+                )
+                desired_pitch = 0.60 * desired_pitch + 0.40 * (emo.neck_pitch_rad + pitch_step)
 
         target_dist_m = float(
             np.clip(
@@ -219,10 +231,12 @@ class SafetyShield:
             face = "surprised" if (loud_active and loud_age < 0.6) else "worried"
             gesture = "flinch" if (loud_active and loud_age < 0.7) else "droop"
             gaze = "search"
-            scan_target = 0.65 * math.sin(now_t * 4.5)
-            desired_yaw = emo.neck_yaw_rad + float(
-                np.clip(scan_target - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
-            )
+            # Preserve RL neck pan during flee; only gently glance around if RL keeps neck idle
+            if rl_yaw_cmd < 0.05:
+                scan_target = 0.55 * math.sin(now_t * 3.2)
+                desired_yaw = emo.neck_yaw_rad + float(
+                    np.clip(scan_target - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+                )
             if loud_active:
                 overrides.append("LOUD_SOUND_SEEK_COVER")
         elif loud_active:
@@ -271,11 +285,12 @@ class SafetyShield:
                 hesitation_pause = (env_fam < 0.72 or caution >= 0.70) and ((int(round(emo.stamp * 10.0)) % 30) >= 27)
             if hesitation_pause:
                 stop_wheels = True
-            scan_target = 0.48 * math.sin(emo.stamp * 2.2)
-            scan_step = float(
-                np.clip(scan_target - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
-            )
-            desired_yaw = 0.45 * desired_yaw + 0.55 * (emo.neck_yaw_rad + scan_step)
+            if rl_yaw_cmd < 0.05 and not (cam.person_detected and cam.face_match_conf < 0.45):
+                scan_target = 0.48 * math.sin(emo.stamp * 2.2)
+                scan_step = float(
+                    np.clip(scan_target - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+                )
+                desired_yaw = 0.55 * desired_yaw + 0.45 * (emo.neck_yaw_rad + scan_step)
         elif caution >= 0.30:
             motion_style = "cautious"
             cont_spd = float(aff.speed_scale) if aff is not None else (0.55 + 0.20 * activity_confidence)
