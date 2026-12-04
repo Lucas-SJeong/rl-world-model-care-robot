@@ -371,6 +371,7 @@ def train(
     live_export_path: Path | None = None,
     max_minutes: float = 0.0,
     use_tdmpc2: bool | None = None,
+    scenario: str = "auto",
 ) -> Path:
     raw_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     hw_cfg = raw_cfg["hardware"]
@@ -446,7 +447,14 @@ def train(
     buffer = EpisodeReplayBuffer(state_dim=storm_cfg.state_dim, use_depth_cnn=storm_cfg.use_depth_cnn)
     writer = SummaryWriter(log_dir=str(log_dir))
 
-    obs, _ = env.reset(seed=seed)
+    def _ep_reset_opts(ep_n: int) -> dict[str, object] | None:
+        if scenario == "emotion_showcase":
+            return {"scenario": "emotion_showcase"}
+        if ep_n % 5 == 4:
+            return {"scenario": "emotion_showcase"}
+        return None
+
+    obs, _ = env.reset(seed=seed, options=_ep_reset_opts(0))
     ep_reward = 0.0
     ep_count = 0
     best_eval_reward = -1e9
@@ -547,7 +555,7 @@ def train(
                     pbar.set_postfix(ep=ep_count, rew=f"{ep_reward:.1f}", wm=f"{last_wm_loss:.3f}", rem=f"{rem_min:.1f}m")
                 else:
                     pbar.set_postfix(ep=ep_count, rew=f"{ep_reward:.1f}", wm=f"{last_wm_loss:.3f}")
-                obs, _ = env.reset(seed=seed + ep_count)
+                obs, _ = env.reset(seed=seed + ep_count, options=_ep_reset_opts(ep_count))
                 hybrid.reset_episode(seed=seed + ep_count)
                 ep_reward = 0.0
                 prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
@@ -747,6 +755,12 @@ def main() -> int:
         action="store_true",
         help="Disable joint TD-MPC2 Safe-MPPI co-training (run STORM v2 only)",
     )
+    parser.add_argument(
+        "--scenario",
+        choices=("auto", "emotion_showcase"),
+        default="auto",
+        help="Training scenario mix ('auto' mixes all tasks + emotion showcase; 'emotion_showcase' focuses on 8 emotions + affirm/refuse)",
+    )
     args = parser.parse_args()
     train(
         config_path=args.config,
@@ -761,6 +775,7 @@ def main() -> int:
         live_export_path=args.live_export_path,
         max_minutes=args.max_minutes,
         use_tdmpc2=(False if args.no_tdmpc2 else None),
+        scenario=args.scenario,
     )
     return 0
 

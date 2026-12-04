@@ -283,6 +283,16 @@ def render_hud_frame(
     elif cover_eyes:
         draw.rounded_rectangle([(width // 2 - 180, 64), (width // 2 + 180, 102)], radius=10, fill=(135, 45, 200, 220))
         draw.text((width // 2 - 148, 73), "펭귄팔로 몸·얼굴 감싸는 중 (웅크림)", fill=(255, 255, 255, 255), font=f_lg)
+    elif status.get("showcase_caption"):
+        cap = str(status["showcase_caption"])
+        draw.rounded_rectangle([(12, 62), (width - 12, 96)], radius=10, fill=(24, 92, 168, 225))
+        draw.text((24, 70), cap, fill=(255, 255, 255, 255), font=f_md)
+
+    inter_list = status.get("organic_intersections") or []
+    if isinstance(inter_list, list) and len(inter_list) > 0:
+        chips = " · ".join(f"{REGIME_KO.get(str(k), str(k))} {float(v):.2f}" for k, v in inter_list[:3])
+        draw.rounded_rectangle([(12, height - 92), (width - 12, height - 66)], radius=7, fill=(18, 24, 38, 210))
+        draw.text((22, height - 86), f"감정 교집합: [{chips}]", fill=(165, 240, 205, 255), font=f_sm)
 
     if tremble >= 0.20:
         wave = "~~~" if int(now_sec * 8) % 2 == 0 else "≈≈≈"

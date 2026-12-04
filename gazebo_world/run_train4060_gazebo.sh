@@ -21,7 +21,7 @@ set -euo pipefail
 #   --scenario NAME   일반화/과적합 검증 시나리오:
 #                     auto | unseen_fall_behind_wall | stranger_crowd | loud_bang_startle |
 #                     novel_with_family | moving_owner_wm | face_id_and_flee | social_bonding |
-#                     lookalike_mismatch | name_call_seek | stress_all
+#                     lookalike_mismatch | name_call_seek | emotion_showcase | stress_all
 #   --venv PATH       Python 가상환경 경로 (기본: $MOBI_VENV 또는 ~/mobi_wsl_venv)
 #   --headless        GUI 및 카메라 창 없이 헤드리스 실행
 #   --no-camera       정면 카메라 뷰어 창만 끄고 Gazebo만 실행
@@ -73,7 +73,7 @@ done
 
 if [[ -z "${WORLD_NAME}" ]]; then
     case "${SCENARIO}" in
-        unseen_fall_behind_wall|novel_with_family|moving_owner_wm|face_id_and_flee|social_bonding|lookalike_mismatch|name_call_seek|stress_all)
+        unseen_fall_behind_wall|novel_with_family|moving_owner_wm|face_id_and_flee|social_bonding|lookalike_mismatch|name_call_seek|emotion_showcase|stress_all)
             WORLD_NAME="unseen_studio" ;;
         *)
             WORLD_NAME="plan_home" ;;
@@ -213,6 +213,11 @@ if [[ "${NO_TDMPC2}" == "true" ]]; then
     TDMPC2_ARGS=(--no-tdmpc2)
 fi
 
+SCEN_TRAIN_ARG=()
+if [[ "${SCENARIO}" == "emotion_showcase" ]]; then
+    SCEN_TRAIN_ARG=(--scenario emotion_showcase)
+fi
+
 case "${MODE}" in
     train-only|offline)
         TOTAL_STEPS="${STEPS:-0}"
@@ -235,6 +240,7 @@ case "${MODE}" in
             --log-dir "${STORM_SIM_DIR}/runs/storm_4060_trained" \
             --save-path "${TRAINED_CKPT}" \
             --auto-export-onnx \
+            "${SCEN_TRAIN_ARG[@]}" \
             "${TDMPC2_ARGS[@]}" \
             "${RESUME_ARGS[@]}"
         echo ""
@@ -346,6 +352,7 @@ case "${MODE}" in
             --log-dir "${STORM_SIM_DIR}/runs/storm_4060_fast" \
             --save-path "${STORM_SIM_DIR}/checkpoints/storm_4060.pt" \
             --auto-export-onnx \
+            "${SCEN_TRAIN_ARG[@]}" \
             "${TDMPC2_ARGS[@]}" \
             "${RESUME_ARGS[@]}"
         ;;

@@ -161,6 +161,7 @@ STRESS_SCENARIOS = (
     "social_bonding",
     "lookalike_mismatch",
     "name_call_seek",
+    "emotion_showcase",
 )
 
 ALL_PERSONAS = (
@@ -1013,6 +1014,8 @@ class GazeboCareEnv(gym.Env):
         self._owner_call_followup_received: bool = False
         self._owner_call_resumed_explore: bool = False
         self._last_command_stance: str = "none"
+        self._showcase_caption: str = ""
+        self._showcase_neglect_sec: float = 0.0
 
     def get_organic_emotion_context(self) -> tuple[np.ndarray, int]:
         """Return (continuous 9D intersecting emotion vector, command_stance_id) for TD-MPC2 expressive actor."""
@@ -1767,6 +1770,9 @@ class GazeboCareEnv(gym.Env):
             eff_opts.setdefault("persona", "normal_chat")
             eff_opts.setdefault("name_call", True)
             eff_opts.setdefault("name_call_step", 6)
+        elif scenario == "emotion_showcase":
+            eff_opts.setdefault("persona", "normal_chat")
+            eff_opts.setdefault("name_call", False)
 
         # Select scenario persona
         req_persona = eff_opts.get("persona")
@@ -1832,8 +1838,16 @@ class GazeboCareEnv(gym.Env):
             telem_now = self.backend.get_telemetry()
             rx, ry, ryaw = telem_now.robot_x, telem_now.robot_y, telem_now.robot_yaw
             if first_live_start:
-                # Match world SDF spawn pose directly (for family/WM/stranger live scenarios, place human in starting room)
-                if self.is_unseen_studio:
+                # Match world SDF spawn pose directly (for family/WM/stranger/showcase scenarios, place human in starting room)
+                if scenario == "emotion_showcase":
+                    if self.is_unseen_studio:
+                        self.elder_x, self.elder_y, self.elder_yaw = -2.40, -2.90, math.pi
+                        self.elder_room = "lounge"
+                    else:
+                        self.elder_x, self.elder_y, self.elder_yaw = 0.90, -2.45, -1.57
+                        self.elder_room = "living"
+                    self.backend.set_entity_pose(self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw)
+                elif self.is_unseen_studio:
                     if scenario in ("novel_with_family", "moving_owner_wm", "stranger_crowd", "face_id_and_flee", "social_bonding"):
                         self.elder_x, self.elder_y, self.elder_yaw = -2.35, -2.45, 0.70
                         self.elder_room = "lounge"
@@ -1870,18 +1884,18 @@ class GazeboCareEnv(gym.Env):
                         self.elder_room = "hall"
                         self.elder_x, self.elder_y = 0.55, 0.30
                         self.elder_yaw = -1.57
-                elif scenario in ("novel_with_family", "moving_owner_wm"):
-                    # Start with owner in clear sight in the unseen studio so social buffering & pillar WM-tracking trigger immediately!
+                elif scenario in ("novel_with_family", "moving_owner_wm", "emotion_showcase"):
+                    # Start with owner in clear sight so social buffering / WM-tracking / emotion showcase triggers immediately!
                     if self.is_unseen_studio:
-                        rx, ry, ryaw = -4.20, -3.00, 0.25
+                        rx, ry, ryaw = -4.20, -3.00, (0.05 if scenario == "emotion_showcase" else 0.25)
                         self.elder_room = "lounge"
-                        self.elder_x, self.elder_y = -2.35, -2.45
-                        self.elder_yaw = 0.70
+                        self.elder_x, self.elder_y = (-2.40, -2.90) if scenario == "emotion_showcase" else (-2.35, -2.45)
+                        self.elder_yaw = math.pi if scenario == "emotion_showcase" else 0.70
                     else:
-                        rx, ry, ryaw = 0.30, -0.40, 1.57
-                        self.elder_room = "hall"
-                        self.elder_x, self.elder_y = 0.30, 1.20
-                        self.elder_yaw = 0.0
+                        rx, ry, ryaw = 0.90, -4.15, 1.57
+                        self.elder_room = "living" if scenario == "emotion_showcase" else "hall"
+                        self.elder_x, self.elder_y = (0.90, -2.45) if scenario == "emotion_showcase" else (0.30, 1.20)
+                        self.elder_yaw = -1.57 if scenario == "emotion_showcase" else 0.0
                 else:
                     spawn_choices = (
                         [(-4.20, -3.00, 0.0), (0.00, -2.80, 1.57), (0.00, 3.00, -1.57)]
@@ -1975,6 +1989,8 @@ class GazeboCareEnv(gym.Env):
         self._owner_call_followup_received = False
         self._owner_call_resumed_explore = False
         self._last_command_stance = "none"
+        self._showcase_caption = "주인 옆 안정 상태 — 행복/평온" if scenario == "emotion_showcase" else ""
+        self._showcase_neglect_sec = 0.0
 
         self.elder_fall_hold = 0.0
         self.fall_verified = False
@@ -2306,6 +2322,10 @@ class GazeboCareEnv(gym.Env):
                 1.0,
             )
         )
+        since_owner_sec = max(
+            max(0.0, self.sim_time - self.aggregator.last_owner_interaction_sec),
+            self._showcase_neglect_sec,
+        )
         org_snap = self.organic_emotions.step(
             now_sec=self.sim_time,
             dt=self.DT,
@@ -2314,7 +2334,7 @@ class GazeboCareEnv(gym.Env):
             caution=self.caution,
             primary_intimacy=self.intimacy,
             family_mean_intimacy=self.aggregator.get_family_mean_intimacy(),
-            since_owner_interaction_sec=max(0.0, self.sim_time - self.aggregator.last_owner_interaction_sec),
+            since_owner_interaction_sec=since_owner_sec,
             loud_sound_energy=loud_energy,
             owner_threat=owner_threat,
             self_threat=self_threat,
@@ -3095,7 +3115,56 @@ class GazeboCareEnv(gym.Env):
                 self.intimacy, self.person_familiarity, _ = self.aggregator.record_social_interaction(
                     pid_now, "calm_presence", dt=self.DT
                 )
-                # Periodic petting / affectionate touch or warm/abusive speech in bonding/face-id scenarios
+                # Live 8-emotion showcase scenario: cleanly cycles all organic emotions + affirm/refuse stances in Gazebo!
+        if self.active_scenario == "emotion_showcase":
+            cyc = ((self.step_count - 1) % 240) + 1
+            if cyc == 1:
+                self._showcase_neglect_sec = 0.0
+                self.is_stranger_episode = False
+                self.num_people = 1
+                self.elder_mood = 0.60
+                self.env_familiarity = 1.0
+                self.aggregator.seed_familiar_room(half_extent=3.5, visit_sec=12.0)
+                self._showcase_caption = "[1/8 행복·안정] 친숙한 집 + 주인 옆 → 공포·놀람 완충"
+            elif cyc == 25:
+                self._showcase_neglect_sec = 0.0
+                self.elder_mood = 0.85
+                self.receive_utterance("모비야 정말 고마워 따라와!", speaker_pid="elder_01")
+                self.organic_emotions.record_praise_or_pet(1.3)
+                self.organic_emotions.record_small_win(0.9)
+                self._last_social_event = "petting"
+                self._showcase_caption = "[2/8 기쁨+긍정] 칭찬·쓰다듬음 + '따라와' → 기쁨 & 긍정(끄덕)"
+            elif cyc == 55:
+                self.receive_utterance("음... 저쩌고 뭐였지?", speaker_pid="elder_01")
+                self.organic_emotions.record_unclear_or_idle_call(overload_conditions=0)
+                self._showcase_caption = "[3/8 갸우뚱] 용건 없음 / 의미 불명 발화 → 고개 갸우뚱"
+            elif cyc == 85:
+                self.receive_utterance("따라와 그리고 앉아 그리고 노래해 그리고 불 켜 줘", speaker_pid="elder_01")
+                self._showcase_caption = "[4/8 어지러움+부정] 4조건 과부하 명령 → 어지러움 & 부정(도리도리)"
+            elif cyc in (115, 125, 135):
+                self.elder_mood = -0.65
+                self.receive_utterance("저리 가 시끄러워 바보야", speaker_pid="elder_01")
+                self._showcase_caption = "[5/8 삐짐+침울/슬픔 교집합] 욕설 반응 (주인 친밀도 하한 0.45 보호)"
+            elif cyc == 150:
+                self._showcase_neglect_sec = 140.0
+                self.elder_mood = -0.25
+                self._showcase_caption = "[6/8 침울/슬픔] 주인 장시간 무관심·무접촉 → 축 처짐"
+            elif cyc == 185:
+                self._showcase_neglect_sec = 0.0
+                self.wm_surprise = 0.90
+                self.aggregator.record_loud_sound(self.sim_time, level=0.95, bearing_rad=0.35)
+                self._pending_caution_impulse += 0.65
+                self._showcase_caption = "[7/8 놀람+공포 교집합] 돌발 굉음 + 위협 상황 → 움찔·눈가림"
+            elif cyc == 215:
+                self._pending_caution_impulse = -0.75
+                self.wm_surprise = 0.08
+                self.elder_mood = 0.85
+                self.receive_utterance("놀랐지 모비야 괜찮아 사랑해!", speaker_pid="elder_01")
+                self.organic_emotions.record_praise_or_pet(1.5)
+                self._last_social_event = "petting"
+                self._showcase_caption = "[8/8 행복 회복] 쓰다듬음·위로 → 기쁨+행복 & 안정 복귀"
+
+        # Periodic petting / affectionate touch or warm/abusive speech in bonding/face-id scenarios
                 if self.active_scenario == "social_bonding" and self.step_count % 25 == 0:
                     if self.step_count <= 100:
                         self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
@@ -3628,7 +3697,11 @@ class GazeboCareEnv(gym.Env):
             "expression_style_id": self._last_expressive_style,
             "organic_dominant": self.organic_emotions.last_snapshot.dominant_regime,
             "organic_secondary": self.organic_emotions.last_snapshot.secondary_regime,
+            "organic_intersections": [
+                [k, round(v, 2)] for k, v in self.organic_emotions.last_snapshot.active_intersections(thresh=0.22)[:3]
+            ],
             "command_stance": self.organic_emotions.last_snapshot.command_stance,
+            "showcase_caption": self._showcase_caption,
             "life_satisfaction": round(self.organic_emotions.last_snapshot.life_satisfaction, 3),
             "attention_deficit": round(self.organic_emotions.last_snapshot.attention_deficit, 3),
             "owner_call_stage": self._owner_call_stage,

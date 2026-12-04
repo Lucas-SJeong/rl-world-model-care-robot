@@ -527,4 +527,14 @@ def test_organic_emotions_intimacy_floors_command_stance_and_owner_call_resume()
             resumed = True
             break
     assert resumed
+
+    env.max_steps = 240
+    env.reset(seed=11, options={"scenario": "emotion_showcase"})
+    seen_doms, seen_stances = set(), set()
+    for _ in range(230):
+        _, _, _, _, inf_sc = env.step(np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32))
+        seen_doms.add(inf_sc["organic_dominant"])
+        if inf_sc["command_stance"] != "none":
+            seen_stances.add(inf_sc["command_stance"])
+    assert len(seen_doms) >= 5 and {"affirm", "refuse"}.issubset(seen_stances)
     env.close()

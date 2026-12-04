@@ -234,6 +234,7 @@ def run_gazebo_storm_training(
         "social_bonding",
         "lookalike_mismatch",
         "name_call_seek",
+        "emotion_showcase",
     )
 
     def _ep_options(idx: int) -> dict[str, object] | None:
@@ -443,17 +444,25 @@ def run_gazebo_storm_training(
                 style = info.get("motion_style", "calm")
                 shield_tag = info["override_reason"] or "정상"
                 gaze_b = str(info.get("gaze_behavior", "owner_focus"))
+                emo_dom = str(info.get("organic_dominant", info.get("emotion_regime", "calm")))
+                emo_sec = str(info.get("organic_secondary", "none"))
+                emo_sty = int(info.get("expression_style_id", 0))
+                st_str = str(info.get("command_stance", "none"))
+                emo_tag = f"{emo_dom}{('+' + emo_sec) if emo_sec not in ('none', emo_dom) else ''}#{emo_sty}"
+                if st_str != "none":
+                    emo_tag += f"[{st_str}]"
                 td_str = (
                     f" | MPPI비용={last_td_info['tdmpc2/pred_cost']:.2f}"
                     if "tdmpc2/pred_cost" in last_td_info
                     else ""
                 )
+                cap_str = f" | {info['showcase_caption']}" if info.get("showcase_caption") else ""
                 print(
                     f"[Ep {ep_idx:02d} | Step {step:04d}] [{info.get('persona', ''):<16}] "
-                    f"의도={info['intent']:<20} | {crowd_tag} 경계={caut:.2f}({style}) "
+                    f"의도={info['intent']:<20} | {crowd_tag} 경계={caut:.2f}({style}) 감정={emo_tag} "
                     f"| 목(Y:{neck_y:+.0f}°/P:{neck_p:+.0f}°,{gaze_b}) | 친숙={fam:.2f}/확신={conf:.2f}/완충={buf:.2f} | [{phase_tag}]{pmode}(ε={eps:.2f}) "
                     f"| {vis_tag} | 거리={info['elder_dist_m']:.2f}m "
-                    f"| 상태={fall_tag} | WM놀람={info.get('wm_surprise', 0.0):.2f}{td_str} | Shield={shield_tag}",
+                    f"| 상태={fall_tag} | WM놀람={info.get('wm_surprise', 0.0):.2f}{td_str} | Shield={shield_tag}{cap_str}",
                     flush=True,
                 )
 
@@ -550,6 +559,7 @@ def main() -> int:
             "social_bonding",
             "lookalike_mismatch",
             "name_call_seek",
+            "emotion_showcase",
             "stress_all",
         ),
         default="auto",

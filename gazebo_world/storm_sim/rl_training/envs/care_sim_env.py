@@ -34,6 +34,8 @@ from rl_training.common.schema import (
     RobotCommand,
     RpiBasePacket,
     Stm32BodyPacket,
+    analyze_command_utterance,
+    classify_social_feedback,
     decode_raw_action,
     default_appearance_signature,
     make_lookalike_appearance,
@@ -336,6 +338,18 @@ class CareSimEnv(gym.Env):
 
         # Optional lookalike-stranger or directional "모비야" name-call event
         opts_dict = options or {}
+        self.active_scenario = str(opts_dict.get("scenario", "auto") or "auto")
+        if self.active_scenario == "emotion_showcase":
+            self.persona = "normal_chat"
+            self.is_stranger_episode = False
+            self.person_id_label = "elder_01"
+            self.num_people = 1
+            self.elder_mood = 0.55
+            self.elder_receptivity = 0.90
+            # Keep elder visible ahead for interactive emotion showcase stimuli
+            self.elder_x, self.elder_y = 1.65, 0.15
+            self.elder_yaw = math.pi
+            self.robot_x, self.robot_y, self.robot_yaw = 0.0, 0.0, 0.0
         self.lookalike_of_pid = str(opts_dict.get("lookalike_of", "") or "")
         if self.lookalike_of_pid:
             self.is_stranger_episode = True
@@ -646,6 +660,51 @@ class CareSimEnv(gym.Env):
         ):
             self.elder_yaw = math.atan2(self.robot_y - self.elder_y, self.robot_x - self.elder_x)
 
+        # Organic emotion training stimuli: rich multi-emotion + affirm/refuse experience for STORM + TD-MPC2
+        if self.active_scenario == "emotion_showcase":
+            st = self.step_count % 240
+            if st == 15:
+                self.organic_emotions.record_praise_or_pet(1.2)
+                self.organic_emotions.record_small_win(0.9)
+                self.organic_emotions.evaluate_command_stance(self.sim_time, 0.85, condition_count=1, stochastic=False)
+                self.elder_mood = 0.80
+                self.aggregator.record_social_interaction("elder_01", "petting", dt=self.DT)
+            elif st == 45:
+                self.organic_emotions.record_unclear_or_idle_call(overload_conditions=0)
+                self.wm_surprise = max(self.wm_surprise, 0.45)
+            elif st == 75:
+                cmd_i = analyze_command_utterance("따라와 그리고 앉아 그리고 노래해 그리고 불 켜")
+                self.organic_emotions.evaluate_command_stance(
+                    self.sim_time, 0.85, condition_count=cmd_i["condition_count"], stochastic=False
+                )
+            elif st == 105:
+                self.organic_emotions.record_verbal_abuse(self.intimacy, env_familiarity=self.env_familiarity, intensity=1.35)
+                self.elder_mood = -0.60
+                self.aggregator.mic.utterance_sentiment = -1.0
+                self.aggregator.mic.utterance_stamp = self.sim_time
+            elif st == 135:
+                self.aggregator.last_owner_interaction_sec = max(0.0, self.sim_time - 120.0)
+            elif st == 170:
+                self.aggregator.record_loud_sound(self.sim_time, level=0.92, bearing_rad=0.45)
+                self.wm_surprise = 0.85
+            elif st == 205:
+                self.organic_emotions.record_praise_or_pet(1.3)
+                self.aggregator.last_owner_interaction_sec = self.sim_time
+                self.elder_mood = 0.75
+        elif self.persona == "normal_chat" and self.step_count in (32, 84, 128) and self.np_random.random() < 0.45:
+            # Periodic natural social stimuli during offline RL training (no reward disruption)
+            roll = int(self.np_random.integers(0, 5))
+            if roll == 0:
+                self.organic_emotions.record_unclear_or_idle_call(overload_conditions=0)
+            elif roll == 1:
+                self.organic_emotions.evaluate_command_stance(self.sim_time, self.intimacy, condition_count=3)
+            elif roll == 2:
+                self.organic_emotions.record_verbal_abuse(self.intimacy, env_familiarity=self.env_familiarity, intensity=0.9)
+            elif roll == 3:
+                self.organic_emotions.record_praise_or_pet(0.8)
+            else:
+                self.organic_emotions.evaluate_command_stance(self.sim_time, self.intimacy, condition_count=1)
+
         # Update spatial familiarity, world-model surprise proxy & multi-factor caution
         self.env_familiarity = self.aggregator.record_spatial_pose(self.robot_x, self.robot_y, dt=self.DT)
         loud_active = self.aggregator.is_loud_sound_active(self.sim_time)
@@ -696,6 +755,32 @@ class CareSimEnv(gym.Env):
             )
             self.caution = snap.caution
             self.aggregator.last_affective = snap
+
+        # Advance coupled 8-emotion organic intersection engine (synchronized with GazeboCareEnv!)
+        org_snap = self.organic_emotions.step(
+            now_sec=self.sim_time,
+            dt=self.DT,
+            wm_surprise=self.wm_surprise,
+            env_familiarity=self.env_familiarity,
+            caution=self.caution,
+            primary_intimacy=self.intimacy,
+            family_mean_intimacy=self.aggregator.get_family_mean_intimacy(),
+            since_owner_interaction_sec=max(0.0, self.sim_time - self.aggregator.last_owner_interaction_sec),
+            loud_sound_energy=(
+                float(self.aggregator.mic.ambient_noise_level) if loud_active else 0.0
+            ),
+            owner_threat=(1.0 if self.elder_falling else 0.0),
+            self_threat=(
+                1.0 if self.aggregator.rpi.min_lidar_dist_m < 0.35
+                else (0.8 if (self.is_stranger_episode and self.num_people >= 2 and self.caution >= 0.6) else 0.0)
+            ),
+            identity_mismatch=bool(self.aggregator.camera.identity_mismatch),
+            stochastic=True,
+        )
+        self.aggregator.last_organic_emotion = org_snap
+        self.joy = float(np.clip(0.5 * self.joy + 0.5 * max(org_snap.joy, org_snap.happiness), 0.0, 1.0))
+        self.gloom = float(np.clip(0.5 * self.gloom + 0.5 * max(org_snap.gloom_sad, 0.75 * org_snap.sulky), 0.0, 1.0))
+        self.worry = float(np.clip(0.5 * self.worry + 0.5 * org_snap.fear, 0.0, 1.0))
 
         # Push simulated sensor streams into StateAggregator
         self._push_sensor_updates(force_camera=False)
