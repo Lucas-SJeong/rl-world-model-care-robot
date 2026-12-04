@@ -22,6 +22,9 @@ set -euo pipefail
 #                     auto | unseen_fall_behind_wall | stranger_crowd | loud_bang_startle |
 #                     novel_with_family | moving_owner_wm | face_id_and_flee | social_bonding |
 #                     lookalike_mismatch | name_call_seek | emotion_showcase | stress_all
+#   --eval-only       --mode eval 의 단축 옵션 (최신 학습 체크포인트로 3D 시뮬레이션 즉시 실행)
+#   --use-best        eval 시 최신 체크포인트 대신 최고 평가점수(_best.pt) 우선 사용
+#   --device DEV      추론/학습 장치 선택: auto | cuda | cpu
 #   --venv PATH       Python 가상환경 경로 (기본: $MOBI_VENV 또는 ~/mobi_wsl_venv)
 #   --headless        GUI 및 카메라 창 없이 헤드리스 실행
 #   --no-camera       정면 카메라 뷰어 창만 끄고 Gazebo만 실행
@@ -34,6 +37,8 @@ MINUTES="40"
 RESUME=""
 WORLD_NAME=""
 SCENARIO="auto"
+USE_BEST="false"
+DEVICE_OPT="auto"
 VENV_DIR="${MOBI_VENV:-$HOME/mobi_wsl_venv}"
 HEADLESS="false"
 CAMERA_VIEW="true"
@@ -44,6 +49,12 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --mode)
             MODE="$2"; shift 2 ;;
+        --eval-only|--eval|--sim)
+            MODE="eval"; shift ;;
+        --use-best)
+            USE_BEST="true"; shift ;;
+        --device)
+            DEVICE_OPT="$2"; shift 2 ;;
         --steps)
             STEPS="$2"; shift 2 ;;
         --minutes)
@@ -105,6 +116,9 @@ TRAINED_CKPT="${STORM_SIM_DIR}/checkpoints/storm_4060_trained.pt"
 TRAINED_BEST="${STORM_SIM_DIR}/checkpoints/storm_4060_trained_best.pt"
 ALT_TRAINED_BEST="${REPO_ROOT}/rl_training/checkpoints/storm_4060_trained_best.pt"
 ALT_TRAINED_CKPT="${REPO_ROOT}/rl_training/checkpoints/storm_4060_trained.pt"
+HOME_TRAINED_CKPT="${HOME}/care-robot/rl_training/checkpoints/storm_4060_trained.pt"
+HOME_TRAINED_BEST="${HOME}/care-robot/rl_training/checkpoints/storm_4060_trained_best.pt"
+HOME_LIVE_CKPT="${HOME}/ros2_ws/src/lidar_wander/models/storm/storm_4060_latest.pt"
 
 if [[ "${SOFTWARE_GL}" == "true" ]]; then
     export LIBGL_ALWAYS_SOFTWARE=1
@@ -251,26 +265,43 @@ case "${MODE}" in
         ;;
 
     eval|sim)
-        TOTAL_STEPS="${STEPS:-2000}"
+        TOTAL_STEPS="${STEPS:-0}"
         EVAL_CKPT="${RESUME}"
         if [[ -z "${EVAL_CKPT}" ]]; then
-            for cand in "${TRAINED_BEST}" "${TRAINED_CKPT}" "${LIVE_CKPT}" "${ALT_TRAINED_BEST}" "${ALT_TRAINED_CKPT}"; do
-                if [[ -f "${cand}" ]]; then
-                    EVAL_CKPT="${cand}"
-                    break
-                fi
-            done
+            if [[ "${USE_BEST}" == "true" ]]; then
+                for cand in "${TRAINED_BEST}" "${ALT_TRAINED_BEST}" "${HOME_TRAINED_BEST}"; do
+                    if [[ -f "${cand}" ]]; then
+                        if [[ -z "${EVAL_CKPT}" || "${cand}" -nt "${EVAL_CKPT}" ]]; then
+                            EVAL_CKPT="${cand}"
+                        fi
+                    fi
+                done
+            fi
+            if [[ -z "${EVAL_CKPT}" ]]; then
+                for cand in "${TRAINED_CKPT}" "${LIVE_CKPT}" "${TRAINED_BEST}" "${ALT_TRAINED_CKPT}" "${ALT_TRAINED_BEST}" "${HOME_TRAINED_CKPT}" "${HOME_LIVE_CKPT}" "${HOME_TRAINED_BEST}"; do
+                    if [[ -f "${cand}" ]]; then
+                        if [[ -z "${EVAL_CKPT}" || "${cand}" -nt "${EVAL_CKPT}" ]]; then
+                            EVAL_CKPT="${cand}"
+                        fi
+                    fi
+                done
+            fi
         fi
         if [[ -z "${EVAL_CKPT}" || ! -f "${EVAL_CKPT}" ]]; then
             echo "[오류] 학습된 체크포인트를 찾지 못했습니다. 먼저 --mode train-only 로 학습하거나 --resume 경로를 지정하세요." >&2
             exit 1
         fi
+        if [[ "${DEVICE_OPT}" == "auto" ]] && pgrep -f "rl_training/algorithms/train_storm.py" >/dev/null 2>&1; then
+            echo "[Launcher] 백그라운드 GPU 학습(train_storm.py) 감지 → 학습 OOM 방지를 위해 시뮬레이션 추론을 CPU(12Hz)로 안전 실행합니다."
+            DEVICE_OPT="cpu"
+        fi
+        export DISPLAY="${DISPLAY:-:0}"
         echo "=================================================================="
-        echo " [MODE: eval] 학습 모델 3D Gazebo 시뮬레이션 관전 (2배속 + 정면 카메라 HUD)"
+        echo " [MODE: eval] 최신 학습 모델 3D Gazebo 시뮬레이션 관전 (2배속 + 정면 카메라 HUD)"
         echo " Config : ${CONFIG_FILE}"
         echo " World  : ${WORLD_NAME} (spawn=${SPAWN_X}, ${SPAWN_Y}) | Scenario: ${SCENARIO}"
         echo " Ckpt   : ${EVAL_CKPT}"
-        echo " Steps  : ${TOTAL_STEPS}"
+        echo " Device : ${DEVICE_OPT} | Steps: ${TOTAL_STEPS} (0=무제한, 에피소드 경계 자동 핫리로드)"
         echo "=================================================================="
         setsid ros2 launch lidar_wander plan_home.launch.py world:="${WORLD_NAME}" x_pose:="${SPAWN_X}" y_pose:="${SPAWN_Y}" use_sim_time:=true headless:="${HEADLESS}" &
         PGIDS+=($!)
@@ -286,6 +317,7 @@ case "${MODE}" in
             --scenario "${SCENARIO}" \
             --sim-speed 2.0 \
             --eval-only \
+            --device "${DEVICE_OPT}" \
             --resume "${EVAL_CKPT}" \
             --total-steps "${TOTAL_STEPS}" \
             --episode-steps 260 \

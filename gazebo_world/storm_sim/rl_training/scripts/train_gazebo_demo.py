@@ -135,6 +135,7 @@ def run_gazebo_storm_training(
     eval_only: bool = False,
     scenario: str = "auto",
     use_tdmpc2: bool | None = None,
+    device_override: str | None = None,
 ) -> Path:
     raw_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     hw_cfg = raw_cfg["hardware"]
@@ -142,9 +143,11 @@ def run_gazebo_storm_training(
     td_yaml = raw_cfg.get("tdmpc2", {})
     enable_tdmpc2 = bool(td_yaml.get("enabled", True)) if use_tdmpc2 is None else bool(use_tdmpc2)
 
-    device = torch.device(
-        "cuda" if (hw_cfg.get("device", "cuda") == "cuda" and torch.cuda.is_available()) else "cpu"
-    )
+    if device_override in ("cpu", "cuda"):
+        dev_name = "cuda" if (device_override == "cuda" and torch.cuda.is_available()) else "cpu"
+    else:
+        dev_name = "cuda" if (hw_cfg.get("device", "cuda") == "cuda" and torch.cuda.is_available()) else "cpu"
+    device = torch.device(dev_name)
     amp_dtype = resolve_amp_dtype(hw_cfg.get("amp_dtype", "float16"), device)
     use_amp = device.type == "cuda" and amp_dtype in (torch.float16, torch.bfloat16)
     _ensure_cudnn_ready(device, amp_dtype)
@@ -163,7 +166,9 @@ def run_gazebo_storm_training(
     tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device) if tdmpc2_cfg is not None else None
     td_ready = False
     td_updates = 0
+    resume_mtime: float = -1.0
     if resume_path is not None and resume_path.exists():
+        resume_mtime = float(resume_path.stat().st_mtime)
         ckpt = torch.load(resume_path, map_location=device, weights_only=True)
         ckpt_cfg = StormConfig.from_dict(ckpt["storm_config"])
         wm = StormWorldModel(ckpt_cfg).to(device)
@@ -261,14 +266,17 @@ def run_gazebo_storm_training(
 
     mode_tag = "EVAL(추론전용)" if eval_only else "TRAIN(실시간학습)"
     td_tag = "ON(Safe-MPPI)" if tdmpc2 is not None else "OFF"
+    steps_label = "무제한(Ctrl+C 종료)" if total_steps <= 0 else str(total_steps)
     print(
         f"[Gazebo-STORM+TD-MPC2:{mode_tag}] 시작 | config={config_path.name} | world={world_profile} | scenario={scenario} "
-        f"| backend={backend} | depth_cnn={storm_cfg.use_depth_cnn} | tdmpc2={td_tag} | device={device} ({amp_dtype}) | speed={sim_speed:.1f}x | total_steps={total_steps}",
+        f"| backend={backend} | depth_cnn={storm_cfg.use_depth_cnn} | tdmpc2={td_tag} | device={device} ({amp_dtype}) | speed={sim_speed:.1f}x | total_steps={steps_label}",
         flush=True,
     )
     last_td_info: dict[str, float] = {}
+    step = 0
     try:
-        for step in range(1, total_steps + 1):
+        while total_steps <= 0 or step < total_steps:
+            step += 1
             with torch.no_grad():
                 if isinstance(obs, dict):
                     st_t = torch.from_numpy(obs["state"]).unsqueeze(0).to(device)
@@ -502,6 +510,27 @@ def run_gazebo_storm_training(
                         flush=True,
                     )
                 ep_idx += 1
+                # In eval_only mode, automatically hot-reload newer weights if background training saved an update!
+                if eval_only and resume_path is not None and resume_path.exists():
+                    try:
+                        cur_mtime = float(resume_path.stat().st_mtime)
+                        if cur_mtime > resume_mtime + 0.5:
+                            new_ckpt = torch.load(resume_path, map_location=device, weights_only=True)
+                            load_storm_checkpoint(wm, ac, new_ckpt)
+                            if tdmpc2 is not None and "tdmpc2_state_dict" in new_ckpt:
+                                load_tdmpc2_checkpoint(tdmpc2, new_ckpt)
+                                td_updates = int(new_ckpt.get("tdmpc2_updates", td_updates))
+                            wm.eval()
+                            ac.eval()
+                            if tdmpc2 is not None:
+                                tdmpc2.eval()
+                            resume_mtime = cur_mtime
+                            print(
+                                f"  -> [Hot-Reload] 최신 학습 체크포인트 자동 반영 완료 (td_updates={td_updates})",
+                                flush=True,
+                            )
+                    except Exception:
+                        pass
                 ep_reward = 0.0
                 ep_stats = {
                     "steps": 0, "collisions": 0, "fall_occ": 0, "fall_conf": 0, "fall_ver": 0,
@@ -579,7 +608,7 @@ def main() -> int:
     parser.add_argument(
         "--live-export-path",
         type=Path,
-        default=Path(__file__).resolve().parents[3] / "ros2_pkg" / "lidar_wander" / "models" / "storm" / "storm_4060_latest.pt",
+        default=Path.home() / "ros2_ws" / "src" / "lidar_wander" / "models" / "storm" / "storm_4060_latest.pt",
     )
     parser.add_argument("--save-every", type=int, default=200)
     parser.add_argument("--print-every", type=int, default=10)
@@ -593,6 +622,12 @@ def main() -> int:
         "--no-tdmpc2",
         action="store_true",
         help="Disable TD-MPC2 Safe-MPPI refinement (run STORM v2 only)",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cuda", "cpu"),
+        default="auto",
+        help="Inference/training device override (default: auto from YAML)",
     )
     args = parser.parse_args()
     run_gazebo_storm_training(
@@ -613,6 +648,7 @@ def main() -> int:
         eval_only=args.eval_only,
         scenario=args.scenario,
         use_tdmpc2=(False if args.no_tdmpc2 else None),
+        device_override=(None if args.device == "auto" else args.device),
     )
     return 0
 
