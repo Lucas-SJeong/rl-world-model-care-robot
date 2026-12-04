@@ -10,6 +10,7 @@ Subscribes to:
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import json
 import math
 import os
@@ -51,20 +52,54 @@ PHASE_KO: dict[str, str] = {
 }
 
 
+def _font_supports_hangul(font: ImageFont.FreeTypeFont) -> bool:
+    """Verify the font actually renders Hangul glyphs instead of .notdef tofu boxes."""
+    try:
+        m_notdef = np.array(font.getmask("\uffff"))
+        m_ga = np.array(font.getmask("가"))
+        m_nak = np.array(font.getmask("낙"))
+        if m_ga.size == 0 or m_nak.size == 0:
+            return False
+        if m_ga.shape == m_notdef.shape and np.array_equal(m_ga, m_notdef):
+            return False
+        if m_nak.shape == m_notdef.shape and np.array_equal(m_nak, m_notdef):
+            return False
+        if m_ga.shape == m_nak.shape and np.array_equal(m_ga, m_nak):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=16)
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
-        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/mnt/c/Windows/Fonts/malgunbd.ttf",
+        "/mnt/c/Windows/Fonts/malgun.ttf",
+        "/mnt/c/Windows/Fonts/gulim.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/truetype/unfonts-core/UnDotumBold.ttf",
+        "/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     )
+    fallback: ImageFont.FreeTypeFont | None = None
     for path in candidates:
         if os.path.isfile(path):
             try:
-                return ImageFont.truetype(path, size=size)
+                f = ImageFont.truetype(path, size=size)
+                if _font_supports_hangul(f):
+                    return f
+                if fallback is None:
+                    fallback = f
             except Exception:
                 continue
-    return ImageFont.load_default()
+    return fallback if fallback is not None else ImageFont.load_default()
 
 
 def render_hud_frame(
@@ -174,15 +209,20 @@ def render_hud_frame(
     fam = float(status.get("env_familiarity", status.get("storm_env_familiarity", 0.5)) or 0.5)
     buf = float(status.get("social_buffer", 0.0) or 0.0)
     eps = float(status.get("explore_epsilon", 0.15) or 0.15)
-    pmode = PATROL_KO.get(str(status.get("patrol_mode", "")), str(status.get("patrol_mode", "탐색")))
-    phase = PHASE_KO.get(str(status.get("activity_phase", "")), str(status.get("activity_phase", "")))
-    phase_str = f"[{phase}] " if phase else ""
+    if status.get("fall_confirmed"):
+        phase_str = "[낙상비상] "
+        pmode = "카메라 지속 주시" if status.get("person_visible") else "시야 재포착"
+    else:
+        pmode = PATROL_KO.get(str(status.get("patrol_mode", "")), str(status.get("patrol_mode", "탐색")))
+        phase = PHASE_KO.get(str(status.get("activity_phase", "")), str(status.get("activity_phase", "")))
+        phase_str = f"[{phase}] " if phase else ""
     dist_m = float(status.get("elder_dist_m", 0.0) or 0.0)
+    lidar_m = float(status.get("min_lidar_dist_m", 0.0) or 0.0)
     vis = "시야감지" if status.get("person_visible") else f"가림({belief_src})"
 
     line1 = (
-        f"경계 {caut:.2f} | 확신 {conf:.2f} | 친숙 {fam:.2f} | 완충 {buf:.2f} | "
-        f"{phase_str}{pmode}(ε={eps:.2f}) | {vis} ({dist_m:.2f}m)"
+        f"경계 {caut:.2f} | 확신 {conf:.2f} | 친숙 {fam:.2f} | "
+        f"{phase_str}{pmode}(ε={eps:.2f}) | {vis} {dist_m:.2f}m | LiDAR {lidar_m:.2f}m"
     )
     draw.text((12, height - 54), line1, fill=(235, 242, 252, 255), font=f_md)
     legend = "3D 명찰 범례:  [초록 원형]=가족(어르신)   [빨강 마름모]=낯선 외부인   [주황 마름모]=저친밀 방문자   [하늘 포인터]=카메라 시선"

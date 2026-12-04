@@ -58,7 +58,7 @@ try:  # Guard ROS 2 imports so Windows unit tests run via MockGazeboBackend
     from nav_msgs.msg import Odometry, Path as RosPath
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import JointState, LaserScan
     from std_msgs.msg import Float64, String
 
     HAS_ROS2 = True
@@ -69,12 +69,14 @@ try:  # Persistent Gazebo Harmonic transport client (avoids spawning `gz service
     import gz.transport13 as gz_transport
     from gz.msgs10.boolean_pb2 import Boolean as GzBoolean
     from gz.msgs10.pose_pb2 import Pose as GzPose
+    from gz.msgs10.pose_v_pb2 import Pose_V as GzPoseV
 
     HAS_GZ_TRANSPORT = True
 except ImportError:  # pragma: no cover
     gz_transport = None  # type: ignore[assignment]
     GzBoolean = None  # type: ignore[assignment]
     GzPose = None  # type: ignore[assignment]
+    GzPoseV = None  # type: ignore[assignment]
     HAS_GZ_TRANSPORT = False
 
 
@@ -179,6 +181,11 @@ class GazeboTelemetry:
     depth_grid: np.ndarray = field(
         default_factory=lambda: np.ones((1, DEPTH_GRID_SIZE, DEPTH_GRID_SIZE), dtype=np.float32)
     )
+    actual_neck_yaw: float | None = None
+    has_gz_world_pose: bool = False
+    elder_gz_x: float | None = None
+    elder_gz_y: float | None = None
+    elder_gz_yaw: float | None = None
     stamp: float = 0.0
 
 
@@ -281,6 +288,7 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
         )
         self.node.create_subscription(Odometry, "/odom", self._on_odom, 10)
         self.node.create_subscription(LaserScan, self.scan_topic, self._on_scan, qos_sensor)
+        self.node.create_subscription(JointState, "/joint_states", self._on_joint_states, 10)
 
         if self.use_twist_stamped:
             self.pub_cmd = self.node.create_publisher(TwistStamped, "/cmd_vel", 10)
@@ -292,8 +300,41 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
         self.pub_tremble = self.node.create_publisher(Float64, "/mobi/tremble_cmd", 10)
         self.pub_path = self.node.create_publisher(RosPath, "/emergency_path", 10)
         self.pub_status = self.node.create_publisher(String, "/storm_status", 10)
-        # Single persistent gz.transport13 Node prevents ZMQ "Host unreachable" warnings & subprocess overhead
+        # Single persistent gz.transport13 Node: zero-drift true world poses + fast set_pose without ZMQ warnings
         self._gz_node = gz_transport.Node() if HAS_GZ_TRANSPORT else None
+        if self._gz_node is not None and GzPoseV is not None:
+            self._gz_node.subscribe(
+                GzPoseV,
+                f"/world/{self.world_name}/dynamic_pose/info",
+                self._on_gz_dynamic_poses,
+            )
+
+    def _on_gz_dynamic_poses(self, msg: Any) -> None:
+        """Read zero-drift true Gazebo 3D world poses for robot & elder (eliminates wheel-slip drift!)."""
+        for p in msg.pose:
+            if p.name == self.robot_model_name:
+                ori = p.orientation
+                siny_cosp = 2.0 * (ori.w * ori.z + ori.x * ori.y)
+                cosy_cosp = 1.0 - 2.0 * (ori.y * ori.y + ori.z * ori.z)
+                self._telem.robot_x = float(p.position.x)
+                self._telem.robot_y = float(p.position.y)
+                self._telem.robot_yaw = float(math.atan2(siny_cosp, cosy_cosp))
+                self._telem.has_gz_world_pose = True
+                self._telem.stamp = time.monotonic()
+            elif p.name in ("elderly_person", "elder"):
+                ori = p.orientation
+                siny_cosp = 2.0 * (ori.w * ori.z + ori.x * ori.y)
+                cosy_cosp = 1.0 - 2.0 * (ori.y * ori.y + ori.z * ori.z)
+                self._telem.elder_gz_x = float(p.position.x)
+                self._telem.elder_gz_y = float(p.position.y)
+                self._telem.elder_gz_yaw = float(math.atan2(siny_cosp, cosy_cosp))
+
+    def _on_joint_states(self, msg: Any) -> None:
+        """Read actual Gazebo neck_yaw_joint position so camera FOV check matches rendered view 100%."""
+        for name, pos in zip(msg.name, msg.position):
+            if name == "neck_yaw_joint":
+                self._telem.actual_neck_yaw = float(pos)
+                break
 
     def _on_odom(self, msg: Any) -> None:
         pos = msg.pose.pose.position
@@ -313,18 +354,20 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
         else:
             self._raw_x, self._raw_y, self._raw_yaw = rx, ry, ryaw
 
-        if self._use_anchor:
-            dx = rx - self._anchor_raw_x
-            dy = ry - self._anchor_raw_y
-            dyaw = _wrap_angle(self._anchor_world_yaw - self._anchor_raw_yaw)
-            c, s = math.cos(dyaw), math.sin(dyaw)
-            self._telem.robot_x = self._anchor_world_x + c * dx - s * dy
-            self._telem.robot_y = self._anchor_world_y + s * dx + c * dy
-            self._telem.robot_yaw = _wrap_angle(ryaw + dyaw)
-        else:
-            self._telem.robot_x = rx
-            self._telem.robot_y = ry
-            self._telem.robot_yaw = ryaw
+        # Prefer zero-drift true Gazebo world pose when available; fall back to anchored /odom otherwise
+        if not self._telem.has_gz_world_pose:
+            if self._use_anchor:
+                dx = rx - self._anchor_raw_x
+                dy = ry - self._anchor_raw_y
+                dyaw = _wrap_angle(self._anchor_world_yaw - self._anchor_raw_yaw)
+                c, s = math.cos(dyaw), math.sin(dyaw)
+                self._telem.robot_x = self._anchor_world_x + c * dx - s * dy
+                self._telem.robot_y = self._anchor_world_y + s * dx + c * dy
+                self._telem.robot_yaw = _wrap_angle(ryaw + dyaw)
+            else:
+                self._telem.robot_x = rx
+                self._telem.robot_y = ry
+                self._telem.robot_yaw = ryaw
 
         self._telem.lin_vel = float(msg.twist.twist.linear.x)
         self._telem.ang_vel = float(msg.twist.twist.angular.z)
@@ -365,34 +408,49 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
         return self._telem
 
     def send_cmd_vel(self, lin_x: float, ang_z: float) -> None:
-        if self.use_twist_stamped:
-            msg = TwistStamped()
-            msg.header.stamp = self.node.get_clock().now().to_msg()
-            msg.header.frame_id = "base_link"
-            msg.twist.linear.x = float(lin_x)
-            msg.twist.angular.z = float(ang_z)
-            self.pub_cmd.publish(msg)
-        else:
-            msg = Twist()
-            msg.linear.x = float(lin_x)
-            msg.angular.z = float(ang_z)
-            self.pub_cmd.publish(msg)
+        if not rclpy.ok():
+            return
+        try:
+            if self.use_twist_stamped:
+                msg = TwistStamped()
+                msg.header.stamp = self.node.get_clock().now().to_msg()
+                msg.header.frame_id = "base_link"
+                msg.twist.linear.x = float(lin_x)
+                msg.twist.angular.z = float(ang_z)
+                self.pub_cmd.publish(msg)
+            else:
+                msg = Twist()
+                msg.linear.x = float(lin_x)
+                msg.angular.z = float(ang_z)
+                self.pub_cmd.publish(msg)
+        except Exception:
+            pass
 
     def send_neck_yaw(self, yaw_rad: float) -> None:
-        msg = Float64()
-        msg.data = float(yaw_rad)
-        self.pub_neck.publish(msg)
+        if not rclpy.ok():
+            return
+        try:
+            msg = Float64()
+            msg.data = float(yaw_rad)
+            self.pub_neck.publish(msg)
+        except Exception:
+            pass
 
     def send_expression_joints(self, cover_eyes: bool, tremble_angle: float) -> None:
-        left_msg = Float64()
-        left_msg.data = -1.12 if cover_eyes else 0.0
-        right_msg = Float64()
-        right_msg.data = 1.12 if cover_eyes else 0.0
-        tr_msg = Float64()
-        tr_msg.data = float(np.clip(tremble_angle, -0.80, 0.80))
-        self.pub_cover_left.publish(left_msg)
-        self.pub_cover_right.publish(right_msg)
-        self.pub_tremble.publish(tr_msg)
+        if not rclpy.ok():
+            return
+        try:
+            left_msg = Float64()
+            left_msg.data = -1.12 if cover_eyes else 0.0
+            right_msg = Float64()
+            right_msg.data = 1.12 if cover_eyes else 0.0
+            tr_msg = Float64()
+            tr_msg.data = float(np.clip(tremble_angle, -0.80, 0.80))
+            self.pub_cover_left.publish(left_msg)
+            self.pub_cover_right.publish(right_msg)
+            self.pub_tremble.publish(tr_msg)
+        except Exception:
+            pass
 
     def set_entity_pose(
         self, name: str, x: float, y: float, z: float, roll: float, pitch: float, yaw: float
@@ -459,22 +517,32 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
             self._telem.robot_yaw = float(yaw)
 
     def publish_debug_path(self, waypoints: list[tuple[float, float]]) -> None:
-        path_msg = RosPath()
-        path_msg.header.stamp = self.node.get_clock().now().to_msg()
-        path_msg.header.frame_id = "odom"
-        for wx, wy in waypoints:
-            ps = PoseStamped()
-            ps.header = path_msg.header
-            ps.pose.position.x = float(wx)
-            ps.pose.position.y = float(wy)
-            ps.pose.orientation.w = 1.0
-            path_msg.poses.append(ps)
-        self.pub_path.publish(path_msg)
+        if not rclpy.ok():
+            return
+        try:
+            path_msg = RosPath()
+            path_msg.header.stamp = self.node.get_clock().now().to_msg()
+            path_msg.header.frame_id = "odom"
+            for wx, wy in waypoints:
+                ps = PoseStamped()
+                ps.header = path_msg.header
+                ps.pose.position.x = float(wx)
+                ps.pose.position.y = float(wy)
+                ps.pose.orientation.w = 1.0
+                path_msg.poses.append(ps)
+            self.pub_path.publish(path_msg)
+        except Exception:
+            pass
 
     def publish_status(self, text: str) -> None:
-        msg = String()
-        msg.data = text
-        self.pub_status.publish(msg)
+        if not rclpy.ok():
+            return
+        try:
+            msg = String()
+            msg.data = text
+            self.pub_status.publish(msg)
+        except Exception:
+            pass
 
     def step_wait(self, dt_sec: float) -> None:
         end = time.monotonic() + dt_sec
@@ -482,8 +550,12 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
             rclpy.spin_once(self.node, timeout_sec=0.01)
 
     def close(self) -> None:
-        self.send_cmd_vel(0.0, 0.0)
-        self.node.destroy_node()
+        try:
+            if rclpy.ok():
+                self.send_cmd_vel(0.0, 0.0)
+            self.node.destroy_node()
+        except Exception:
+            pass
 
 
 class MockGazeboBackend(GazeboBackend):
@@ -563,7 +635,7 @@ class GazeboCareEnv(gym.Env):
     DT = 0.1
     MAX_LIN_VEL = 0.26
     MAX_ANG_VEL = 1.40
-    D435_FOV_HALF = math.radians(35.0)
+    D435_FOV_HALF = math.radians(32.0)
     D435_MAX_RANGE = 4.5
 
     def __init__(
@@ -925,6 +997,16 @@ class GazeboCareEnv(gym.Env):
                 else:
                     self.backend.set_entity_pose(
                         self.elder_model_name, self.elder_x, self.elder_y, 0.22 * a, 0.0, 1.52 * a, self.elder_yaw
+                    )
+            elif self.step_count % 15 == 0:
+                # Periodically re-pin fallen pose so Gazebo 3D model and Python coords stay 100% locked
+                if self.is_plan_home:
+                    self.backend.set_entity_pose(
+                        self.elder_model_name, self.elder_x, self.elder_y, 0.14, 1.5708, 0.0, self.elder_yaw
+                    )
+                else:
+                    self.backend.set_entity_pose(
+                        self.elder_model_name, self.elder_x, self.elder_y, 0.22, 0.0, 1.52, self.elder_yaw
                     )
         elif self._elder_standing_up and self._elder_fall_anim > 0.0:
             self._elder_fall_anim = max(0.0, self._elder_fall_anim - 0.25)
@@ -1581,7 +1663,7 @@ class GazeboCareEnv(gym.Env):
         is_camera_fall_emergency = cmd.emergency_fall_alert or (
             self.fall_confirmed_active and self.elder_falling
         )
-        ex_body, ey_body = self._elder_torso_xy()
+        ex_body, ey_body = self._elder_torso_xy(telem)
         target_fall_x = ex_body if (self.fall_confirmed_active and self.elder_falling) else belief.x
         target_fall_y = ey_body if (self.fall_confirmed_active and self.elder_falling) else belief.y
         dist_belief_now = math.hypot(target_fall_x - telem.robot_x, target_fall_y - telem.robot_y)
@@ -1617,13 +1699,15 @@ class GazeboCareEnv(gym.Env):
                 self.neck_yaw = float(np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.22, 0.22), -1.22, 1.22))
                 self.backend.send_neck_yaw(self.neck_yaw)
 
-        # Arrived right beside the fallen elder's torso/body (account for 1.5m lying body triggering front LiDAR!)
+        # Arrived right beside the fallen elder's torso/body (optimal 0.78~1.05m camera framing!)
+        neck_eff_now = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
+        cam_bearing_fallen = self._wrap_angle(heading_to_fallen - neck_eff_now)
         arrived_right_at_fallen = (
             is_camera_fall_emergency
             and clear_to_fallen
             and (
-                dist_belief_now <= 0.68
-                or (dist_belief_now <= 1.25 and telem.lidar_front_m < 0.56 and abs(heading_to_fallen) < 0.85)
+                dist_belief_now <= 1.05
+                or (dist_belief_now <= 1.35 and telem.lidar_front_m < 0.56 and abs(heading_to_fallen) < 0.55)
             )
         )
 
@@ -1652,17 +1736,21 @@ class GazeboCareEnv(gym.Env):
         )
 
         if arrived_right_at_fallen:
-            # Stay right beside the fallen person and continuously monitor them with camera locked on!
-            if self.elder_falling:
+            # ONLY mark fall_verified when camera is ACTUALLY looking squarely at the fallen person right now!
+            if self.elder_falling and self.last_person_visible and abs(cam_bearing_fallen) <= 0.45:
                 self.fall_verified = True
                 self.fall_confirmed_active = True
-            if dist_belief_now > 0.60 and telem.lidar_front_m >= 0.56 and abs(heading_to_fallen) < 0.45:
+            # Maintain ideal 0.85~1.00m viewing distance so full fallen torso stays dead-center in camera frame
+            if dist_belief_now > 0.96 and telem.lidar_front_m >= 0.58 and abs(heading_to_fallen) < 0.35:
                 lin_x = 0.09
+            elif dist_belief_now < 0.52 and telem.lidar_rear_m >= 0.45:
+                lin_x = -0.06
             else:
                 lin_x = 0.0
-            ang_z = float(np.clip(1.2 * heading_to_fallen, -0.75, 0.75)) if abs(heading_to_fallen) > 0.08 else 0.0
-            # Keep camera head squarely locked on the fallen elder (small +/-6 deg attentive check within FOV)
-            check_yaw = float(np.clip(heading_to_fallen + 0.10 * math.sin(self.sim_time * 1.6), -1.22, 1.22))
+            # Keep chassis + camera head squarely pointed dead-center at the fallen torso!
+            ang_z = float(np.clip(1.4 * heading_to_fallen, -0.85, 0.85)) if abs(heading_to_fallen) > 0.05 else 0.0
+            attentive_scan = 0.04 * math.sin(self.sim_time * 1.6) if abs(cam_bearing_fallen) < 0.20 else 0.0
+            check_yaw = float(np.clip(heading_to_fallen + attentive_scan, -1.22, 1.22))
             self.neck_yaw = check_yaw
             self.backend.send_neck_yaw(check_yaw)
         elif do_lidar_escape:
@@ -1884,13 +1972,14 @@ class GazeboCareEnv(gym.Env):
         self._update_caution_and_emotion(telem)
         self._sync_sensors()
 
-        elder_dist = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
-        ex_r, ey_r = self._elder_torso_xy()
+        ex_r, ey_r = self._elder_torso_xy(telem)
+        elder_dist = math.hypot(ex_r - telem.robot_x, ey_r - telem.robot_y)
         clear_sight = self._has_clear_sight(telem.robot_x, telem.robot_y, ex_r, ey_r)
+        neck_post = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
         bearing_err = abs(
             self._wrap_angle(
                 math.atan2(ey_r - telem.robot_y, ex_r - telem.robot_x)
-                - (telem.robot_yaw + self.neck_yaw)
+                - (telem.robot_yaw + neck_post)
             )
         )
         post_belief = self.belief.get_belief(self.sim_time, planner=self.planner)
@@ -2002,14 +2091,18 @@ class GazeboCareEnv(gym.Env):
             info,
         )
 
-    def _elder_torso_xy(self) -> tuple[float, float]:
-        """Return elder's actual torso center in world coordinates (accounts for 90-deg fallen posture)."""
+    def _elder_torso_xy(self, telem: GazeboTelemetry | None = None) -> tuple[float, float]:
+        """Return elder's actual torso center in world coordinates (accounts for 90-deg fallen posture
+        and uses Gazebo's exact dynamic_pose when available so camera sight matches rendered 3D scene 100%)."""
+        ex = telem.elder_gz_x if (telem is not None and telem.elder_gz_x is not None) else self.elder_x
+        ey = telem.elder_gz_y if (telem is not None and telem.elder_gz_y is not None) else self.elder_y
+        eyaw = self.elder_yaw
         if self.elder_falling and self.is_plan_home:
-            tx = self.elder_x + 0.72 * math.sin(self.elder_yaw)
-            ty = self.elder_y - 0.72 * math.cos(self.elder_yaw)
-            if self._has_clear_sight(self.elder_x, self.elder_y, tx, ty):
+            tx = ex + 0.78 * math.sin(eyaw)
+            ty = ey - 0.78 * math.cos(eyaw)
+            if self._has_clear_sight(ex, ey, tx, ty):
                 return tx, ty
-        return self.elder_x, self.elder_y
+        return ex, ey
 
     def _has_clear_sight(self, x0: float, y0: float, x1: float, y1: float) -> bool:
         if self.planner is not None:
@@ -2018,16 +2111,24 @@ class GazeboCareEnv(gym.Env):
 
     def _sync_sensors(self) -> None:
         telem = self.backend.get_telemetry()
-        ex_c, ey_c = self._elder_torso_xy()
-        dx = ex_c - telem.robot_x
-        dy = ey_c - telem.robot_y
+        ex_c, ey_c = self._elder_torso_xy(telem)
+        # Camera lens sits ~0.10m ahead of base_link; use actual Gazebo neck_yaw_joint when available!
+        cam_x = telem.robot_x + 0.10 * math.cos(telem.robot_yaw)
+        cam_y = telem.robot_y + 0.10 * math.sin(telem.robot_yaw)
+        neck_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
+        dx = ex_c - cam_x
+        dy = ey_c - cam_y
         elder_dist = math.hypot(dx, dy)
         world_angle = math.atan2(dy, dx)
-        cam_bearing = self._wrap_angle(world_angle - (telem.robot_yaw + self.neck_yaw))
+        cam_bearing = self._wrap_angle(world_angle - (telem.robot_yaw + neck_eff))
         clear_sight = self._has_clear_sight(telem.robot_x, telem.robot_y, ex_c, ey_c)
 
-        # STRICT Option B: camera NEVER sees through walls!
-        visible = abs(cam_bearing) <= self.D435_FOV_HALF and elder_dist <= self.D435_MAX_RANGE and clear_sight
+        # STRICT Option B: camera NEVER sees through walls & uses actual Gazebo pose + neck joint!
+        visible = (
+            abs(cam_bearing) <= self.D435_FOV_HALF
+            and 0.22 <= elder_dist <= self.D435_MAX_RANGE
+            and clear_sight
+        )
         self.last_person_visible = visible
 
         if visible and self.num_people > 0:
@@ -2134,6 +2235,8 @@ class GazeboCareEnv(gym.Env):
 
     def _build_info(self, override_reason: str, collision: bool, intent_name: str = "WAIT") -> dict[str, Any]:
         telem = self.backend.get_telemetry()
+        ex_c, ey_c = self._elder_torso_xy(telem)
+        neck_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
         return {
             "persona": self.persona,
             "intent": intent_name,
@@ -2141,14 +2244,14 @@ class GazeboCareEnv(gym.Env):
             "collision": collision,
             "fall_occurred": self.elder_falling,
             "fall_confirmed": self.fall_confirmed_active and self.elder_falling,
-            "fall_verified": self.fall_verified,
+            "fall_verified": bool(self.fall_verified and self.last_person_visible and self.elder_falling),
             "activity_phase": self.activity_phase,
             "phase_elapsed_sec": round(self._phase_elapsed_sec, 1),
             "phase_dwell_sec": round(self._phase_dwell_target_sec, 1),
             "person_visible": self.last_person_visible,
             "belief_source": self._last_belief_source,
             "elder_room": self.elder_room,
-            "behind_wall": not self._has_clear_sight(telem.robot_x, telem.robot_y, self.elder_x, self.elder_y),
+            "behind_wall": not self._has_clear_sight(telem.robot_x, telem.robot_y, ex_c, ey_c),
             "num_people": self.num_people,
             "is_stranger": self.is_stranger_episode,
             "caution": round(self.caution, 3),
@@ -2162,10 +2265,10 @@ class GazeboCareEnv(gym.Env):
             "robot_gesture": self._last_robot_gesture,
             "cover_eyes": self._last_cover_eyes,
             "tremble_intensity": round(self._last_tremble_intensity, 3),
-            "neck_yaw_deg": round(math.degrees(self.neck_yaw), 1),
+            "neck_yaw_deg": round(math.degrees(neck_eff), 1),
             "intimacy": round(self.intimacy, 3),
             "loud_sound_active": self.aggregator.is_loud_sound_active(self.sim_time),
-            "elder_dist_m": round(math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y), 3),
+            "elder_dist_m": round(math.hypot(ex_c - telem.robot_x, ey_c - telem.robot_y), 3),
             "min_lidar_dist_m": round(telem.min_lidar_dist_m, 3),
         }
 

@@ -284,10 +284,10 @@ def run_gazebo_storm_training(
 
             if step % print_every == 0 or done:
                 fall_tag = (
-                    "낙상현장확인!"
+                    "낙상현장확인!(시야고정)"
                     if info["fall_verified"]
                     else (
-                        "낙상(카메라주시중)"
+                        ("낙상(카메라주시접근)" if info.get("person_visible") else "낙상(시야재포착중)")
                         if info.get("fall_confirmed")
                         else ("낙상미발견" if info["fall_occurred"] else "평상시")
                     )

@@ -50,20 +50,26 @@ def test_sdf_worlds_waffle_model_cpp_pkg_and_bridges() -> None:
         root = ET.fromstring(p.read_text(encoding="utf-8"))
         assert root.tag == "sdf"
 
-    # 2) plan_home.world: 2x RTF + 3D family/stranger relationship badges & nametags
+    # 2) plan_home.world: 2x RTF + kinematic elderly_person + 3D family/stranger relationship badges & nametags
     plan_txt = (LIDAR_PKG_DIR / "worlds" / "plan_home.world").read_text(encoding="utf-8")
     assert "<real_time_factor>2.0</real_time_factor>" in plan_txt
+    assert "<kinematic>true</kinematic>" in plan_txt
     for marker in ("overhead_family_badge", "overhead_stranger_badge", "overhead_visitor_badge", "nametag_front_bg"):
         assert marker in plan_txt
 
-    # 3) Waffle care SDF: centered LiDAR /scan, unobstructed camera, raised pointer, hands, tremble fin
+    # 3) Waffle care SDF: centered LiDAR /scan, unobstructed 4:3 pitched camera, raised pointer, hands, tremble fin
     waffle_txt = (LIDAR_PKG_DIR / "models" / "turtlebot3_waffle_care" / "model.sdf").read_text(encoding="utf-8")
     assert "<topic>/scan</topic>" in waffle_txt
     assert "<gz_frame_id>base_scan</gz_frame_id>" not in waffle_txt
-    assert "<pose>0.074 0.0 -0.002 0 0 0</pose>" in waffle_txt
+    assert "<pose>0.074 0.0 -0.002 0 0.06 0</pose>" in waffle_txt
     assert "<pose>0.075 0.0 0.044 0 0 0</pose>" in waffle_txt
     for part in ("gaze_head_link", "hand_left_link", "hand_right_link", "tremble_fin_link", "/camera/image_raw"):
         assert part in waffle_txt
+
+    # 3b) Launch files set frame_prefix="" (connected TF tree without leading '/' disconnect!)
+    for lf in ("plan_home.launch.py", "fall_sim.launch.py"):
+        ltxt = (LIDAR_PKG_DIR / "launch" / lf).read_text(encoding="utf-8")
+        assert '"frame_prefix": ""' in ltxt
 
     # 4) Bridge & STORM configs parse cleanly
     waffle_bridge = yaml.safe_load((LIDAR_PKG_DIR / "config" / "waffle_bridge.yaml").read_text(encoding="utf-8"))

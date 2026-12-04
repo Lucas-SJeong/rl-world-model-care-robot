@@ -414,19 +414,19 @@
         <geometry><box><size>0.022 0.022 0.012</size></box></geometry>
         <material><ambient>0.20 1.0 0.95 0.9</ambient><diffuse>0.20 1.0 0.95 0.9</diffuse><emissive>0.25 0.95 0.90 1</emissive></material>
       </visual>
-      <!-- 실제 정면 카메라 센서 (렌즈 맨 앞 x=0.074에 배치 -> 파란 렌즈/포인터 가림 완전 제거!) -->
+      <!-- 실제 정면 카메라 센서 (렌즈 맨 앞 x=0.074, 4:3 광각 + 약간 하향 0.06 rad -> 바닥 낙상자/기립자 모두 중앙 시야 확보!) -->
       <sensor name="camera" type="camera">
         <always_on>true</always_on>
         <visualize>false</visualize>
-        <pose>0.074 0.0 -0.002 0 0 0</pose>
+        <pose>0.074 0.0 -0.002 0 0.06 0</pose>
         <update_rate>15</update_rate>
         <topic>/camera/image_raw</topic>
         <camera name="mobi_front_cam">
           <camera_info_topic>/camera/camera_info</camera_info_topic>
-          <horizontal_fov>1.15</horizontal_fov>
+          <horizontal_fov>1.22</horizontal_fov>
           <image>
             <width>640</width>
-            <height>360</height>
+            <height>480</height>
             <format>R8G8B8</format>
           </image>
           <clip>

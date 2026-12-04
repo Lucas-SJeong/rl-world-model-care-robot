@@ -17,7 +17,13 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import (
+    DeclareLaunchArgument,
+    ExecuteProcess,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    TimerAction,
+)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -25,7 +31,7 @@ from launch_ros.actions import Node
 
 def _launch_setup(context, *_args, **_kwargs):
     pkg_dir = get_package_share_directory("lidar_wander")
-    tb3_launch_dir = os.path.join(get_package_share_directory("turtlebot3_gazebo"), "launch")
+    tb3_pkg_dir = get_package_share_directory("turtlebot3_gazebo")
     ros_gz_sim_dir = os.path.join(get_package_share_directory("ros_gz_sim"), "launch")
 
     world_arg = LaunchConfiguration("world").perform(context)
@@ -54,16 +60,29 @@ def _launch_setup(context, *_args, **_kwargs):
     bridge_cfg = os.path.join(pkg_dir, "config", "waffle_bridge.yaml")
     model_name = os.environ.get("TURTLEBOT3_MODEL", "waffle")
 
+    urdf_path = os.path.join(tb3_pkg_dir, "urdf", f"turtlebot3_{model_name}.urdf")
+    if not os.path.isfile(urdf_path):
+        urdf_path = os.path.join(tb3_pkg_dir, "urdf", "turtlebot3_waffle.urdf")
+    with open(urdf_path, "r", encoding="utf-8") as f:
+        robot_desc = f.read()
+
     actions = [
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(ros_gz_sim_dir, "gz_sim.launch.py")),
             launch_arguments={"gz_args": gz_args, "on_exit_shutdown": "true"}.items(),
         ),
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(tb3_launch_dir, "robot_state_publisher.launch.py")
-            ),
-            launch_arguments={"use_sim_time": str(use_sim_time).lower()}.items(),
+        Node(
+            package="robot_state_publisher",
+            executable="robot_state_publisher",
+            name="robot_state_publisher",
+            output="screen",
+            parameters=[
+                {
+                    "use_sim_time": use_sim_time,
+                    "robot_description": robot_desc,
+                    "frame_prefix": "",
+                }
+            ],
         ),
         Node(
             package="ros_gz_sim",
@@ -76,6 +95,15 @@ def _launch_setup(context, *_args, **_kwargs):
                 "-z", "0.01",
             ],
             output="screen",
+        ),
+        TimerAction(
+            period=3.5,
+            actions=[
+                ExecuteProcess(
+                    cmd=["gz", "model", "-m", model_name, "-l", "base_scan"],
+                    output="log",
+                )
+            ],
         ),
         Node(
             package="ros_gz_bridge",

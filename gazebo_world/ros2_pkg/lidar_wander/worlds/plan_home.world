@@ -359,11 +359,13 @@
       </link>
     </model>
 
-    <!-- 8. 사람 모델 (어르신): 중앙 통로 (0.30, 1.20)에 기립 대기, set_pose / trigger_fall로 어느 방이든 쓰러짐 가능 -->
+    <!-- 8. 사람 모델 (어르신): 중앙 통로 (0.30, 1.20)에 기립 대기, kinematic+gravity=false로 좌표/낙상 자세 100% 동기화 -->
     <model name="elderly_person">
       <static>false</static>
       <pose>0.30 1.20 0.0 0 0 0</pose>
       <link name="body">
+        <kinematic>true</kinematic>
+        <gravity>false</gravity>
         <inertial>
           <pose>0 0 0.78 0 0 0</pose>
           <mass>60.0</mass>
