@@ -56,7 +56,10 @@ gazebo_world/
       ├─ envs/
       │  ├─ care_sim_env.py                   # 고속 오프라인 RL 학습 환경 (카메라 주시·동행 시야 유지·WM 재포착 보상)
       │  └─ gazebo_care_env.py                # 3D Gazebo Harmonic 연동 Gymnasium 환경 (2배속, 비순간이동, 3단계 모드 게이트)
-      ├─ world_model/storm.py                 # STORM v2 월드모델 (Two-Hot SymLog 분포 크리틱/보상, Slow EMA 타깃, 5-95% 리턴 정규화, 저크 억제)
+      ├─ world_model/
+      │  ├─ storm.py                          # STORM v2 월드모델 (Two-Hot SymLog 분포 크리틱/보상, Slow EMA 타깃, 5-95% 리턴 정규화, 저크 억제)
+      │  ├─ tdmpc2.py                         # TD-MPC2 SimNorm 잠재동역학 + Two-Hot Twin-Q + 안전비용 + STORM Warm-Start Safe-MPPI
+      │  └─ hybrid.py                         # 계층적 STORM v2(장기 문맥·의도·KL) + TD-MPC2 Safe-MPPI(단기 안전 연속제어) 통합 조율자
       ├─ algorithms/train_storm.py            # 시간 제한(--max-minutes) 고속 오프라인 학습 + ONNX 자동 내보내기
       ├─ export/export_onnx.py                # 정적 ONNX 추출 및 수치 오차 검증
       ├─ scripts/train_gazebo_demo.py         # 3D Gazebo 실시간 학습/평가(--eval-only) 드라이버

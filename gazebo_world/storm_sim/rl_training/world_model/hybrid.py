@@ -1,0 +1,229 @@
+"""Hierarchical STORM v2 + Intent-Conditioned TD-MPC2 Safe-MPPI Unified Coordinator.
+
+Architecture (Zero-Conflict Two-Timescale Division of Labor):
+  1. High-Level STORM v2 (Causal Transformer + Categorical Latents + 64x64 Depth CNN):
+     - Maintains long episodic context (`context_len = 32..64`), computes real-time novelty
+       `wm_surprise = tanh(KL(post || prev_prior) / 1.5)`, forecasts 52D prior state for
+       identity inference & behind-wall elder tracking, selects discrete `intent[6]`, and
+       proposes continuous action prior `a_storm[5]`.
+  2. Low-Level TD-MPC2 (SimNorm Implicit WM + Two-Hot Twin-Q + Explicit Safety Cost + Safe-MPPI):
+     - Conditioned on `(state[52], intent_onehot[6])`, warm-started by `a_storm[5]`, performs
+       short-horizon (`H=3..5`) constraint-aware Safe-MPPI optimization to output smooth,
+       collision-free, anti-tipping refined continuous controls `a_cont*[5]`.
+  3. Joint Co-Training:
+     - Both models train simultaneously from the exact same `EpisodeReplayBuffer` and save
+       into a single unified checkpoint (`.pt`), remaining 100% backward compatible with
+       STORM-only checkpoints & Jetson Orin ONNX export.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from rl_training.common.schema import CONT_ACTION_DIM, NUM_INTENTS, STATE_DIM, TOTAL_ACTION_DIM
+from rl_training.world_model.storm import (
+    StormActorCritic,
+    StormConfig,
+    StormWorldModel,
+    load_storm_checkpoint,
+)
+from rl_training.world_model.tdmpc2 import (
+    SafeMPPIPlanner,
+    TDMPC2Config,
+    TDMPC2WorldModel,
+)
+
+
+def build_tdmpc2_config(raw_cfg: dict[str, Any]) -> TDMPC2Config:
+    """Build intent-conditioned TDMPC2Config aligned with YAML config & STORM discrete intents."""
+    obs_cfg = raw_cfg.get("observation", {})
+    td_cfg = raw_cfg.get("tdmpc2", {})
+    return TDMPC2Config(
+        state_dim=int(obs_cfg.get("state_dim", STATE_DIM)),
+        intent_dim=NUM_INTENTS,
+        action_dim=CONT_ACTION_DIM,
+        latent_dim=int(td_cfg.get("latent_dim", 128)),
+        mlp_dim=int(td_cfg.get("mlp_dim", 256)),
+        horizon=int(td_cfg.get("horizon", 3)),
+        num_samples=int(td_cfg.get("num_samples", 128)),
+        num_iterations=int(td_cfg.get("num_iterations", 3)),
+        num_elites=int(td_cfg.get("num_elites", 16)),
+        temperature=float(td_cfg.get("temperature", 0.5)),
+        gamma=float(td_cfg.get("gamma", 0.99)),
+        safety_cost_weight=float(td_cfg.get("safety_cost_weight", 10.0)),
+        lr=float(td_cfg.get("lr", 3.0e-4)),
+        action_smooth_weight=float(td_cfg.get("action_smooth_weight", 0.05)),
+        mppi_blend=float(td_cfg.get("mppi_blend", 0.80)),
+    )
+
+
+def extract_intent_onehot(actions: torch.Tensor) -> torch.Tensor:
+    """Convert raw 11D action tensor's first 6 intent scores into clean one-hot (..., 6)."""
+    idx = actions[..., :NUM_INTENTS].argmax(dim=-1)
+    return F.one_hot(idx, num_classes=NUM_INTENTS).to(dtype=actions.dtype)
+
+
+def load_tdmpc2_checkpoint(
+    tdmpc2: TDMPC2WorldModel,
+    ckpt: dict[str, Any],
+) -> tuple[int, int]:
+    """Load `tdmpc2_state_dict` safely if present in a unified STORM+TD-MPC2 checkpoint."""
+    src = ckpt.get("tdmpc2_state_dict")
+    if not isinstance(src, dict):
+        return 0, 0
+    dst = tdmpc2.state_dict()
+    filtered = {}
+    loaded, skipped = 0, 0
+    for k, v in src.items():
+        if k in dst and tuple(v.shape) == tuple(dst[k].shape):
+            filtered[k] = v
+            loaded += 1
+        else:
+            skipped += 1
+    tdmpc2.load_state_dict(filtered, strict=False)
+    if not any(k.startswith("target_q1.") for k in src):
+        tdmpc2.update_target_q(tau=1.0)
+    return loaded, skipped
+
+
+@dataclass
+class HybridStepOutput:
+    """Structured output of one 10 Hz Hybrid STORM v2 + TD-MPC2 inference step."""
+
+    action: np.ndarray  # (11,) final fused [intent_oh(6), cont_refined(5)]
+    online_surprise: float
+    decoded_prior: np.ndarray  # (52,) 1-step STORM prior prediction
+    future_decoded: list[np.ndarray]  # multi-step STORM imagined path
+    next_token_history: torch.Tensor
+    next_prior_logits: torch.Tensor
+    tdmpc2_info: dict[str, float]
+
+
+class HybridStormTDMPC2:
+    """Coordinates STORM v2 (high-level intent + memory + KL) with TD-MPC2 Safe-MPPI (low-level continuous)."""
+
+    def __init__(
+        self,
+        wm: StormWorldModel,
+        ac: StormActorCritic,
+        tdmpc2: TDMPC2WorldModel | None = None,
+        mppi_blend: float | None = None,
+        use_safe_mppi: bool = True,
+    ) -> None:
+        self.wm = wm
+        self.ac = ac
+        self.tdmpc2 = tdmpc2
+        self.planner = SafeMPPIPlanner(tdmpc2) if (tdmpc2 is not None and use_safe_mppi) else None
+        self.mppi_blend = (
+            float(mppi_blend)
+            if mppi_blend is not None
+            else (float(tdmpc2.cfg.mppi_blend) if tdmpc2 is not None else 0.0)
+        )
+
+    @torch.no_grad()
+    def act(
+        self,
+        state: torch.Tensor,
+        prev_action: torch.Tensor,
+        token_history: torch.Tensor,
+        prev_prior_logits: torch.Tensor,
+        depth_grid: torch.Tensor | None = None,
+        deterministic: bool = True,
+        future_horizon: int = 1,
+        mppi_weight: float | None = None,
+    ) -> HybridStepOutput:
+        """Execute one hierarchical tick: STORM v2 intent/context -> TD-MPC2 Safe-MPPI continuous refinement."""
+        wm_raw = getattr(self.wm, "_orig_mod", self.wm)
+        ac_raw = getattr(self.ac, "_orig_mod", self.ac)
+        cfg = wm_raw.cfg
+
+        post_logits = wm_raw.encode_posterior_logits(state, depth_grid)
+        z_flat, post_probs = wm_raw.sample_stoch(post_logits, deterministic=deterministic)
+
+        unimix = 0.01 / float(cfg.stoch_classes)
+        prior_u = 0.99 * torch.softmax(prev_prior_logits, dim=-1) + unimix
+        kl_val = (
+            post_probs * (torch.log(post_probs.clamp_min(1e-6)) - torch.log(prior_u.clamp_min(1e-6)))
+        ).sum(dim=-1).mean()
+        online_surprise = float(torch.tanh(kl_val.clamp_min(0.0) / 1.5).item())
+
+        tok = wm_raw.encode_tokens(z_flat, prev_action).unsqueeze(1)
+        next_history = torch.cat([token_history[:, 1:, :], tok], dim=1)
+        h_t = wm_raw.run_transformer(next_history)[:, -1, :]
+        feat = torch.cat([h_t, z_flat], dim=-1)
+        act_t, _, _ = ac_raw.sample_action(feat, deterministic=deterministic)
+
+        # Refine the 5D continuous sub-action via TD-MPC2 Safe-MPPI conditioned on STORM's intent & prior!
+        blend = float(self.mppi_blend if mppi_weight is None else mppi_weight)
+        td_info: dict[str, float] = {}
+        if self.planner is not None and blend > 1e-4:
+            intent_oh = extract_intent_onehot(act_t)
+            storm_cont = act_t[:, NUM_INTENTS:]
+            prev_cont = prev_action[:, NUM_INTENTS:]
+            # Adapt safety penalty dynamically from robot's current caution (obs[47])
+            caution_now = float(torch.clamp(state[0, 47], 0.0, 1.0).item())
+            caution_scale = 1.0 + 1.5 * caution_now
+            mppi_cont, td_info = self.planner.plan(
+                state,
+                intent=intent_oh,
+                storm_prior_action=storm_cont,
+                prev_action=prev_cont,
+                caution_scale=caution_scale,
+                return_info=True,
+            )
+            fused_cont = torch.clamp((1.0 - blend) * storm_cont + blend * mppi_cont, -1.0, 1.0)
+            act_t = torch.cat([act_t[:, :NUM_INTENTS], fused_cont], dim=-1)
+
+        # Predict STORM prior state using the FINAL executed hybrid action (keeps WM 100% consistent!)
+        next_prior_logits, decoded_prior_t, h_f, z_f, ctx_f = wm_raw.predict_prior_state(
+            h_t, z_flat, act_t, next_history
+        )
+        decoded_now = decoded_prior_t.squeeze(0).cpu().numpy().astype(np.float32)
+        future_decoded: list[np.ndarray] = [decoded_now]
+        for _ in range(max(0, future_horizon - 1)):
+            a_f, _, _ = ac_raw.sample_action(torch.cat([h_f, z_f], dim=-1), deterministic=True)
+            _, dec_f_t, h_f, z_f, ctx_f = wm_raw.predict_prior_state(h_f, z_f, a_f, ctx_f)
+            future_decoded.append(dec_f_t.squeeze(0).cpu().numpy().astype(np.float32))
+
+        return HybridStepOutput(
+            action=act_t.squeeze(0).cpu().numpy().astype(np.float32),
+            online_surprise=online_surprise,
+            decoded_prior=decoded_now,
+            future_decoded=future_decoded,
+            next_token_history=next_history,
+            next_prior_logits=next_prior_logits,
+            tdmpc2_info=td_info,
+        )
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        ckpt: dict[str, Any],
+        device: torch.device,
+        use_safe_mppi: bool = True,
+        mppi_blend: float | None = None,
+    ) -> tuple["HybridStormTDMPC2", StormConfig, TDMPC2Config | None]:
+        """Instantiate HybridStormTDMPC2 from a unified `.pt` checkpoint (supports legacy STORM-only too)."""
+        storm_cfg = StormConfig.from_dict(ckpt["storm_config"])
+        wm = StormWorldModel(storm_cfg).to(device)
+        ac = StormActorCritic(storm_cfg).to(device)
+        load_storm_checkpoint(wm, ac, ckpt)
+
+        td_cfg: TDMPC2Config | None = None
+        td_model: TDMPC2WorldModel | None = None
+        eff_blend = mppi_blend
+        if "tdmpc2_config" in ckpt and "tdmpc2_state_dict" in ckpt:
+            td_cfg = TDMPC2Config.from_dict(ckpt["tdmpc2_config"])
+            td_model = TDMPC2WorldModel(td_cfg).to(device)
+            load_tdmpc2_checkpoint(td_model, ckpt)
+            if eff_blend is None:
+                # Smoothly gate MPPI authority by TD-MPC2 training maturity so early checkpoints stay safe
+                td_upd = int(ckpt.get("tdmpc2_updates", 200))
+                maturity = min(1.0, max(0.0, td_upd / 200.0))
+                eff_blend = float(td_cfg.mppi_blend) * maturity
+        return cls(wm, ac, td_model, mppi_blend=eff_blend, use_safe_mppi=use_safe_mppi), storm_cfg, td_cfg

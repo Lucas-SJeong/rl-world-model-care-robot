@@ -306,17 +306,21 @@ def test_social_buffering_hud_renderer_and_storm_train_eval_smoke(tmp_path: Path
         for mod in saved_mods:
             sys.modules.pop(mod, None)
 
-    # 3) Offline STORM train -> deterministic eval playback
+    # 3) Offline joint STORM v2 + TD-MPC2 train -> unified checkpoint -> deterministic eval playback
+    import torch
     ckpt = train_storm_offline(
         config_path=RL_ROOT / "configs" / "dev_1660.yaml",
-        total_steps=64,
+        total_steps=80,
         seed=5,
         log_dir=tmp_path / "runs_off",
         save_path=tmp_path / "trained.pt",
         eval_every=0,
         max_minutes=5.0,
+        use_tdmpc2=True,
     )
     assert ckpt.exists()
+    loaded_ckpt = torch.load(ckpt, map_location="cpu", weights_only=True)
+    assert "tdmpc2_config" in loaded_ckpt and "tdmpc2_state_dict" in loaded_ckpt
     out_eval = run_gazebo_storm_training(
         config_path=RL_ROOT / "configs" / "dev_1660.yaml",
         backend="mock",

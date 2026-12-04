@@ -55,6 +55,7 @@ from rl_training.common.schema import (  # noqa: E402
     decode_raw_action,
 )
 from rl_training.common.state_aggregator import StateAggregator  # noqa: E402
+from rl_training.world_model.hybrid import HybridStormTDMPC2  # noqa: E402
 from rl_training.world_model.storm import (  # noqa: E402
     StormActorCritic,
     StormConfig,
@@ -146,10 +147,13 @@ class STORMInference:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
         if not isinstance(ckpt, dict) or "storm_config" not in ckpt or "wm_state_dict" not in ckpt:
             raise ValueError(f"{path} is not a care-robot STORM checkpoint")
-        self.storm_cfg = StormConfig.from_dict(ckpt["storm_config"])
-        self.wm = StormWorldModel(self.storm_cfg).to(self.device).eval()
-        self.ac = StormActorCritic(self.storm_cfg).to(self.device).eval()
-        load_storm_checkpoint(self.wm, self.ac, ckpt)
+        self.hybrid, self.storm_cfg, self.tdmpc2_cfg = HybridStormTDMPC2.from_checkpoint(
+            ckpt, device=self.device, use_safe_mppi=True
+        )
+        self.wm = self.hybrid.wm.eval()
+        self.ac = self.hybrid.ac.eval()
+        if self.hybrid.tdmpc2 is not None:
+            self.hybrid.tdmpc2.eval()
         self.loaded_step = int(ckpt.get("step", 0))
         self.ckpt_path = path
         self.ckpt_mtime = path.stat().st_mtime
@@ -178,6 +182,9 @@ class STORMInference:
         self.prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
         self.token_history = torch.zeros(
             1, self.storm_cfg.context_len, self.storm_cfg.d_model, device=self.device
+        )
+        self.prev_prior_logits = torch.zeros(
+            1, self.storm_cfg.stoch_dims, self.storm_cfg.stoch_classes, device=self.device
         )
         self.sim_time = 0.0
         self.fall_hold = 0.0
@@ -276,14 +283,19 @@ class STORMInference:
                 else None
             )
             pa_t = torch.from_numpy(self.prev_action).unsqueeze(0).to(self.device)
-            post_logits = self.wm.encode_posterior_logits(st_t, dg_t)
-            z_flat, _ = self.wm.sample_stoch(post_logits, deterministic=True)
-            tok = self.wm.encode_tokens(z_flat, pa_t).unsqueeze(1)
-            self.token_history = torch.cat([self.token_history[:, 1:, :], tok], dim=1)
-            h_t = self.wm.run_transformer(self.token_history)[:, -1, :]
-            feat = torch.cat([h_t, z_flat], dim=-1)
-            act_t, _, _ = self.ac.sample_action(feat, deterministic=True)
-            raw_act = act_t.squeeze(0).cpu().numpy().astype(np.float32)
+            step_out = self.hybrid.act(
+                st_t,
+                pa_t,
+                self.token_history,
+                self.prev_prior_logits,
+                depth_grid=dg_t,
+                deterministic=True,
+                future_horizon=1,
+            )
+            self.token_history = step_out.next_token_history
+            self.prev_prior_logits = step_out.next_prior_logits
+            self.aggregator.update_wm_surprise(step_out.online_surprise)
+            raw_act = step_out.action
 
         self.prev_action = raw_act
         cmd = self.shield.filter(decode_raw_action(raw_act), self.aggregator)

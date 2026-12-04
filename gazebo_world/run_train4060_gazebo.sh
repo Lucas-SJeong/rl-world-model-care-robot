@@ -24,6 +24,7 @@ set -euo pipefail
 #   --venv PATH       Python 가상환경 경로 (기본: $MOBI_VENV 또는 ~/mobi_wsl_venv)
 #   --headless        GUI 및 카메라 창 없이 헤드리스 실행
 #   --no-camera       정면 카메라 뷰어 창만 끄고 Gazebo만 실행
+#   --no-tdmpc2       TD-MPC2 Safe-MPPI 결합을 끄고 STORM v2 단독으로 실행
 #   --software-gl     WSLg Ogre2 화면이 검게 나올 경우 소프트웨어 렌더링 강제
 
 MODE="live"
@@ -35,6 +36,7 @@ SCENARIO="auto"
 VENV_DIR="${MOBI_VENV:-$HOME/mobi_wsl_venv}"
 HEADLESS="false"
 CAMERA_VIEW="true"
+NO_TDMPC2="false"
 SOFTWARE_GL="false"
 
 while [[ $# -gt 0 ]]; do
@@ -57,6 +59,8 @@ while [[ $# -gt 0 ]]; do
             HEADLESS="true"; CAMERA_VIEW="false"; shift ;;
         --no-camera)
             CAMERA_VIEW="false"; shift ;;
+        --no-tdmpc2)
+            NO_TDMPC2="true"; shift ;;
         --software-gl)
             SOFTWARE_GL="true"; shift ;;
         -h|--help)
@@ -203,6 +207,10 @@ RESUME_ARGS=()
 if [[ -n "${RESUME}" ]]; then
     RESUME_ARGS=(--resume "${RESUME}")
 fi
+TDMPC2_ARGS=()
+if [[ "${NO_TDMPC2}" == "true" ]]; then
+    TDMPC2_ARGS=(--no-tdmpc2)
+fi
 
 case "${MODE}" in
     train-only|offline)
@@ -226,6 +234,7 @@ case "${MODE}" in
             --log-dir "${STORM_SIM_DIR}/runs/storm_4060_trained" \
             --save-path "${TRAINED_CKPT}" \
             --auto-export-onnx \
+            "${TDMPC2_ARGS[@]}" \
             "${RESUME_ARGS[@]}"
         echo ""
         echo "=================================================================="
@@ -274,7 +283,8 @@ case "${MODE}" in
             --total-steps "${TOTAL_STEPS}" \
             --episode-steps 260 \
             --print-every 10 \
-            --log-dir "${STORM_SIM_DIR}/runs/storm_4060_eval"
+            --log-dir "${STORM_SIM_DIR}/runs/storm_4060_eval" \
+            "${TDMPC2_ARGS[@]}"
         ;;
 
     live)
@@ -305,6 +315,7 @@ case "${MODE}" in
             --live-export-path "${LIVE_CKPT}" \
             --save-path "${STORM_SIM_DIR}/checkpoints/storm_4060_plan_home.pt" \
             --log-dir "${STORM_SIM_DIR}/runs/storm_4060_plan_home" \
+            "${TDMPC2_ARGS[@]}" \
             "${RESUME_ARGS[@]}"
         ;;
 
@@ -334,6 +345,7 @@ case "${MODE}" in
             --log-dir "${STORM_SIM_DIR}/runs/storm_4060_fast" \
             --save-path "${STORM_SIM_DIR}/checkpoints/storm_4060.pt" \
             --auto-export-onnx \
+            "${TDMPC2_ARGS[@]}" \
             "${RESUME_ARGS[@]}"
         ;;
 
@@ -369,6 +381,7 @@ case "${MODE}" in
             --print-every 10 \
             --save-path "${STORM_SIM_DIR}/checkpoints/storm_4060_gazebo.pt" \
             --log-dir "${STORM_SIM_DIR}/runs/storm_4060_gazebo" \
+            "${TDMPC2_ARGS[@]}" \
             "${RESUME_ARGS[@]}"
         ;;
 

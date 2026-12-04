@@ -35,12 +35,18 @@ dreamerv3:
   imagination_horizon: 10
 
 tdmpc2:
+  enabled: true
   latent_dim: 128
   mlp_dim: 256
   horizon: 3
-  num_samples: 128
+  num_samples: 64
+  num_iterations: 3
+  num_elites: 12
   safe_mppi: true
   safety_cost_weight: 10.0
+  lr: 3.0e-4
+  action_smooth_weight: 0.05
+  mppi_blend: 0.80
 
 teacher_student:
   enabled: false

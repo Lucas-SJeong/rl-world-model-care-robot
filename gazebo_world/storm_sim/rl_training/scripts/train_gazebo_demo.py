@@ -27,14 +27,21 @@ from rl_training.algorithms.train_storm import (
     build_storm_config,
     resolve_amp_dtype,
 )
-from rl_training.common.schema import TOTAL_ACTION_DIM
+from rl_training.common.schema import NUM_INTENTS, TOTAL_ACTION_DIM
 from rl_training.envs.gazebo_care_env import GazeboCareEnv
+from rl_training.world_model.hybrid import (
+    HybridStormTDMPC2,
+    build_tdmpc2_config,
+    extract_intent_onehot,
+    load_tdmpc2_checkpoint,
+)
 from rl_training.world_model.storm import (
     StormActorCritic,
     StormConfig,
     StormWorldModel,
     load_storm_checkpoint,
 )
+from rl_training.world_model.tdmpc2 import TDMPC2Config, TDMPC2WorldModel
 
 
 def _ensure_cudnn_ready(device: torch.device, amp_dtype: torch.dtype) -> None:
@@ -89,19 +96,24 @@ def _atomic_save_checkpoint(
     wm: StormWorldModel,
     ac: StormActorCritic,
     step: int = 0,
+    tdmpc2_cfg: TDMPC2Config | None = None,
+    tdmpc2: TDMPC2WorldModel | None = None,
+    tdmpc2_updates: int = 0,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp")
-    torch.save(
-        {
-            "step": step,
-            "config": raw_cfg,
-            "storm_config": storm_cfg.__dict__,
-            "wm_state_dict": wm.state_dict(),
-            "ac_state_dict": ac.state_dict(),
-        },
-        tmp_path,
-    )
+    payload: dict = {
+        "step": step,
+        "config": raw_cfg,
+        "storm_config": storm_cfg.__dict__,
+        "wm_state_dict": wm.state_dict(),
+        "ac_state_dict": ac.state_dict(),
+    }
+    if tdmpc2 is not None and tdmpc2_cfg is not None:
+        payload["tdmpc2_config"] = tdmpc2_cfg.__dict__
+        payload["tdmpc2_state_dict"] = tdmpc2.state_dict()
+        payload["tdmpc2_updates"] = int(tdmpc2_updates)
+    torch.save(payload, tmp_path)
     os.replace(tmp_path, path)
 
 
@@ -122,10 +134,13 @@ def run_gazebo_storm_training(
     sim_speed: float = 2.0,
     eval_only: bool = False,
     scenario: str = "auto",
+    use_tdmpc2: bool | None = None,
 ) -> Path:
     raw_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     hw_cfg = raw_cfg["hardware"]
     storm_yaml = raw_cfg["storm"]
+    td_yaml = raw_cfg.get("tdmpc2", {})
+    enable_tdmpc2 = bool(td_yaml.get("enabled", True)) if use_tdmpc2 is None else bool(use_tdmpc2)
 
     device = torch.device(
         "cuda" if (hw_cfg.get("device", "cuda") == "cuda" and torch.cuda.is_available()) else "cpu"
@@ -139,11 +154,15 @@ def run_gazebo_storm_training(
 
     # Honor use_depth_cnn from config (e.g. train_4060.yaml uses 52D + 64x64 Depth CNN!)
     storm_cfg = build_storm_config(raw_cfg)
+    tdmpc2_cfg = build_tdmpc2_config(raw_cfg) if enable_tdmpc2 else None
     seq_len = min(int(storm_yaml["seq_len"]), max(8, episode_steps // 2))
     batch_size = int(storm_yaml["batch_size"])
 
     wm = StormWorldModel(storm_cfg).to(device)
     ac = StormActorCritic(storm_cfg).to(device)
+    tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device) if tdmpc2_cfg is not None else None
+    td_ready = False
+    td_updates = 0
     if resume_path is not None and resume_path.exists():
         ckpt = torch.load(resume_path, map_location=device, weights_only=True)
         ckpt_cfg = StormConfig.from_dict(ckpt["storm_config"])
@@ -151,18 +170,42 @@ def run_gazebo_storm_training(
         ac = StormActorCritic(ckpt_cfg).to(device)
         loaded_k, skipped_k = load_storm_checkpoint(wm, ac, ckpt)
         storm_cfg = ckpt_cfg
+        td_loaded = 0
+        if enable_tdmpc2 and "tdmpc2_state_dict" in ckpt:
+            tdmpc2_cfg = TDMPC2Config.from_dict(ckpt.get("tdmpc2_config", {}))
+            tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device)
+            td_loaded, _ = load_tdmpc2_checkpoint(tdmpc2, ckpt)
+            td_ready = td_loaded > 0
+            td_updates = int(ckpt.get("tdmpc2_updates", 200 if td_ready else 0))
+        elif eval_only:
+            # In eval-only mode on a legacy STORM-only checkpoint, do NOT run untrained TD-MPC2!
+            tdmpc2 = None
+            tdmpc2_cfg = None
         print(
-            f"[Gazebo-STORM] Resumed weights from {resume_path} "
-            f"(use_depth_cnn={storm_cfg.use_depth_cnn}, loaded={loaded_k}, upgraded={skipped_k})",
+            f"[Gazebo-STORM+TD-MPC2] Resumed weights from {resume_path} "
+            f"(use_depth_cnn={storm_cfg.use_depth_cnn}, storm={loaded_k}, upgraded={skipped_k}, tdmpc2={td_loaded})",
             flush=True,
         )
 
     if eval_only:
         wm.eval()
         ac.eval()
+        if tdmpc2 is not None:
+            tdmpc2.eval()
     wm_opt = torch.optim.AdamW(wm.parameters(), lr=storm_cfg.lr_world_model)
     ac_opt = torch.optim.AdamW(ac.parameters(), lr=storm_cfg.lr_actor_critic)
+    td_model_opt = (
+        torch.optim.AdamW(tdmpc2.model_parameters(), lr=tdmpc2_cfg.lr)
+        if (tdmpc2 is not None and tdmpc2_cfg is not None)
+        else None
+    )
+    td_pi_opt = (
+        torch.optim.AdamW(tdmpc2.policy_prior.parameters(), lr=tdmpc2_cfg.lr)
+        if (tdmpc2 is not None and tdmpc2_cfg is not None)
+        else None
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
+    hybrid = HybridStormTDMPC2(wm, ac, tdmpc2, use_safe_mppi=(tdmpc2 is not None))
 
     sim_speed = max(0.5, float(sim_speed))
     is_multi = world_profile in ("plan_home", "unseen_studio")
@@ -214,11 +257,13 @@ def run_gazebo_storm_training(
     last_actor_loss = float("nan")
 
     mode_tag = "EVAL(추론전용)" if eval_only else "TRAIN(실시간학습)"
+    td_tag = "ON(Safe-MPPI)" if tdmpc2 is not None else "OFF"
     print(
-        f"[Gazebo-STORM:{mode_tag}] 시작 | config={config_path.name} | world={world_profile} | scenario={scenario} "
-        f"| backend={backend} | depth_cnn={storm_cfg.use_depth_cnn} | device={device} ({amp_dtype}) | speed={sim_speed:.1f}x | total_steps={total_steps}",
+        f"[Gazebo-STORM+TD-MPC2:{mode_tag}] 시작 | config={config_path.name} | world={world_profile} | scenario={scenario} "
+        f"| backend={backend} | depth_cnn={storm_cfg.use_depth_cnn} | tdmpc2={td_tag} | device={device} ({amp_dtype}) | speed={sim_speed:.1f}x | total_steps={total_steps}",
         flush=True,
     )
+    last_td_info: dict[str, float] = {}
     try:
         for step in range(1, total_steps + 1):
             with torch.no_grad():
@@ -229,34 +274,32 @@ def run_gazebo_storm_training(
                     st_t = torch.from_numpy(obs).unsqueeze(0).to(device)
                     dg_t = None
                 pa_t = torch.from_numpy(prev_action).unsqueeze(0).to(device)
-                post = wm.encode_posterior_logits(st_t, dg_t)
-                z_flat, post_probs = wm.sample_stoch(post, deterministic=eval_only)
-
-                # Compute real online STORM world-model surprise KL(posterior || prev_prior)
-                unimix = 0.01 / float(storm_cfg.stoch_classes)
-                prior_u = 0.99 * torch.softmax(prev_prior_logits, dim=-1) + unimix
-                kl_val = (post_probs * (torch.log(post_probs.clamp_min(1e-6)) - torch.log(prior_u.clamp_min(1e-6)))).sum(dim=-1).mean()
-                online_surprise = float(torch.tanh(kl_val.clamp_min(0.0) / 1.5).item())
-
-                tok = wm.encode_tokens(z_flat, pa_t).unsqueeze(1)
-                token_history = torch.cat([token_history[:, 1:, :], tok], dim=1)
-                h_t = wm.run_transformer(token_history)[:, -1, :]
-                feat = torch.cat([h_t, z_flat], dim=-1)
-                act_t, _, _ = ac.sample_action(feat, deterministic=eval_only)
-                action = act_t.squeeze(0).cpu().numpy().astype(np.float32)
-
-                # Decode STORM's prior-predicted 52D state + 3-step imagined future path & next prior
-                next_prior_logits, decoded_prior_t, h_f, z_f, ctx_f = wm.predict_prior_state(
-                    h_t, z_flat, act_t, token_history
+                mppi_w = (
+                    float(tdmpc2_cfg.mppi_blend) * min(1.0, max(0.0, td_updates / 200.0))
+                    if (tdmpc2_cfg is not None and eval_only)
+                    else (
+                        float(tdmpc2_cfg.mppi_blend) * min(1.0, max(0.0, (td_updates - 40) / 160.0))
+                        if (tdmpc2_cfg is not None and td_updates > 40)
+                        else 0.0
+                    )
                 )
-                prev_prior_logits = next_prior_logits
-                decoded_now = decoded_prior_t.squeeze(0).cpu().numpy().astype(np.float32)
-                future_decoded: list[np.ndarray] = [decoded_now]
-                a_f = act_t
-                for _ in range(2):
-                    a_f, _, _ = ac.sample_action(torch.cat([h_f, z_f], dim=-1), deterministic=True)
-                    _, dec_f_t, h_f, z_f, ctx_f = wm.predict_prior_state(h_f, z_f, a_f, ctx_f)
-                    future_decoded.append(dec_f_t.squeeze(0).cpu().numpy().astype(np.float32))
+                step_out = hybrid.act(
+                    st_t,
+                    pa_t,
+                    token_history,
+                    prev_prior_logits,
+                    depth_grid=dg_t,
+                    deterministic=eval_only,
+                    future_horizon=3,
+                    mppi_weight=mppi_w,
+                )
+                action = step_out.action
+                online_surprise = step_out.online_surprise
+                decoded_now = step_out.decoded_prior
+                future_decoded = step_out.future_decoded
+                token_history = step_out.next_token_history
+                prev_prior_logits = step_out.next_prior_logits
+                last_td_info = step_out.tdmpc2_info
 
             # Feed online STORM surprise + predicted elder position/path into environment's belief tracker
             env.update_world_model_prediction(online_surprise, decoded_now, future_decoded_seq=future_decoded)
@@ -313,9 +356,49 @@ def run_gazebo_storm_training(
                 scaler.update()
                 ac.update_target_critic()
 
+                # Joint TD-MPC2 co-training on the same live Gazebo replay batch
+                td_metrics: dict[str, float] = {}
+                if tdmpc2 is not None and td_model_opt is not None and td_pi_opt is not None and tdmpc2_cfg is not None:
+                    h_win = min(tdmpc2_cfg.horizon + 1, seq_len)
+                    t0 = int(rng.integers(0, max(1, seq_len - h_win + 1)))
+                    t1 = t0 + h_win
+                    st_td = batch["state"][:, t0:t1]
+                    act_td = batch["action"][:, t0:t1]
+                    prev_td = batch["prev_action"][:, t0:t1]
+                    rew_td = batch["reward"][:, t0:t1]
+                    done_td = batch["done"][:, t0:t1]
+                    intent_td = extract_intent_onehot(act_td)
+                    cont_td = act_td[:, :, NUM_INTENTS:]
+                    prev_cont_td = prev_td[:, :, NUM_INTENTS:]
+
+                    td_model_opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        td_loss, td_m, z_td_seq = tdmpc2.compute_model_loss(
+                            st_td, cont_td, rew_td, done_td, prev_cont_actions=prev_cont_td, intents=intent_td
+                        )
+                    scaler.scale(td_loss).backward()
+                    scaler.unscale_(td_model_opt)
+                    torch.nn.utils.clip_grad_norm_(tdmpc2.model_parameters(), 20.0)
+                    scaler.step(td_model_opt)
+
+                    with torch.no_grad():
+                        feat_td = torch.cat([h_seq[:, t0 : t0 + z_td_seq.shape[1]], z_seq[:, t0 : t0 + z_td_seq.shape[1]]], dim=-1)
+                        _, storm_cont_anchor, _ = ac.forward_actor(feat_td)
+                    td_pi_opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(z_td_seq, storm_cont_prior=storm_cont_anchor)
+                    scaler.scale(td_pi_loss).backward()
+                    scaler.unscale_(td_pi_opt)
+                    torch.nn.utils.clip_grad_norm_(tdmpc2.policy_prior.parameters(), 20.0)
+                    scaler.step(td_pi_opt)
+                    scaler.update()
+                    tdmpc2.update_target_q()
+                    td_updates += 1
+                    td_metrics = {**td_m, **td_pi_m}
+
                 last_wm_loss = wm_metrics["loss/wm_total"]
                 last_actor_loss = ac_metrics["loss/actor"]
-                for k, v in {**wm_metrics, **ac_metrics}.items():
+                for k, v in {**wm_metrics, **ac_metrics, **td_metrics, **last_td_info}.items():
                     writer.add_scalar(k, v, step)
 
             if step % print_every == 0 or done:
@@ -345,19 +428,31 @@ def run_gazebo_storm_training(
                 pmode = info.get("patrol_mode", "family_vicinity")
                 style = info.get("motion_style", "calm")
                 shield_tag = info["override_reason"] or "정상"
+                gaze_b = str(info.get("gaze_behavior", "owner_focus"))
+                td_str = (
+                    f" | MPPI비용={last_td_info['tdmpc2/pred_cost']:.2f}"
+                    if "tdmpc2/pred_cost" in last_td_info
+                    else ""
+                )
                 print(
                     f"[Ep {ep_idx:02d} | Step {step:04d}] [{info.get('persona', ''):<16}] "
                     f"의도={info['intent']:<20} | {crowd_tag} 경계={caut:.2f}({style}) "
-                    f"| 목(Y:{neck_y:+.0f}°/P:{neck_p:+.0f}°) | 친숙={fam:.2f}/확신={conf:.2f}/완충={buf:.2f} | [{phase_tag}]{pmode}(ε={eps:.2f}) "
+                    f"| 목(Y:{neck_y:+.0f}°/P:{neck_p:+.0f}°,{gaze_b}) | 친숙={fam:.2f}/확신={conf:.2f}/완충={buf:.2f} | [{phase_tag}]{pmode}(ε={eps:.2f}) "
                     f"| {vis_tag} | 거리={info['elder_dist_m']:.2f}m "
-                    f"| 상태={fall_tag} | WM놀람={info.get('wm_surprise', 0.0):.2f} | Shield={shield_tag}",
+                    f"| 상태={fall_tag} | WM놀람={info.get('wm_surprise', 0.0):.2f}{td_str} | Shield={shield_tag}",
                     flush=True,
                 )
 
             if (not eval_only) and save_every > 0 and step % save_every == 0:
-                _atomic_save_checkpoint(save_path, raw_cfg, storm_cfg, wm, ac, step=step)
+                _atomic_save_checkpoint(
+                    save_path, raw_cfg, storm_cfg, wm, ac, step=step,
+                    tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+                )
                 if live_export_path is not None:
-                    _atomic_save_checkpoint(live_export_path, raw_cfg, storm_cfg, wm, ac, step=step)
+                    _atomic_save_checkpoint(
+                        live_export_path, raw_cfg, storm_cfg, wm, ac, step=step,
+                        tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+                    )
 
             if done:
                 writer.add_scalar("reward/episode", ep_reward, step)
@@ -397,10 +492,16 @@ def run_gazebo_storm_training(
         env.close()
 
     if not eval_only:
-        _atomic_save_checkpoint(save_path, raw_cfg, storm_cfg, wm, ac, step=total_steps)
+        _atomic_save_checkpoint(
+            save_path, raw_cfg, storm_cfg, wm, ac, step=total_steps,
+            tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+        )
         if live_export_path is not None:
-            _atomic_save_checkpoint(live_export_path, raw_cfg, storm_cfg, wm, ac, step=total_steps)
-        print(f"[Gazebo-STORM] 완료! 체크포인트 저장: {save_path}", flush=True)
+            _atomic_save_checkpoint(
+                live_export_path, raw_cfg, storm_cfg, wm, ac, step=total_steps,
+                tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+            )
+        print(f"[Gazebo-STORM+TD-MPC2] 완료! 통합 체크포인트 저장: {save_path}", flush=True)
     else:
         print(f"[Gazebo-STORM:EVAL] 시뮬레이션 평가 종료 ({total_steps} steps)", flush=True)
     writer.close()
@@ -461,6 +562,11 @@ def main() -> int:
         action="store_true",
         help="Deterministic inference-only simulation playback using a trained checkpoint",
     )
+    parser.add_argument(
+        "--no-tdmpc2",
+        action="store_true",
+        help="Disable TD-MPC2 Safe-MPPI refinement (run STORM v2 only)",
+    )
     args = parser.parse_args()
     run_gazebo_storm_training(
         config_path=args.config,
@@ -479,6 +585,7 @@ def main() -> int:
         sim_speed=args.sim_speed,
         eval_only=args.eval_only,
         scenario=args.scenario,
+        use_tdmpc2=(False if args.no_tdmpc2 else None),
     )
     return 0
 

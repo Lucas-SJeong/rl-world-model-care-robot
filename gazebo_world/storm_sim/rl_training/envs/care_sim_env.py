@@ -81,6 +81,9 @@ class CareSimEnv(gym.Env):
         self._inplace_spin_ticks: int = 0
         self._prev_threat_dist: float | None = None
         self._pending_caution_impulse: float = 0.0
+        self._owner_gaze_streak_sec: float = 0.0
+        self._away_gaze_sec: float = 0.0
+        self._did_curious_glance: bool = False
 
         state_box = spaces.Box(low=-1.0, high=1.0, shape=(STATE_DIM,), dtype=np.float32)
         if self.use_depth_cnn:
@@ -124,6 +127,9 @@ class CareSimEnv(gym.Env):
         self.ang_vel = 0.0
         self.neck_yaw = 0.0
         self.neck_pitch = 0.0
+        self._owner_gaze_streak_sec = 0.0
+        self._away_gaze_sec = 0.0
+        self._did_curious_glance = False
 
         self.elder_x = 1.5
         self.elder_y = 0.5
@@ -186,6 +192,9 @@ class CareSimEnv(gym.Env):
         self.ang_vel = 0.0
         self.neck_yaw = 0.0
         self.neck_pitch = 0.0
+        self._owner_gaze_streak_sec = 0.0
+        self._away_gaze_sec = 0.0
+        self._did_curious_glance = False
 
         all_personas = (
             "normal_chat",
@@ -747,17 +756,38 @@ class CareSimEnv(gym.Env):
             elif cmd.intent == HighLevelIntent.APPROACH_FRONT and elder_dist > 1.30:
                 reward += 0.10
         else:
-            # Companion comfort zone: reward keeping owner inside camera FOV & WM-guided re-acquisition if lost!
+            # Companion comfort zone: primarily watch owner (~80%), while rewarding occasional brief glances around!
             if self.last_person_visible:
+                self._away_gaze_sec = 0.0
                 if 0.70 <= elder_dist <= 2.40 and bearing_err < 0.50:
+                    self._owner_gaze_streak_sec += self.DT
                     reward += 0.14 + 0.12 * max(0.0, math.cos(bearing_err))
+                    if self._did_curious_glance:
+                        reward += 0.22  # Attentive re-focus on owner right after a brief glance!
+                        self._did_curious_glance = False
+                elif 0.50 <= bearing_err <= 1.25 and self._owner_gaze_streak_sec >= 4.0 and elder_dist <= 2.8:
+                    # Brief peripheral glance around while owner is still calmly nearby
+                    reward += 0.14
+                    self._did_curious_glance = True
+                    self._owner_gaze_streak_sec = 0.0
                 if 0.70 <= elder_dist <= 1.25 and bearing_err < 0.40:
                     reward += 0.10
                 if reacquired_visual:
-                    reward += 0.45  # Visually re-acquired owner after occlusion/exit!
+                    reward += 0.45 if not self._did_curious_glance else 0.24
+                    self._did_curious_glance = False
             else:
-                # Owner left camera FOV -> reward using WM/memory belief to turn & follow back into sight
-                if est.confidence >= 0.20:
+                self._away_gaze_sec += self.DT
+                # Brief intentional curiosity glance after sustained owner focus (>= 4.0s) is rewarded, not punished!
+                if (
+                    self._owner_gaze_streak_sec >= 4.0
+                    and 0.52 <= bearing_err <= 1.45
+                    and self._away_gaze_sec <= 2.6
+                    and elder_dist <= 2.8
+                    and self.caution < 0.55
+                ):
+                    reward += 0.15
+                    self._did_curious_glance = True
+                elif est.confidence >= 0.20:
                     wm_bearing_err = abs(
                         self._wrap_angle(
                             math.atan2(est.y - self.robot_y, est.x - self.robot_x) - (self.robot_yaw + self.neck_yaw)
@@ -767,6 +797,8 @@ class CareSimEnv(gym.Env):
                         reward += 0.18 + float(np.clip(belief_progress * 1.5, 0.0, 0.25))
                     else:
                         reward -= 0.08
+                    if self._away_gaze_sec > 3.2:
+                        self._owner_gaze_streak_sec = 0.0
             if greeted_well:
                 reward += 0.8
             if greet_spam:

@@ -57,6 +57,15 @@ GESTURE_KO: dict[str, str] = {
     "tremble": "떨림",
 }
 
+GAZE_KO: dict[str, str] = {
+    "owner_focus": "주인주시",
+    "curious_glance": "주변둘러보기",
+    "face_check": "얼굴확인",
+    "fall_lock": "낙상고정",
+    "wm_track": "WM추적",
+    "explore_scan": "탐색스캔",
+}
+
 PHASE_KO: dict[str, str] = {
     "companion": "주인동행",
     "explore": "자유탐험",
@@ -240,10 +249,12 @@ def render_hud_frame(
     dist_m = float(status.get("elder_dist_m", 0.0) or 0.0)
     lidar_m = float(status.get("min_lidar_dist_m", 0.0) or 0.0)
     vis = "시야감지" if status.get("person_visible") else f"가림({belief_src})"
+    gaze_ko = GAZE_KO.get(str(status.get("gaze_behavior", "")), "")
+    gaze_tag = f" | 시선:{gaze_ko}" if gaze_ko else ""
 
     line1 = (
         f"경계 {caut:.2f} | 확신 {conf:.2f} | 친숙 {fam:.2f} | "
-        f"{phase_str}{pmode}(ε={eps:.2f}) | {vis} {dist_m:.2f}m | LiDAR {lidar_m:.2f}m"
+        f"{phase_str}{pmode}(ε={eps:.2f}){gaze_tag} | {vis} {dist_m:.2f}m | LiDAR {lidar_m:.2f}m"
     )
     draw.text((12, height - 54), line1, fill=(235, 242, 252, 255), font=f_md)
     legend = "Mobi 6-DOF(D435 z=436mm) | [초록 원]=가족  [빨강 마름모]=낯선 외부인  [주황 마름모]=방문자  [하늘]=D435 시선"

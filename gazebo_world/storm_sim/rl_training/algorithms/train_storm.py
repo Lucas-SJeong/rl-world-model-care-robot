@@ -20,14 +20,21 @@ import yaml
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
-from rl_training.common.schema import DEPTH_GRID_SIZE, STATE_DIM, TOTAL_ACTION_DIM
+from rl_training.common.schema import DEPTH_GRID_SIZE, NUM_INTENTS, STATE_DIM, TOTAL_ACTION_DIM
 from rl_training.envs.care_sim_env import CareSimEnv
+from rl_training.world_model.hybrid import (
+    HybridStormTDMPC2,
+    build_tdmpc2_config,
+    extract_intent_onehot,
+    load_tdmpc2_checkpoint,
+)
 from rl_training.world_model.storm import (
     StormActorCritic,
     StormConfig,
     StormWorldModel,
     load_storm_checkpoint,
 )
+from rl_training.world_model.tdmpc2 import TDMPC2Config, TDMPC2WorldModel
 
 EVAL_PERSONAS = (
     "normal_chat",
@@ -192,12 +199,20 @@ def evaluate_storm(
     episodes_per_persona: int = 2,
     max_steps: int = 160,
     seed: int = 1000,
+    tdmpc2: TDMPC2WorldModel | None = None,
+    mppi_blend: float | None = None,
 ) -> dict[str, float]:
-    """Deterministic evaluation across all 5 care personas."""
+    """Deterministic evaluation across all 8 care personas (STORM v2 or Hybrid STORM+TD-MPC2)."""
     wm_raw = getattr(wm, "_orig_mod", wm)
     ac_raw = getattr(ac, "_orig_mod", ac)
+    td_raw = getattr(tdmpc2, "_orig_mod", tdmpc2) if tdmpc2 is not None else None
     wm_raw.eval()
     ac_raw.eval()
+    if td_raw is not None:
+        td_raw.eval()
+    hybrid = HybridStormTDMPC2(
+        wm_raw, ac_raw, td_raw, mppi_blend=mppi_blend, use_safe_mppi=(td_raw is not None)
+    )
 
     env = CareSimEnv(use_depth_cnn=storm_cfg.use_depth_cnn, max_steps=max_steps)
     ep_rewards: list[float] = []
@@ -228,20 +243,19 @@ def evaluate_storm(
                     st_t = torch.from_numpy(obs).unsqueeze(0).to(device)
                     dg_t = None
                 pa_t = torch.from_numpy(prev_act).unsqueeze(0).to(device)
-                post = wm_raw.encode_posterior_logits(st_t, dg_t)
-                z_flat, post_probs = wm_raw.sample_stoch(post, deterministic=True)
-                unimix = 0.01 / float(storm_cfg.stoch_classes)
-                prior_u = 0.99 * torch.softmax(prev_prior_eval, dim=-1) + unimix
-                kl_v = (post_probs * (torch.log(post_probs.clamp_min(1e-6)) - torch.log(prior_u.clamp_min(1e-6)))).sum(dim=-1).mean()
-                eval_surp = float(torch.tanh(kl_v.clamp_min(0.0) / 1.5).item())
-                tok = wm_raw.encode_tokens(z_flat, pa_t).unsqueeze(1)
-                hist = torch.cat([hist[:, 1:, :], tok], dim=1)
-                h_t = wm_raw.run_transformer(hist)[:, -1, :]
-                act_t, _, _ = ac_raw.sample_action(torch.cat([h_t, z_flat], dim=-1), deterministic=True)
-                action = act_t.squeeze(0).cpu().numpy().astype(np.float32)
-                next_prior_eval, decoded_prior, _, _, _ = wm_raw.predict_prior_state(h_t, z_flat, act_t, hist)
-                prev_prior_eval = next_prior_eval
-                env.update_world_model_prediction(eval_surp, decoded_prior.squeeze(0).cpu().numpy().astype(np.float32))
+                step_out = hybrid.act(
+                    st_t,
+                    pa_t,
+                    hist,
+                    prev_prior_eval,
+                    depth_grid=dg_t,
+                    deterministic=True,
+                    future_horizon=1,
+                )
+                action = step_out.action
+                hist = step_out.next_token_history
+                prev_prior_eval = step_out.next_prior_logits
+                env.update_world_model_prediction(step_out.online_surprise, step_out.decoded_prior)
                 obs, reward, term, trunc, info = env.step(action)
                 ep_rew += reward
                 prev_act = action
@@ -266,6 +280,8 @@ def evaluate_storm(
 
     wm_raw.train()
     ac_raw.train()
+    if td_raw is not None:
+        td_raw.train()
     return {
         "eval/mean_reward": float(np.mean(ep_rewards)),
         "eval/zero_collision_rate": float(np.mean(zero_collisions)),
@@ -279,20 +295,32 @@ def evaluate_storm(
     }
 
 
-def _save_checkpoint(path: Path, raw_cfg: dict, storm_cfg: StormConfig, wm: StormWorldModel, ac: StormActorCritic) -> None:
+def _save_checkpoint(
+    path: Path,
+    raw_cfg: dict,
+    storm_cfg: StormConfig,
+    wm: StormWorldModel,
+    ac: StormActorCritic,
+    tdmpc2_cfg: TDMPC2Config | None = None,
+    tdmpc2: TDMPC2WorldModel | None = None,
+    tdmpc2_updates: int = 0,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     wm_raw = getattr(wm, "_orig_mod", wm)
     ac_raw = getattr(ac, "_orig_mod", ac)
+    payload: dict = {
+        "config": raw_cfg,
+        "storm_config": storm_cfg.__dict__,
+        "wm_state_dict": wm_raw.state_dict(),
+        "ac_state_dict": ac_raw.state_dict(),
+    }
+    if tdmpc2 is not None and tdmpc2_cfg is not None:
+        td_raw = getattr(tdmpc2, "_orig_mod", tdmpc2)
+        payload["tdmpc2_config"] = tdmpc2_cfg.__dict__
+        payload["tdmpc2_state_dict"] = td_raw.state_dict()
+        payload["tdmpc2_updates"] = int(tdmpc2_updates)
     tmp_path = path.with_name(f".{path.name}.tmp")
-    torch.save(
-        {
-            "config": raw_cfg,
-            "storm_config": storm_cfg.__dict__,
-            "wm_state_dict": wm_raw.state_dict(),
-            "ac_state_dict": ac_raw.state_dict(),
-        },
-        tmp_path,
-    )
+    torch.save(payload, tmp_path)
     os.replace(tmp_path, path)
 
 
@@ -342,10 +370,13 @@ def train(
     save_every: int = 0,
     live_export_path: Path | None = None,
     max_minutes: float = 0.0,
+    use_tdmpc2: bool | None = None,
 ) -> Path:
     raw_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     hw_cfg = raw_cfg["hardware"]
     storm_yaml = raw_cfg["storm"]
+    td_yaml = raw_cfg.get("tdmpc2", {})
+    enable_tdmpc2 = bool(td_yaml.get("enabled", True)) if use_tdmpc2 is None else bool(use_tdmpc2)
 
     req_dev = hw_cfg.get("device", "cuda")
     device = torch.device("cuda" if (req_dev == "cuda" and torch.cuda.is_available()) else "cpu")
@@ -357,17 +388,31 @@ def train(
     rng = np.random.default_rng(seed)
 
     storm_cfg = build_storm_config(raw_cfg)
+    tdmpc2_cfg = build_tdmpc2_config(raw_cfg) if enable_tdmpc2 else None
     seq_len = int(storm_yaml["seq_len"])
     batch_size = int(storm_yaml["batch_size"])
 
     env = CareSimEnv(use_depth_cnn=storm_cfg.use_depth_cnn, max_steps=max(seq_len * 2, 160))
     wm = StormWorldModel(storm_cfg).to(device)
     ac = StormActorCritic(storm_cfg).to(device)
+    tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device) if tdmpc2_cfg is not None else None
 
+    td_updates = 0
     if resume_path is not None and resume_path.exists():
         ckpt = torch.load(resume_path, map_location=device, weights_only=True)
         loaded_k, skipped_k = load_storm_checkpoint(wm, ac, ckpt)
-        print(f"[STORM] Resumed weights from {resume_path} (loaded={loaded_k}, upgraded={skipped_k})", flush=True)
+        td_loaded = 0
+        if tdmpc2 is not None and "tdmpc2_state_dict" in ckpt:
+            if "tdmpc2_config" in ckpt:
+                tdmpc2_cfg = TDMPC2Config.from_dict(ckpt["tdmpc2_config"])
+                tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device)
+            td_loaded, _ = load_tdmpc2_checkpoint(tdmpc2, ckpt)
+            td_updates = int(ckpt.get("tdmpc2_updates", 200 if td_loaded > 0 else 0))
+        print(
+            f"[STORM+TD-MPC2] Resumed weights from {resume_path} "
+            f"(storm_loaded={loaded_k}, upgraded={skipped_k}, tdmpc2_loaded={td_loaded}, td_updates={td_updates})",
+            flush=True,
+        )
 
     if (
         bool(hw_cfg.get("torch_compile", False))
@@ -385,7 +430,18 @@ def train(
 
     wm_opt = torch.optim.AdamW(wm.parameters(), lr=storm_cfg.lr_world_model)
     ac_opt = torch.optim.AdamW(ac.parameters(), lr=storm_cfg.lr_actor_critic)
+    td_model_opt = (
+        torch.optim.AdamW(tdmpc2.model_parameters(), lr=tdmpc2_cfg.lr)
+        if (tdmpc2 is not None and tdmpc2_cfg is not None)
+        else None
+    )
+    td_pi_opt = (
+        torch.optim.AdamW(tdmpc2.policy_prior.parameters(), lr=tdmpc2_cfg.lr)
+        if (tdmpc2 is not None and tdmpc2_cfg is not None)
+        else None
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
+    hybrid = HybridStormTDMPC2(wm, ac, tdmpc2, use_safe_mppi=(tdmpc2 is not None))
 
     buffer = EpisodeReplayBuffer(state_dim=storm_cfg.state_dim, use_depth_cnn=storm_cfg.use_depth_cnn)
     writer = SummaryWriter(log_dir=str(log_dir))
@@ -431,28 +487,27 @@ def train(
                     st_t = torch.from_numpy(obs).unsqueeze(0).to(device)
                     dg_t = None
                 pa_t = torch.from_numpy(prev_action).unsqueeze(0).to(device)
-                wm_raw = getattr(wm, "_orig_mod", wm)
-                ac_raw = getattr(ac, "_orig_mod", ac)
-                post_logits = wm_raw.encode_posterior_logits(st_t, dg_t)
-                z_flat, post_probs = wm_raw.sample_stoch(post_logits, deterministic=False)
-
-                unimix = 0.01 / float(storm_cfg.stoch_classes)
-                prior_u = 0.99 * torch.softmax(prev_prior_logits, dim=-1) + unimix
-                kl_val = (post_probs * (torch.log(post_probs.clamp_min(1e-6)) - torch.log(prior_u.clamp_min(1e-6)))).sum(dim=-1).mean()
-                online_surprise = float(torch.tanh(kl_val.clamp_min(0.0) / 1.5).item())
-
-                tok = wm_raw.encode_tokens(z_flat, pa_t).unsqueeze(1)
-                token_history = torch.cat([token_history[:, 1:, :], tok], dim=1)
-                h_t = wm_raw.run_transformer(token_history)[:, -1, :]
-                feat = torch.cat([h_t, z_flat], dim=-1)
-                act_t, _, _ = ac_raw.sample_action(feat, deterministic=False)
-                action = act_t.squeeze(0).cpu().numpy().astype(np.float32)
-
-                next_prior_logits, decoded_prior_t, _, _, _ = wm_raw.predict_prior_state(
-                    h_t, z_flat, act_t, token_history
+                # Gradually ramp TD-MPC2 Safe-MPPI weight as its latent dynamics & Q-heads mature
+                mppi_w = (
+                    float(tdmpc2_cfg.mppi_blend) * min(1.0, max(0.0, (td_updates - 40) / 160.0))
+                    if (tdmpc2_cfg is not None and td_updates > 40)
+                    else 0.0
                 )
-                prev_prior_logits = next_prior_logits
-                decoded_now = decoded_prior_t.squeeze(0).cpu().numpy().astype(np.float32)
+                step_out = hybrid.act(
+                    st_t,
+                    pa_t,
+                    token_history,
+                    prev_prior_logits,
+                    depth_grid=dg_t,
+                    deterministic=False,
+                    future_horizon=1,
+                    mppi_weight=mppi_w,
+                )
+                action = step_out.action
+                online_surprise = step_out.online_surprise
+                decoded_now = step_out.decoded_prior
+                token_history = step_out.next_token_history
+                prev_prior_logits = step_out.next_prior_logits
 
             env.update_world_model_prediction(online_surprise, decoded_now)
 
@@ -518,8 +573,50 @@ def train(
                 scaler.update()
                 getattr(ac, "_orig_mod", ac).update_target_critic()
 
+                # Joint TD-MPC2 co-training on the exact same replay batch (intent-conditioned SimNorm WM + Twin-Q + Safety Cost)
+                td_metrics: dict[str, float] = {}
+                if tdmpc2 is not None and td_model_opt is not None and td_pi_opt is not None and tdmpc2_cfg is not None:
+                    h_win = min(tdmpc2_cfg.horizon + 1, seq_len)
+                    t0 = int(rng.integers(0, max(1, seq_len - h_win + 1)))
+                    t1 = t0 + h_win
+                    st_td = batch["state"][:, t0:t1]
+                    act_td = batch["action"][:, t0:t1]
+                    prev_td = batch["prev_action"][:, t0:t1]
+                    rew_td = batch["reward"][:, t0:t1]
+                    done_td = batch["done"][:, t0:t1]
+                    intent_td = extract_intent_onehot(act_td)
+                    cont_td = act_td[:, :, NUM_INTENTS:]
+                    prev_cont_td = prev_td[:, :, NUM_INTENTS:]
+
+                    td_model_opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        td_loss, td_m, z_td_seq = tdmpc2.compute_model_loss(
+                            st_td, cont_td, rew_td, done_td, prev_cont_actions=prev_cont_td, intents=intent_td
+                        )
+                    scaler.scale(td_loss).backward()
+                    scaler.unscale_(td_model_opt)
+                    torch.nn.utils.clip_grad_norm_(tdmpc2.model_parameters(), 20.0)
+                    scaler.step(td_model_opt)
+
+                    # Softly anchor TD-MPC2 policy_prior to STORM actor's continuous mean for zero-conflict synergy
+                    with torch.no_grad():
+                        ac_raw = getattr(ac, "_orig_mod", ac)
+                        feat_td = torch.cat([h_seq[:, t0 : t0 + z_td_seq.shape[1]], z_seq[:, t0 : t0 + z_td_seq.shape[1]]], dim=-1)
+                        _, storm_cont_anchor, _ = ac_raw.forward_actor(feat_td)
+                    td_pi_opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(z_td_seq, storm_cont_prior=storm_cont_anchor)
+                    scaler.scale(td_pi_loss).backward()
+                    scaler.unscale_(td_pi_opt)
+                    torch.nn.utils.clip_grad_norm_(tdmpc2.policy_prior.parameters(), 20.0)
+                    scaler.step(td_pi_opt)
+                    scaler.update()
+                    tdmpc2.update_target_q()
+                    td_updates += 1
+                    td_metrics = {**td_m, **td_pi_m}
+
                 last_wm_loss = wm_metrics["loss/wm_total"]
-                for k, v in {**wm_metrics, **ac_metrics}.items():
+                for k, v in {**wm_metrics, **ac_metrics, **td_metrics}.items():
                     writer.add_scalar(k, v, step)
                 if step % 32 == 0:
                     best_str = "n/a" if best_eval_reward <= -1e8 else f"{best_eval_reward:.1f}"
@@ -530,20 +627,40 @@ def train(
                         pbar.set_postfix(ep=ep_count, wm=f"{last_wm_loss:.3f}", best=best_str)
 
             if save_every > 0 and step % save_every == 0:
-                _save_checkpoint(save_path, raw_cfg, storm_cfg, wm, ac)
+                _save_checkpoint(
+                    save_path, raw_cfg, storm_cfg, wm, ac,
+                    tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+                )
                 if live_export_path is not None:
-                    _save_checkpoint(live_export_path, raw_cfg, storm_cfg, wm, ac)
+                    _save_checkpoint(
+                        live_export_path, raw_cfg, storm_cfg, wm, ac,
+                        tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+                    )
 
             if eval_every > 0 and step % eval_every == 0:
-                eval_metrics = evaluate_storm(wm, ac, storm_cfg, device=device, episodes_per_persona=2)
+                eval_mppi_w = (
+                    float(tdmpc2_cfg.mppi_blend) * min(1.0, max(0.0, td_updates / 200.0))
+                    if tdmpc2_cfg is not None
+                    else 0.0
+                )
+                eval_metrics = evaluate_storm(
+                    wm, ac, storm_cfg, device=device, episodes_per_persona=2,
+                    tdmpc2=tdmpc2, mppi_blend=eval_mppi_w,
+                )
                 for k, v in eval_metrics.items():
                     writer.add_scalar(k, v, step)
                 mean_rew = eval_metrics["eval/mean_reward"]
                 if mean_rew >= best_eval_reward:
                     best_eval_reward = mean_rew
-                    _save_checkpoint(best_path, raw_cfg, storm_cfg, wm, ac)
+                    _save_checkpoint(
+                        best_path, raw_cfg, storm_cfg, wm, ac,
+                        tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+                    )
                     if live_export_path is not None:
-                        _save_checkpoint(live_export_path, raw_cfg, storm_cfg, wm, ac)
+                        _save_checkpoint(
+                            live_export_path, raw_cfg, storm_cfg, wm, ac,
+                            tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+                        )
                 elapsed_min = (time.monotonic() - start_wall) / 60.0
                 print(
                     f"\n[Eval @ {step:,} | {elapsed_min:.1f}m] mean_rew={mean_rew:+.2f} | fall={eval_metrics['eval/fall_verify_rate']*100:.0f}% "
@@ -558,11 +675,17 @@ def train(
     except KeyboardInterrupt:
         print(f"\n[STORM] 사용자 중단 감지 -> step={completed_steps:,} 체크포인트를 안전 저장합니다.", flush=True)
 
-    _save_checkpoint(save_path, raw_cfg, storm_cfg, wm, ac)
+    _save_checkpoint(
+        save_path, raw_cfg, storm_cfg, wm, ac,
+        tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+    )
     if live_export_path is not None:
         src_sync = best_path if best_path.exists() else save_path
         if src_sync == save_path:
-            _save_checkpoint(live_export_path, raw_cfg, storm_cfg, wm, ac)
+            _save_checkpoint(
+                live_export_path, raw_cfg, storm_cfg, wm, ac,
+                tdmpc2_cfg=tdmpc2_cfg, tdmpc2=tdmpc2, tdmpc2_updates=td_updates,
+            )
         else:
             import shutil
             live_export_path.parent.mkdir(parents=True, exist_ok=True)
@@ -606,6 +729,11 @@ def main() -> int:
         default=0.0,
         help="Optional wall-clock training budget in minutes (e.g. 40 for 40-minute offline training)",
     )
+    parser.add_argument(
+        "--no-tdmpc2",
+        action="store_true",
+        help="Disable joint TD-MPC2 Safe-MPPI co-training (run STORM v2 only)",
+    )
     args = parser.parse_args()
     train(
         config_path=args.config,
@@ -619,6 +747,7 @@ def main() -> int:
         save_every=args.save_every,
         live_export_path=args.live_export_path,
         max_minutes=args.max_minutes,
+        use_tdmpc2=(False if args.no_tdmpc2 else None),
     )
     return 0
 

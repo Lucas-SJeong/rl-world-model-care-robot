@@ -906,6 +906,16 @@ class GazeboCareEnv(gym.Env):
         self._pending_caution_impulse: float = 0.0
         self._prev_lin_cmd: float = 0.0
         self._last_arm_pose: tuple[float, float, float, float] = (0.0, 0.1, 0.0, 0.1)
+        # Companion natural gaze: primarily focus on owner (~80%), probabilistically glance around (~20%)
+        self._owner_gaze_streak_sec: float = 0.0
+        self._away_gaze_sec: float = 0.0
+        self._companion_glance_until_sec: float = -10.0
+        self._companion_glance_cooldown_until_sec: float = 0.0
+        self._companion_glance_yaw: float = 0.0
+        self._companion_glance_pitch: float = 0.0
+        self._was_glancing_away: bool = False
+        self._companion_glance_count: int = 0
+        self._last_gaze_behavior: str = "owner_focus"
 
         state_box = spaces.Box(low=-1.0, high=1.0, shape=(STATE_DIM,), dtype=np.float32)
         if self.use_depth_cnn:
@@ -1494,6 +1504,15 @@ class GazeboCareEnv(gym.Env):
         self.neck_pitch = 0.0
         self._prev_lin_cmd = 0.0
         self._last_arm_pose = (0.0, 0.1, 0.0, 0.1)
+        self._owner_gaze_streak_sec = 0.0
+        self._away_gaze_sec = 0.0
+        self._companion_glance_until_sec = -10.0
+        self._companion_glance_cooldown_until_sec = 0.0
+        self._companion_glance_yaw = 0.0
+        self._companion_glance_pitch = 0.0
+        self._was_glancing_away = False
+        self._companion_glance_count = 0
+        self._last_gaze_behavior = "owner_focus"
         self._waypoints = []
         self._wp_idx = 0
         self._wander_goal = None
@@ -1873,9 +1892,9 @@ class GazeboCareEnv(gym.Env):
                         self._wander_goal = None
                         self._last_patrol_mode = "epsilon_explore"
             else:
-                # Owner left camera FOV -> stay in companion tracking WM prediction; only switch to
-                # return_to_owner search if owner stays unseen for an extended period (>= 14s)
-                self._companion_lost_sec += self.DT
+                # Owner left camera FOV -> pause loss timer during intentional brief curiosity glance!
+                if self.sim_time >= self._companion_glance_until_sec:
+                    self._companion_lost_sec += self.DT
                 if self._companion_lost_sec >= 14.0 and belief.confidence < 0.25:
                     self.activity_phase = "return_to_owner"
                     self._phase_elapsed_sec = 0.0
@@ -2090,6 +2109,8 @@ class GazeboCareEnv(gym.Env):
             and perc_pre.primary.identity_source == "unverified"
         )
         if is_camera_fall_emergency and clear_to_fallen:
+            self._companion_glance_until_sec = -10.0
+            self._last_gaze_behavior = "fall_lock"
             lock_yaw = float(np.clip(heading_to_fallen, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
             fallen_pitch = float(
                 np.clip(
@@ -2103,6 +2124,8 @@ class GazeboCareEnv(gym.Env):
             self.backend.send_neck_yaw(lock_yaw)
             self.backend.send_neck_pitch(fallen_pitch)
         elif unverified_spotted and not cover_eyes_now and perc_pre is not None:
+            self._companion_glance_until_sec = -10.0
+            self._last_gaze_behavior = "face_check"
             # Prefer moving 2-axis neck servos (yaw +/-90, pitch -35..+30 deg CAD) rather than spinning chassis!
             target_fy = float(np.clip(perc_pre.primary_bearing_rad, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
             target_fp = float(
@@ -2117,24 +2140,108 @@ class GazeboCareEnv(gym.Env):
             self.backend.send_neck_yaw(self.neck_yaw)
             self.backend.send_neck_pitch(self.neck_pitch)
         elif self.is_plan_home and self.activity_phase == "companion" and not self.is_stranger_episode and not cover_eyes_now:
-            if self.last_person_visible:
-                owner_rel = self._wrap_angle(
-                    math.atan2(self.elder_y - telem.robot_y, self.elder_x - telem.robot_x) - telem.robot_yaw
+            owner_dist_now = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
+            owner_rel = self._wrap_angle(
+                math.atan2(self.elder_y - telem.robot_y, self.elder_x - telem.robot_x) - telem.robot_yaw
+            )
+            owner_clear_now = self._has_clear_sight(telem.robot_x, telem.robot_y, self.elder_x, self.elder_y)
+            glancing_now = (
+                self.sim_time < self._companion_glance_until_sec
+                and owner_clear_now
+                and owner_dist_now <= 3.5
+                and self.speak_timer <= 0.0
+            )
+            if glancing_now:
+                # Occasional natural peripheral glance around the room (~15-20% of companion time)
+                self._last_gaze_behavior = "curious_glance"
+                self._was_glancing_away = True
+                self._owner_gaze_streak_sec = 0.0
+                self._away_gaze_sec += self.DT
+                self.neck_yaw = float(
+                    np.clip(
+                        self.neck_yaw + np.clip(self._companion_glance_yaw - self.neck_yaw, -0.22, 0.22),
+                        -NECK_YAW_LIMIT_RAD,
+                        NECK_YAW_LIMIT_RAD,
+                    )
                 )
-                # Keep owner comfortably inside D435 FOV using neck pan/tilt while body roams!
-                if abs(self._wrap_angle(owner_rel - self.neck_yaw)) > 0.26:
+                self.neck_pitch = float(
+                    np.clip(
+                        self.neck_pitch + np.clip(self._companion_glance_pitch - self.neck_pitch, -0.14, 0.14),
+                        NECK_PITCH_MIN_RAD,
+                        NECK_PITCH_MAX_RAD,
+                    )
+                )
+                self.backend.send_neck_yaw(self.neck_yaw)
+                self.backend.send_neck_pitch(self.neck_pitch)
+            elif self.last_person_visible or (self._was_glancing_away and owner_clear_now and owner_dist_now <= 3.5):
+                # Default companion behavior: smoothly look back at & watch the owner!
+                self._last_gaze_behavior = "owner_focus"
+                self._away_gaze_sec = 0.0
+                if abs(self._wrap_angle(owner_rel - self.neck_yaw)) <= 0.42:
+                    self._owner_gaze_streak_sec += self.DT
+                    self._was_glancing_away = False
+                # Smoothly keep owner centered in D435 view while body roams
+                if abs(self._wrap_angle(owner_rel - self.neck_yaw)) > 0.22:
                     track_yaw = float(np.clip(owner_rel, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
                     self.neck_yaw = float(
                         np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.28, 0.28), -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
                     )
-                if perc_pre is not None:
-                    aim_p = float(np.clip(perc_pre.primary_face_pitch_rad * 0.85, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
-                    self.neck_pitch = float(
-                        np.clip(self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.18, 0.18), NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
-                    )
+                desired_owner_p = (
+                    perc_pre.primary_face_pitch_rad * 0.85
+                    if (perc_pre is not None and perc_pre.primary_visible)
+                    else math.atan2(1.50 - PerceivedPeopleTracker.CAM_Z_M, max(0.55, owner_dist_now)) * 0.85
+                )
+                aim_p = float(np.clip(desired_owner_p, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
+                self.neck_pitch = float(
+                    np.clip(self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.18, 0.18), NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
+                )
                 self.backend.send_neck_yaw(self.neck_yaw)
                 self.backend.send_neck_pitch(self.neck_pitch)
+
+                # Probabilistically trigger a brief look-around glance after sustained owner focus (>= 4.0s)
+                if (
+                    self._owner_gaze_streak_sec >= 4.0
+                    and self.sim_time >= self._companion_glance_cooldown_until_sec
+                    and self.speak_timer <= 0.0
+                    and owner_dist_now <= 3.2
+                    and self.caution < 0.55
+                ):
+                    rl_away = (
+                        abs(raw_action.neck_yaw_delta_rad) >= 0.08
+                        and (raw_action.neck_yaw_delta_rad * (owner_rel - self.neck_yaw) <= 0.0)
+                    )
+                    p_glance = 0.032 + 0.025 * (1.0 - self.env_familiarity) + (0.06 if rl_away else 0.0)
+                    if float(self.np_random.random()) < p_glance:
+                        side = (
+                            1.0
+                            if (rl_away and raw_action.neck_yaw_delta_rad > 0.0)
+                            else (
+                                -1.0
+                                if (rl_away and raw_action.neck_yaw_delta_rad < 0.0)
+                                else float(self.np_random.choice([-1.0, 1.0]))
+                            )
+                        )
+                        offset = float(self.np_random.uniform(0.58, 1.25))
+                        cand_yaw = owner_rel + side * offset
+                        if abs(cand_yaw) > NECK_YAW_LIMIT_RAD:
+                            cand_yaw = owner_rel - side * offset
+                        self._companion_glance_yaw = float(
+                            np.clip(cand_yaw, -NECK_YAW_LIMIT_RAD + 0.08, NECK_YAW_LIMIT_RAD - 0.08)
+                        )
+                        self._companion_glance_pitch = float(
+                            np.clip(self.np_random.uniform(-0.18, 0.20), NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
+                        )
+                        dur = float(self.np_random.uniform(1.6, 2.6))
+                        self._companion_glance_until_sec = self.sim_time + dur
+                        self._companion_glance_cooldown_until_sec = self.sim_time + dur + float(
+                            self.np_random.uniform(5.0, 9.5)
+                        )
+                        self._companion_glance_count += 1
+                        self._owner_gaze_streak_sec = 0.0
+                        self._was_glancing_away = True
+                        self._last_gaze_behavior = "curious_glance"
             elif belief.confidence >= 0.20:
+                self._last_gaze_behavior = "wm_track"
                 wm_rel = self._wrap_angle(
                     math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
                 )
@@ -2146,6 +2253,8 @@ class GazeboCareEnv(gym.Env):
                 self.neck_pitch = float(np.clip(0.82 * self.neck_pitch + 0.18 * 0.05, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
                 self.backend.send_neck_yaw(self.neck_yaw)
                 self.backend.send_neck_pitch(self.neck_pitch)
+        else:
+            self._last_gaze_behavior = "explore_scan"
 
         # Arrived right beside the fallen elder's torso/body (optimal 0.78~1.05m camera framing!)
         neck_eff_now = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
@@ -2715,13 +2824,20 @@ class GazeboCareEnv(gym.Env):
             elif not near_collision:
                 reward += 0.04
         else:
+            # Companion comfort zone: primarily watch owner (~80%), while rewarding occasional brief glances around!
             if self.last_person_visible:
                 if 0.70 <= elder_dist <= 2.80 and bearing_err < 0.55:
                     reward += 0.14 + 0.12 * max(0.0, math.cos(bearing_err))
                 if 0.70 <= elder_dist <= 1.30 and bearing_err < 0.45:
                     reward += 0.08
                 if reacquired_visual:
-                    reward += 0.45
+                    reward += 0.45 if not self._was_glancing_away else 0.24
+            elif self._last_gaze_behavior == "curious_glance" and clear_sight and elder_dist <= 3.2:
+                # Occasional brief peripheral glance around the room while calmly beside owner
+                if 0.50 <= bearing_err <= 1.45 and self._away_gaze_sec <= 2.8:
+                    reward += 0.14
+                elif self._away_gaze_sec > 3.2:
+                    reward -= 0.06
             elif post_belief.confidence >= 0.15:
                 wm_bearing_err = abs(
                     self._wrap_angle(
@@ -3006,6 +3122,8 @@ class GazeboCareEnv(gym.Env):
             "social_buffer": round(self.affective.last_snapshot.social_buffer, 3),
             "explore_epsilon": round(self.affective.last_snapshot.explore_epsilon, 3),
             "patrol_mode": self._last_patrol_mode,
+            "gaze_behavior": self._last_gaze_behavior,
+            "companion_glance_count": self._companion_glance_count,
             "wm_surprise": round(self.wm_surprise, 3),
             "motion_style": self.last_motion_style,
             "robot_gesture": self._last_robot_gesture,
