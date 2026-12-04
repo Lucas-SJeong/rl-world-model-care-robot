@@ -21,6 +21,7 @@ gazebo_world/
 │  │  └─ wander_node.cpp                      # C++ 360° LiDAR 기반 반응형 장애물 회피 노드
 │  ├─ worlds/
 │  │  ├─ plan_home.world                      # 15m×15m 9개 공간 확장 가정집 SDF (2배속, 3D 관계 명찰·배지)
+│  │  ├─ unseen_studio.world                  # 12m×10m 미학습 일반화(OOD) 검증용 스튜디오/돌봄주택 SDF (중앙 사각 기둥 포함)
 │  │  └─ custom_home.world                    # 4개 공간 경량 가정집 SDF
 │  ├─ models/
 │  │  ├─ turtlebot3_waffle_care/model.sdf     # Waffle 중심 LiDAR, 시선 회전 헤드, 무가림 카메라, 눈가림 손, 떨림 표시기
@@ -163,6 +164,24 @@ bash gazebo_world/run_train4060_gazebo.sh --mode eval --steps 2000
 | 실시간 3D 학습 | `bash gazebo_world/run_train4060_gazebo.sh --mode live --steps 2000` | `plan_home.world` 2배속 환경에서 직접 스텝을 밟으며 실시간 학습 |
 | 고속 학습 + 핫리로드 관전 | `bash gazebo_world/run_train4060_gazebo.sh --mode fast-sync --steps 20000` | 백그라운드 고속 학습과 `fall_sim.launch.py` 자동 핫리로드 동시 실행 |
 | 경량 거실 월드 | `bash gazebo_world/run_train4060_gazebo.sh --mode mobi --steps 1500` | 경량 3D 거실(`mobi_living_room.sdf`)에서 빠른 동작 확인 |
+
+### 4.4 과적합·일반화 검증 시나리오 (미학습 `unseen_studio.world`)
+
+기존 `plan_home.world`와 구조·벽체·중앙 사각지대 기둥·출입구가 완전히 다른 `unseen_studio.world`에서 6종 스트레스 시나리오로 일반화 성능을 검증할 수 있습니다.
+
+| 시나리오 (`--scenario`) | 검증 항목 |
+|---|---|
+| `unseen_fall_behind_wall` | 미학습 집의 벽 너머 침실 낙상 → 소리/WM 탐색 → 카메라 시각 확정 및 지속 주시 |
+| `stranger_crowd` | 낯선 외부인 4명 군집 진입 → 경계 상승, 거리 유지·대피·눈가림/떨림 |
+| `loud_bang_startle` | 갑작스런 큰 소음(낙상 아님) → 낙상 오탐지 0건 및 놀람 반응 |
+| `novel_with_family` | 미학습 낯선 공간 + 가족 곁 → 사회적 완충 안정성 확인 |
+| `moving_owner_wm` | 중앙 기둥 뒤로 이동하는 주인 → 시야 유지 및 이탈 시 STORM WM 예측 추적(`wm_follow`) |
+| `stress_all` | 위 5개 시나리오를 에피소드마다 자동 순환하며 종합 성적표 출력 |
+
+```bash
+# 예: 5가지 미학습 일반화 시나리오 자동 순환 검증
+bash gazebo_world/run_train4060_gazebo.sh --mode eval --scenario stress_all --steps 2000
+```
 
 ---
 

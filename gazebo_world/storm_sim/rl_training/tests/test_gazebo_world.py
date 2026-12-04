@@ -39,6 +39,7 @@ def test_sdf_worlds_waffle_model_cpp_pkg_and_bridges() -> None:
     # 1) All SDF / world XML files parse cleanly
     sdf_files = [
         LIDAR_PKG_DIR / "worlds" / "plan_home.world",
+        LIDAR_PKG_DIR / "worlds" / "unseen_studio.world",
         LIDAR_PKG_DIR / "worlds" / "custom_home.world",
         LIDAR_PKG_DIR / "models" / "turtlebot3_waffle_care" / "model.sdf",
         LIDAR_PKG_DIR / "models" / "prototypes" / "outer_fence.sdf",
@@ -292,14 +293,15 @@ def test_social_buffering_hud_renderer_and_storm_train_eval_smoke(tmp_path: Path
     out_eval = run_gazebo_storm_training(
         config_path=RL_ROOT / "configs" / "dev_1660.yaml",
         backend="mock",
-        world_profile="plan_home",
-        world_file=LIDAR_PKG_DIR / "worlds" / "plan_home.world",
+        world_profile="unseen_studio",
+        world_file=LIDAR_PKG_DIR / "worlds" / "unseen_studio.world",
         total_steps=32,
-        episode_steps=32,
+        episode_steps=16,
         seed=9,
         resume_path=ckpt,
         log_dir=tmp_path / "runs_eval",
         save_path=tmp_path / "should_not_overwrite.pt",
         eval_only=True,
+        scenario="stress_all",
     )
     assert not out_eval.exists()

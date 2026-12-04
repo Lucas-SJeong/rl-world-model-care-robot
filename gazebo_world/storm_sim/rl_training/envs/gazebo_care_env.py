@@ -95,6 +95,7 @@ def _resolve_lidar_wander_pkg() -> Path:
 
 DEFAULT_LIDAR_WANDER_DIR = _resolve_lidar_wander_pkg()
 DEFAULT_PLAN_HOME_WORLD = DEFAULT_LIDAR_WANDER_DIR / "worlds" / "plan_home.world"
+DEFAULT_UNSEEN_STUDIO_WORLD = DEFAULT_LIDAR_WANDER_DIR / "worlds" / "unseen_studio.world"
 
 # Verified collision-free room coordinates in expanded plan_home.world (15m x 15m)
 PLAN_HOME_ROOMS: list[tuple[str, float, float]] = [
@@ -110,8 +111,28 @@ PLAN_HOME_ROOMS: list[tuple[str, float, float]] = [
     ("behind_wall", 3.70, -4.20),
 ]
 
+# Verified collision-free room coordinates in unseen_studio.world (12m x 10m OOD house)
+UNSEEN_STUDIO_ROOMS: list[tuple[str, float, float]] = [
+    ("lounge", -3.60, -2.80),
+    ("pantry", -3.80, 3.10),
+    ("center_north", 0.00, 3.00),
+    ("center_south", 0.00, -2.80),
+    ("care_bedroom", 3.35, 3.10),
+    ("rehab_room", 3.50, -2.10),
+    ("behind_pillar", 1.35, 0.20),
+]
+
 VISITOR_MODELS = ("visitor_1", "visitor_2", "visitor_3")
 VISITOR_PARK_POSES = ((11.5, 1.0), (11.5, 2.5), (11.5, 4.0))
+UNSEEN_VISITOR_PARK_POSES = ((9.5, 1.0), (9.5, 2.5), (9.5, 4.0))
+
+STRESS_SCENARIOS = (
+    "unseen_fall_behind_wall",
+    "stranger_crowd",
+    "loud_bang_startle",
+    "novel_with_family",
+    "moving_owner_wm",
+)
 
 ALL_PERSONAS = (
     "fall_emergency",
@@ -653,17 +674,22 @@ class GazeboCareEnv(gym.Env):
         super().__init__()
         self.use_depth_cnn = bool(use_depth_cnn)
         self.world_profile = world_profile
-        self.is_plan_home = world_profile == "plan_home"
+        self.is_unseen_studio = world_profile == "unseen_studio"
+        self.is_plan_home = world_profile in ("plan_home", "unseen_studio")
+        self.active_rooms = UNSEEN_STUDIO_ROOMS if self.is_unseen_studio else PLAN_HOME_ROOMS
+        self._visitor_park_poses = UNSEEN_VISITOR_PARK_POSES if self.is_unseen_studio else VISITOR_PARK_POSES
         self.continuous_sim = bool(continuous_sim)
         self._has_initialized_world = False
+        self.active_scenario = "auto"
 
         if self.is_plan_home:
             self.robot_model_name = os.environ.get("TURTLEBOT3_MODEL", "waffle")
             self.elder_model_name = "elderly_person"
             self.world_name = "default"
-            self.world_file = Path(world_file) if world_file else DEFAULT_PLAN_HOME_WORLD
+            default_wf = DEFAULT_UNSEEN_STUDIO_WORLD if self.is_unseen_studio else DEFAULT_PLAN_HOME_WORLD
+            self.world_file = Path(world_file) if world_file else default_wf
             self.planner = _load_sdf_planner(self.world_file)
-            self.belief = ElderBeliefTracker(room_candidates=PLAN_HOME_ROOMS)
+            self.belief = ElderBeliefTracker(room_candidates=self.active_rooms)
         else:
             self.robot_model_name = "mobi"
             self.elder_model_name = "elder"
@@ -675,11 +701,16 @@ class GazeboCareEnv(gym.Env):
         if isinstance(backend, GazeboBackend):
             self.backend = backend
         elif backend == "ros2":
+            init_spawn = (
+                (-4.20, -3.00, 0.0)
+                if self.is_unseen_studio
+                else ((0.90, -4.20, 0.0) if self.is_plan_home else None)
+            )
             self.backend = Ros2GazeboBackend(
                 world_name=self.world_name,
                 use_twist_stamped=self.is_plan_home,
                 robot_model_name=self.robot_model_name,
-                initial_spawn=(0.90, -4.20, 0.0) if self.is_plan_home else None,
+                initial_spawn=init_spawn,
                 scan_topic=scan_topic,
             )
         elif backend == "mock":
@@ -767,7 +798,7 @@ class GazeboCareEnv(gym.Env):
         self._elder_fall_anim = 0.0  # 0.0 (upright) -> 1.0 (lying flat), smooth 0.5s fall animation
         self._visitor_states: list[dict[str, Any]] = [
             {"name": vname, "x": px, "y": py, "yaw": math.pi, "active": False, "wps": [], "idx": 0}
-            for vname, (px, py) in zip(VISITOR_MODELS, VISITOR_PARK_POSES)
+            for vname, (px, py) in zip(VISITOR_MODELS, self._visitor_park_poses)
         ]
         self._cover_target: tuple[float, float] | None = None
 
@@ -957,7 +988,7 @@ class GazeboCareEnv(gym.Env):
             return ox - 0.5, oy + 0.3
         best_pt = (rx, ry)
         best_score = -1e9
-        for _rname, cx, cy in PLAN_HOME_ROOMS:
+        for _rname, cx, cy in self.active_rooms:
             d_threat = math.hypot(cx - threat_x, cy - threat_y)
             d_robot = math.hypot(cx - rx, cy - ry)
             wall_shield = 1.5 if not self.planner.has_clear_wall_sight(cx, cy, threat_x, threat_y) else 0.0
@@ -972,7 +1003,7 @@ class GazeboCareEnv(gym.Env):
         if self.planner is None:
             return
         for _ in range(10):
-            rname, gx, gy = PLAN_HOME_ROOMS[int(self.np_random.integers(0, len(PLAN_HOME_ROOMS)))]
+            rname, gx, gy = self.active_rooms[int(self.np_random.integers(0, len(self.active_rooms)))]
             if math.hypot(gx - self.elder_x, gy - self.elder_y) < 1.8:
                 continue
             wps = self.planner.plan_path(self.elder_x, self.elder_y, gx, gy, for_fall=False)
@@ -1022,7 +1053,7 @@ class GazeboCareEnv(gym.Env):
             if self._elder_fall_anim <= 0.0:
                 self._elder_standing_up = False
         else:
-            walk_speed = 0.36  # Realistic gentle walking speed (m/s)
+            walk_speed = 0.48 if self.active_scenario == "moving_owner_wm" else 0.36  # Realistic walking speed (m/s)
             step_dist = walk_speed * self.DT
             if self.is_plan_home and self.planner is not None:
                 if not self._elder_walk_wps or self._elder_walk_idx >= len(self._elder_walk_wps):
@@ -1093,7 +1124,12 @@ class GazeboCareEnv(gym.Env):
         if not self.is_plan_home:
             return
         offsets = ((0.65, 0.45), (-0.65, 0.45), (0.0, 0.85))
-        entrance_spots = ((0.65, -6.20), (1.35, -6.20), (1.00, -5.50))
+        entrance_spots = (
+            ((-4.60, -4.10), (-3.80, -4.10), (-4.20, -3.60))
+            if self.is_unseen_studio
+            else ((0.65, -6.20), (1.35, -6.20), (1.00, -5.50))
+        )
+        park_x_thresh = 7.2 if self.is_unseen_studio else 8.0
         active_extra = max(0, min(len(VISITOR_MODELS), self.num_people - 1))
         for i, vst in enumerate(self._visitor_states):
             if i < active_extra:
@@ -1107,7 +1143,7 @@ class GazeboCareEnv(gym.Env):
                         tx, ty = base_x + offsets[i][0] * 0.45, base_y + offsets[i][1] * 0.45
                 if walk_in and self.planner is not None:
                     # Start at entrance only if currently parked outside; otherwise walk smoothly from current pos!
-                    if vst["x"] > 8.0:
+                    if vst["x"] > park_x_thresh:
                         vst["x"], vst["y"] = entrance_spots[i]
                         vst["yaw"] = 1.57
                         self.backend.set_entity_pose(vst["name"], vst["x"], vst["y"], 0.0, 0.0, 0.0, 1.57)
@@ -1128,7 +1164,7 @@ class GazeboCareEnv(gym.Env):
                     vst["wps"], vst["idx"] = (wps, 1) if len(wps) >= 2 else ([], 0)
                 else:
                     vst["active"] = False
-                    px, py = VISITOR_PARK_POSES[i]
+                    px, py = self._visitor_park_poses[i]
                     vst["x"], vst["y"], vst["yaw"] = px, py, math.pi
                     vst["wps"], vst["idx"] = [], 0
                     self.backend.set_entity_pose(vst["name"], px, py, 0.0, 0.0, 0.0, math.pi)
@@ -1196,8 +1232,27 @@ class GazeboCareEnv(gym.Env):
         self.shield.reset(seed=int(self.np_random.integers(0, 2**31 - 1)))
         self.belief.reset()
 
+        # Resolve named generalization/stress-test scenario overrides cleanly
+        scenario = str(opts.get("scenario", "auto") or "auto")
+        self.active_scenario = scenario
+        eff_opts = dict(opts)
+        if scenario == "unseen_fall_behind_wall":
+            eff_opts.setdefault("persona", "fall_emergency")
+            eff_opts.setdefault("room", "care_bedroom" if self.is_unseen_studio else "behind_wall")
+        elif scenario == "stranger_crowd":
+            eff_opts.setdefault("persona", "stranger_visit")
+            eff_opts.setdefault("is_stranger", True)
+            eff_opts.setdefault("num_people", 4)
+        elif scenario == "loud_bang_startle":
+            eff_opts.setdefault("persona", "loud_noise_startle")
+            eff_opts.setdefault("high_caution", True)
+        elif scenario == "novel_with_family":
+            eff_opts.setdefault("persona", "normal_chat")
+        elif scenario == "moving_owner_wm":
+            eff_opts.setdefault("persona", "normal_chat")
+
         # Select scenario persona
-        req_persona = opts.get("persona")
+        req_persona = eff_opts.get("persona")
         if req_persona in ALL_PERSONAS:
             self.persona = str(req_persona)
         elif self.fall_episode_prob >= 0.99:
@@ -1211,12 +1266,14 @@ class GazeboCareEnv(gym.Env):
             self.persona = str(self.np_random.choice(ALL_PERSONAS, p=probs))
 
         self.startle_high_caution = (
-            bool(opts.get("high_caution", self.np_random.random() < 0.5))
+            bool(eff_opts.get("high_caution", self.np_random.random() < 0.5))
             if self.persona == "loud_noise_startle"
             else False
         )
-        is_novel_room = (self.persona == "novel_environment") or (
-            self.persona == "loud_noise_startle" and self.startle_high_caution
+        is_novel_room = (
+            (self.persona == "novel_environment")
+            or (scenario == "novel_with_family")
+            or (self.persona == "loud_noise_startle" and self.startle_high_caution)
         )
 
         # Configure social / crowd parameters (1~4 strangers / low-intimacy visitors!)
@@ -1224,12 +1281,12 @@ class GazeboCareEnv(gym.Env):
         self.person_id_label = "elder_01"
         self.num_people = 1
         if self.persona == "stranger_visit":
-            req_st = opts.get("is_stranger")
+            req_st = eff_opts.get("is_stranger")
             self.is_stranger_episode = (
                 bool(req_st) if req_st is not None else bool(self.np_random.random() < 0.65)
             )
             self.person_id_label = "unknown" if self.is_stranger_episode else "visitor_01"
-            req_n = opts.get("num_people")
+            req_n = eff_opts.get("num_people")
             self.num_people = (
                 int(np.clip(int(req_n), 1, 4))
                 if req_n is not None
@@ -1250,16 +1307,26 @@ class GazeboCareEnv(gym.Env):
 
         # Continuous non-teleporting mode (live Gazebo): NEVER teleport robot or elder — even on Episode 1!
         # Start directly from wherever TurtleBot3 Waffle and elderly_person spawned in the world.
-        use_continuous = self.continuous_sim and (not opts) and self.is_plan_home
+        non_scenario_opts = {k: v for k, v in opts.items() if k != "scenario"}
+        use_continuous = self.continuous_sim and (not non_scenario_opts) and self.is_plan_home
         first_live_start = use_continuous and (not self._has_initialized_world)
 
         if use_continuous:
             telem_now = self.backend.get_telemetry()
             rx, ry, ryaw = telem_now.robot_x, telem_now.robot_y, telem_now.robot_yaw
             if first_live_start:
-                # Match plan_home.world SDF spawn pose directly without calling set_entity_pose
-                self.elder_x, self.elder_y, self.elder_yaw = 0.30, 1.20, 0.0
-                self.elder_room = "hall"
+                # Match world SDF spawn pose directly (for family/WM/stranger live scenarios, place human in starting room)
+                if self.is_unseen_studio:
+                    if scenario in ("novel_with_family", "moving_owner_wm", "stranger_crowd"):
+                        self.elder_x, self.elder_y, self.elder_yaw = -2.35, -2.45, 0.70
+                        self.elder_room = "lounge"
+                        self.backend.set_entity_pose(self.elder_model_name, -2.35, -2.45, 0.0, 0.0, 0.0, 0.70)
+                    else:
+                        self.elder_x, self.elder_y, self.elder_yaw = 3.35, 3.10, math.pi
+                        self.elder_room = "care_bedroom"
+                else:
+                    self.elder_x, self.elder_y, self.elder_yaw = 0.30, 1.20, 0.0
+                    self.elder_room = "hall"
                 self._elder_fall_anim = 0.0
                 self._elder_standing_up = False
                 self._has_initialized_world = True
@@ -1276,25 +1343,49 @@ class GazeboCareEnv(gym.Env):
             # Deterministic reset (unit tests or single-room mobi_living_room)
             if self.is_plan_home:
                 if self.persona == "stranger_visit":
-                    rx, ry, ryaw = 0.60, -2.10, 1.57
-                    self.elder_room = "hall"
-                    self.elder_x, self.elder_y = 0.55, 0.30
-                    self.elder_yaw = -1.57
+                    if self.is_unseen_studio:
+                        rx, ry, ryaw = -4.20, -3.00, 0.65
+                        self.elder_room = "lounge"
+                        self.elder_x, self.elder_y = -2.20, -1.50
+                        self.elder_yaw = -2.40
+                    else:
+                        rx, ry, ryaw = 0.60, -2.10, 1.57
+                        self.elder_room = "hall"
+                        self.elder_x, self.elder_y = 0.55, 0.30
+                        self.elder_yaw = -1.57
+                elif scenario in ("novel_with_family", "moving_owner_wm"):
+                    # Start with owner in clear sight in the unseen studio so social buffering & pillar WM-tracking trigger immediately!
+                    if self.is_unseen_studio:
+                        rx, ry, ryaw = -4.20, -3.00, 0.25
+                        self.elder_room = "lounge"
+                        self.elder_x, self.elder_y = -2.35, -2.45
+                        self.elder_yaw = 0.70
+                    else:
+                        rx, ry, ryaw = 0.30, -0.40, 1.57
+                        self.elder_room = "hall"
+                        self.elder_x, self.elder_y = 0.30, 1.20
+                        self.elder_yaw = 0.0
                 else:
-                    spawn_choices = [
-                        (0.90, -4.20, 1.57),
-                        (0.20, -1.50, 0.0),
-                        (-1.20, 1.20, 0.0),
-                        (1.10, 2.50, -1.57),
-                    ]
+                    spawn_choices = (
+                        [(-4.20, -3.00, 0.0), (0.00, -2.80, 1.57), (0.00, 3.00, -1.57)]
+                        if self.is_unseen_studio
+                        else [
+                            (0.90, -4.20, 1.57),
+                            (0.20, -1.50, 0.0),
+                            (-1.20, 1.20, 0.0),
+                            (1.10, 2.50, -1.57),
+                        ]
+                    )
                     rx, ry, ryaw = spawn_choices[int(self.np_random.integers(0, len(spawn_choices)))]
-                    req_room = opts.get("room")
-                    chosen = next((r for r in PLAN_HOME_ROOMS if r[0] == req_room), None)
+                    req_room = eff_opts.get("room")
+                    chosen = next((r for r in self.active_rooms if r[0] == req_room), None)
                     if chosen is None:
-                        chosen = PLAN_HOME_ROOMS[int(self.np_random.integers(0, len(PLAN_HOME_ROOMS)))]
+                        chosen = self.active_rooms[int(self.np_random.integers(0, len(self.active_rooms)))]
                     room_name, ex, ey = chosen
                     if math.hypot(ex - rx, ey - ry) < 1.8:
-                        room_name, ex, ey = ("bedroom1", 4.45, 5.10)
+                        room_name, ex, ey = (
+                            ("care_bedroom", 3.35, 3.10) if self.is_unseen_studio else ("bedroom1", 4.45, 5.10)
+                        )
                     self.elder_room = room_name
                     self.elder_x, self.elder_y = ex, ey
                     self.elder_yaw = float(self.np_random.uniform(-math.pi, math.pi))
@@ -2239,6 +2330,8 @@ class GazeboCareEnv(gym.Env):
         neck_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
         return {
             "persona": self.persona,
+            "scenario": self.active_scenario,
+            "world_profile": self.world_profile,
             "intent": intent_name,
             "override_reason": override_reason,
             "collision": collision,

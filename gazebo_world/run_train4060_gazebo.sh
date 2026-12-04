@@ -17,6 +17,10 @@ set -euo pipefail
 #   --minutes M       train-only 목표 학습 시간(분, 기본 40분)
 #   --steps N         총 학습/시뮬레이션 스텝 수
 #   --resume PATH     불러올 체크포인트 경로 (eval/live/train-only 공용)
+#   --world NAME      월드 선택: plan_home (기본 15m 아파트) | unseen_studio (미학습 12x10m OOD 스튜디오)
+#   --scenario NAME   일반화/과적합 검증 시나리오:
+#                     auto | unseen_fall_behind_wall | stranger_crowd | loud_bang_startle |
+#                     novel_with_family | moving_owner_wm | stress_all
 #   --venv PATH       Python 가상환경 경로 (기본: $MOBI_VENV 또는 ~/mobi_wsl_venv)
 #   --headless        GUI 및 카메라 창 없이 헤드리스 실행
 #   --no-camera       정면 카메라 뷰어 창만 끄고 Gazebo만 실행
@@ -26,6 +30,8 @@ MODE="live"
 STEPS=""
 MINUTES="40"
 RESUME=""
+WORLD_NAME=""
+SCENARIO="auto"
 VENV_DIR="${MOBI_VENV:-$HOME/mobi_wsl_venv}"
 HEADLESS="false"
 CAMERA_VIEW="true"
@@ -41,6 +47,10 @@ while [[ $# -gt 0 ]]; do
             MINUTES="$2"; shift 2 ;;
         --resume|--ckpt)
             RESUME="$2"; shift 2 ;;
+        --world)
+            WORLD_NAME="$2"; shift 2 ;;
+        --scenario)
+            SCENARIO="$2"; shift 2 ;;
         --venv)
             VENV_DIR="$2"; shift 2 ;;
         --headless)
@@ -50,11 +60,27 @@ while [[ $# -gt 0 ]]; do
         --software-gl)
             SOFTWARE_GL="true"; shift ;;
         -h|--help)
-            sed -n '3,26p' "$0"; exit 0 ;;
+            sed -n '3,30p' "$0"; exit 0 ;;
         *)
             echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
+
+if [[ -z "${WORLD_NAME}" ]]; then
+    case "${SCENARIO}" in
+        unseen_fall_behind_wall|novel_with_family|moving_owner_wm|stress_all)
+            WORLD_NAME="unseen_studio" ;;
+        *)
+            WORLD_NAME="plan_home" ;;
+    esac
+fi
+if [[ "${WORLD_NAME}" == "unseen_studio" ]]; then
+    SPAWN_X="-4.20"
+    SPAWN_Y="-3.00"
+else
+    SPAWN_X="0.90"
+    SPAWN_Y="-4.20"
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -226,10 +252,11 @@ case "${MODE}" in
         echo "=================================================================="
         echo " [MODE: eval] 학습 모델 3D Gazebo 시뮬레이션 관전 (2배속 + 정면 카메라 HUD)"
         echo " Config : ${CONFIG_FILE}"
+        echo " World  : ${WORLD_NAME} (spawn=${SPAWN_X}, ${SPAWN_Y}) | Scenario: ${SCENARIO}"
         echo " Ckpt   : ${EVAL_CKPT}"
         echo " Steps  : ${TOTAL_STEPS}"
         echo "=================================================================="
-        setsid ros2 launch lidar_wander plan_home.launch.py use_sim_time:=true headless:="${HEADLESS}" &
+        setsid ros2 launch lidar_wander plan_home.launch.py world:="${WORLD_NAME}" x_pose:="${SPAWN_X}" y_pose:="${SPAWN_Y}" use_sim_time:=true headless:="${HEADLESS}" &
         PGIDS+=($!)
         wait_for_odom 15
         launch_camera_viewer
@@ -239,7 +266,8 @@ case "${MODE}" in
         "${VENV_PY}" rl_training/scripts/train_gazebo_demo.py \
             --config "${CONFIG_FILE}" \
             --backend ros2 \
-            --world-profile plan_home \
+            --world-profile "${WORLD_NAME}" \
+            --scenario "${SCENARIO}" \
             --sim-speed 2.0 \
             --eval-only \
             --resume "${EVAL_CKPT}" \
@@ -253,11 +281,11 @@ case "${MODE}" in
         TOTAL_STEPS="${STEPS:-2000}"
         mkdir -p "${STORM_SIM_DIR}/checkpoints" "${STORM_SIM_DIR}/runs"
         echo "=================================================================="
-        echo " [MODE: live] 15m 확장 집(plan_home) + TurtleBot3 Waffle 3D 실시간 학습"
+        echo " [MODE: live] 3D Gazebo (${WORLD_NAME}) + TurtleBot3 Waffle 실시간 학습"
         echo " Config : ${CONFIG_FILE}"
-        echo " Steps  : ${TOTAL_STEPS} (2배속 시뮬레이션 + 정면 카메라 HUD)"
+        echo " World  : ${WORLD_NAME} | Scenario: ${SCENARIO} | Steps: ${TOTAL_STEPS}"
         echo "=================================================================="
-        setsid ros2 launch lidar_wander plan_home.launch.py use_sim_time:=true headless:="${HEADLESS}" &
+        setsid ros2 launch lidar_wander plan_home.launch.py world:="${WORLD_NAME}" x_pose:="${SPAWN_X}" y_pose:="${SPAWN_Y}" use_sim_time:=true headless:="${HEADLESS}" &
         PGIDS+=($!)
         wait_for_odom 15
         launch_camera_viewer
@@ -267,7 +295,8 @@ case "${MODE}" in
         "${VENV_PY}" rl_training/scripts/train_gazebo_demo.py \
             --config "${CONFIG_FILE}" \
             --backend ros2 \
-            --world-profile plan_home \
+            --world-profile "${WORLD_NAME}" \
+            --scenario "${SCENARIO}" \
             --sim-speed 2.0 \
             --total-steps "${TOTAL_STEPS}" \
             --episode-steps 220 \

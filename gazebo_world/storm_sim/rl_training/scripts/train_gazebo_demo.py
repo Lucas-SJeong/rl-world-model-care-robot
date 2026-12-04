@@ -116,6 +116,7 @@ def run_gazebo_storm_training(
     print_every: int = 10,
     sim_speed: float = 2.0,
     eval_only: bool = False,
+    scenario: str = "auto",
 ) -> Path:
     raw_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     hw_cfg = raw_cfg["hardware"]
@@ -159,35 +160,56 @@ def run_gazebo_storm_training(
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     sim_speed = max(0.5, float(sim_speed))
+    is_multi = world_profile in ("plan_home", "unseen_studio")
     env = GazeboCareEnv(
         backend=backend,
         max_steps=episode_steps,
-        fall_episode_prob=0.50 if world_profile == "plan_home" else 0.50,
+        fall_episode_prob=0.50,
         step_dt=0.01 if backend == "mock" else max(0.02, 0.1 / sim_speed),
         use_depth_cnn=storm_cfg.use_depth_cnn,
         world_profile=world_profile,
         world_file=world_file,
-        continuous_sim=(backend == "ros2" and world_profile == "plan_home"),
+        continuous_sim=(backend == "ros2" and is_multi),
     )
     buffer = EpisodeReplayBuffer(
         state_dim=storm_cfg.state_dim, use_depth_cnn=storm_cfg.use_depth_cnn
     )
     writer = SummaryWriter(log_dir=str(log_dir))
 
-    obs, _ = env.reset(seed=seed)
+    stress_cycle = (
+        "unseen_fall_behind_wall",
+        "stranger_crowd",
+        "loud_bang_startle",
+        "novel_with_family",
+        "moving_owner_wm",
+    )
+
+    def _ep_options(idx: int) -> dict[str, object] | None:
+        if scenario == "stress_all":
+            return {"scenario": stress_cycle[(idx - 1) % len(stress_cycle)]}
+        if scenario and scenario != "auto":
+            return {"scenario": scenario}
+        return None
+
+    obs, _ = env.reset(seed=seed, options=_ep_options(1))
     prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
     token_history = torch.zeros(1, storm_cfg.context_len, storm_cfg.d_model, device=device)
     prev_prior_logits = torch.zeros(1, storm_cfg.stoch_dims, storm_cfg.stoch_classes, device=device)
 
     ep_idx = 1
     ep_reward = 0.0
+    ep_stats: dict[str, float] = {
+        "steps": 0, "collisions": 0, "fall_occ": 0, "fall_conf": 0, "fall_ver": 0,
+        "false_fall": 0, "visible": 0, "wm_follow": 0, "caution_sum": 0.0,
+    }
+    eval_summary: list[dict[str, object]] = []
     last_wm_loss = float("nan")
     last_actor_loss = float("nan")
 
     mode_tag = "EVAL(추론전용)" if eval_only else "TRAIN(실시간학습)"
     print(
-        f"[Gazebo-STORM:{mode_tag}] 시작 | config={config_path.name} | world={world_profile} | backend={backend} "
-        f"| depth_cnn={storm_cfg.use_depth_cnn} | device={device} ({amp_dtype}) | speed={sim_speed:.1f}x | total_steps={total_steps}",
+        f"[Gazebo-STORM:{mode_tag}] 시작 | config={config_path.name} | world={world_profile} | scenario={scenario} "
+        f"| backend={backend} | depth_cnn={storm_cfg.use_depth_cnn} | device={device} ({amp_dtype}) | speed={sim_speed:.1f}x | total_steps={total_steps}",
         flush=True,
     )
     try:
@@ -245,6 +267,16 @@ def run_gazebo_storm_training(
                 buffer.add_step(obs, prev_action, action, reward, done)
 
             ep_reward += reward
+            ep_stats["steps"] += 1
+            ep_stats["collisions"] += int(bool(info.get("collision")))
+            ep_stats["fall_occ"] += int(bool(info.get("fall_occurred")))
+            ep_stats["fall_conf"] += int(bool(info.get("fall_confirmed")))
+            ep_stats["fall_ver"] += int(bool(info.get("fall_verified")))
+            if (not info.get("fall_occurred")) and (info.get("fall_confirmed") or info.get("fall_verified")):
+                ep_stats["false_fall"] += 1
+            ep_stats["visible"] += int(bool(info.get("person_visible")))
+            ep_stats["wm_follow"] += int(info.get("patrol_mode") == "wm_follow")
+            ep_stats["caution_sum"] += float(info.get("caution", 0.0))
             obs = next_obs
             prev_action = action
 
@@ -320,9 +352,35 @@ def run_gazebo_storm_training(
 
             if done:
                 writer.add_scalar("reward/episode", ep_reward, step)
+                n_st = max(1, int(ep_stats["steps"]))
+                rec = {
+                    "ep": ep_idx,
+                    "scenario": info.get("scenario", scenario),
+                    "persona": info.get("persona", ""),
+                    "reward": round(ep_reward, 2),
+                    "collisions": int(ep_stats["collisions"]),
+                    "fall_confirmed": bool(ep_stats["fall_conf"] > 0),
+                    "fall_verified": bool(ep_stats["fall_ver"] > 0),
+                    "false_fall": int(ep_stats["false_fall"]),
+                    "vis_pct": round(100.0 * ep_stats["visible"] / n_st, 1),
+                    "wm_follow": int(ep_stats["wm_follow"]),
+                    "mean_caution": round(ep_stats["caution_sum"] / n_st, 2),
+                }
+                eval_summary.append(rec)
+                if eval_only:
+                    print(
+                        f"  -> [Ep {ep_idx:02d} 요약] 시나리오={rec['scenario']}({rec['persona']}) | 보상={rec['reward']:+.1f} "
+                        f"| 충돌={rec['collisions']} | 낙상확인={rec['fall_verified']} | 오탐지={rec['false_fall']} "
+                        f"| 시야율={rec['vis_pct']}% | WM추적={rec['wm_follow']}틱 | 평균경계={rec['mean_caution']:.2f}",
+                        flush=True,
+                    )
                 ep_idx += 1
                 ep_reward = 0.0
-                obs, _ = env.reset(seed=seed + ep_idx)
+                ep_stats = {
+                    "steps": 0, "collisions": 0, "fall_occ": 0, "fall_conf": 0, "fall_ver": 0,
+                    "false_fall": 0, "visible": 0, "wm_follow": 0, "caution_sum": 0.0,
+                }
+                obs, _ = env.reset(seed=seed + ep_idx, options=_ep_options(ep_idx))
                 prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
                 token_history.zero_()
                 prev_prior_logits.zero_()
@@ -350,9 +408,23 @@ def main() -> int:
     parser.add_argument("--backend", choices=("ros2", "mock"), default="ros2")
     parser.add_argument(
         "--world-profile",
-        choices=("plan_home", "mobi_living_room"),
+        choices=("plan_home", "unseen_studio", "mobi_living_room"),
         default="plan_home",
-        help="plan_home (확장 15m 집 + TurtleBot3 Waffle) 또는 mobi_living_room (원본 6m 거실 + Mobi)",
+        help="plan_home (15m 아파트), unseen_studio (미학습 12x10m OOD 스튜디오), mobi_living_room (6m 거실)",
+    )
+    parser.add_argument(
+        "--scenario",
+        choices=(
+            "auto",
+            "unseen_fall_behind_wall",
+            "stranger_crowd",
+            "loud_bang_startle",
+            "novel_with_family",
+            "moving_owner_wm",
+            "stress_all",
+        ),
+        default="auto",
+        help="과적합/일반화 검증 시나리오 프리셋",
     )
     parser.add_argument("--world-file", type=Path, default=None)
     parser.add_argument("--total-steps", type=int, default=2000)
@@ -395,6 +467,7 @@ def main() -> int:
         print_every=args.print_every,
         sim_speed=args.sim_speed,
         eval_only=args.eval_only,
+        scenario=args.scenario,
     )
     return 0
 

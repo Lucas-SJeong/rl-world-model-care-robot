@@ -1,0 +1,223 @@
+<?xml version="1.0" ?>
+<sdf version="1.8">
+  <world name="default">
+    <physics name="2ms_2x" type="ignored">
+      <max_step_size>0.002</max_step_size>
+      <real_time_factor>2.0</real_time_factor>
+      <real_time_update_rate>1000</real_time_update_rate>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+
+    <light type="directional" name="sun">
+      <cast_shadows>false</cast_shadows>
+      <pose>0 0 16 0 0 0</pose>
+      <diffuse>0.88 0.88 0.88 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.35 0.25 -0.9</direction>
+    </light>
+
+    <!--
+      미학습 일반화(OOD) 검증용 3D 스튜디오/돌봄주택 (12.0m x 10.0m, x in [-6.0, 6.0], y in [-5.0, 5.0])
+      - plan_home.world(15m x 15m 아파트)와 완전히 다른 도면·벽체·중앙 사각지대 기둥·출입구 구조
+      - 과적합 여부 검증: 미학습 공간 탐색, 중앙 기둥 뒤 월드모델 추적, 벽 너머 침실 낙상 대응, 외부인 군집 경계
+    -->
+
+    <!-- 바닥 -->
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>40 40</size></plane></geometry>
+        </collision>
+        <visual name="ground_v">
+          <geometry><plane><normal>0 0 1</normal><size>40 40</size></plane></geometry>
+          <material><ambient>0.82 0.84 0.86 1</ambient><diffuse>0.82 0.84 0.86 1</diffuse></material>
+        </visual>
+        <visual name="floor_main">
+          <pose>0 0 0.002 0 0 0</pose>
+          <geometry><box><size>12.0 10.0 0.004</size></box></geometry>
+          <material><ambient>0.90 0.92 0.94 1</ambient><diffuse>0.90 0.92 0.94 1</diffuse></material>
+        </visual>
+        <visual name="floor_pantry">
+          <pose>-4.0 3.25 0.005 0 0 0</pose>
+          <geometry><box><size>3.8 3.4 0.004</size></box></geometry>
+          <material><ambient>0.88 0.92 0.82 1</ambient><diffuse>0.88 0.92 0.82 1</diffuse></material>
+        </visual>
+        <visual name="floor_care_bed">
+          <pose>4.05 3.15 0.005 0 0 0</pose>
+          <geometry><box><size>3.7 3.5 0.004</size></box></geometry>
+          <material><ambient>0.86 0.78 0.68 1</ambient><diffuse>0.86 0.78 0.68 1</diffuse></material>
+        </visual>
+        <visual name="floor_rehab">
+          <pose>4.05 -2.2 0.005 0 0 0</pose>
+          <geometry><box><size>3.7 5.4 0.004</size></box></geometry>
+          <material><ambient>0.82 0.88 0.90 1</ambient><diffuse>0.82 0.88 0.90 1</diffuse></material>
+        </visual>
+        <visual name="lounge_rug">
+          <pose>-3.6 -2.2 0.006 0 0 0</pose>
+          <geometry><box><size>3.4 3.4 0.003</size></box></geometry>
+          <material><ambient>0.72 0.76 0.80 1</ambient><diffuse>0.72 0.76 0.80 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- 외벽 및 내부 구획 벽 (모든 출입구 >= 1.50m 확보) -->
+    <model name="studio_walls">
+      <static>true</static>
+      <link name="walls">
+        <!-- 외벽 4면 -->
+        <collision name="out_n_c"><pose>0 5.0 0.65 0 0 0</pose><geometry><box><size>12.18 0.18 1.30</size></box></geometry></collision>
+        <visual name="out_n_v"><pose>0 5.0 0.65 0 0 0</pose><geometry><box><size>12.18 0.18 1.30</size></box></geometry><material><ambient>0.18 0.22 0.28 1</ambient><diffuse>0.18 0.22 0.28 1</diffuse></material></visual>
+
+        <collision name="out_s_c"><pose>0 -5.0 0.65 0 0 0</pose><geometry><box><size>12.18 0.18 1.30</size></box></geometry></collision>
+        <visual name="out_s_v"><pose>0 -5.0 0.65 0 0 0</pose><geometry><box><size>12.18 0.18 1.30</size></box></geometry><material><ambient>0.18 0.22 0.28 1</ambient><diffuse>0.18 0.22 0.28 1</diffuse></material></visual>
+
+        <collision name="out_w_c"><pose>-6.0 0 0.65 0 0 0</pose><geometry><box><size>0.18 10.18 1.30</size></box></geometry></collision>
+        <visual name="out_w_v"><pose>-6.0 0 0.65 0 0 0</pose><geometry><box><size>0.18 10.18 1.30</size></box></geometry><material><ambient>0.18 0.22 0.28 1</ambient><diffuse>0.18 0.22 0.28 1</diffuse></material></visual>
+
+        <collision name="out_e_c"><pose>6.0 0 0.65 0 0 0</pose><geometry><box><size>0.18 10.18 1.30</size></box></geometry></collision>
+        <visual name="out_e_v"><pose>6.0 0 0.65 0 0 0</pose><geometry><box><size>0.18 10.18 1.30</size></box></geometry><material><ambient>0.18 0.22 0.28 1</ambient><diffuse>0.18 0.22 0.28 1</diffuse></material></visual>
+
+        <!-- 중앙 사각지대 아일랜드 기둥 (주인이 뒤로 돌면 시야 이탈 -> WM 예측 추적 검증용) -->
+        <collision name="center_pillar_c"><pose>0.0 0.0 0.65 0 0 0</pose><geometry><box><size>1.15 1.15 1.30</size></box></geometry></collision>
+        <visual name="center_pillar_v"><pose>0.0 0.0 0.65 0 0 0</pose><geometry><box><size>1.15 1.15 1.30</size></box></geometry><material><ambient>0.34 0.38 0.44 1</ambient><diffuse>0.34 0.38 0.44 1</diffuse></material></visual>
+
+        <!-- 좌상단 팬트리/주방 하단 가벽 (y=1.50, x=-5.91..-2.40, 동쪽 2.4m 개방) -->
+        <collision name="pantry_s_c"><pose>-4.155 1.50 0.65 0 0 0</pose><geometry><box><size>3.51 0.14 1.30</size></box></geometry></collision>
+        <visual name="pantry_s_v"><pose>-4.155 1.50 0.65 0 0 0</pose><geometry><box><size>3.51 0.14 1.30</size></box></geometry><material><ambient>0.26 0.30 0.36 1</ambient><diffuse>0.26 0.30 0.36 1</diffuse></material></visual>
+
+        <!-- 우측 침실/재활실 세로 경계 벽 (x=2.10, 상단 문 y=-0.30..+1.30, 하단 문 y=-3.20..-1.60) -->
+        <collision name="east_top_c"><pose>2.10 3.10 0.65 0 0 0</pose><geometry><box><size>0.14 3.60 1.30</size></box></geometry></collision>
+        <visual name="east_top_v"><pose>2.10 3.10 0.65 0 0 0</pose><geometry><box><size>0.14 3.60 1.30</size></box></geometry><material><ambient>0.26 0.30 0.36 1</ambient><diffuse>0.26 0.30 0.36 1</diffuse></material></visual>
+
+        <collision name="east_mid_c"><pose>2.10 -0.95 0.65 0 0 0</pose><geometry><box><size>0.14 1.30 1.30</size></box></geometry></collision>
+        <visual name="east_mid_v"><pose>2.10 -0.95 0.65 0 0 0</pose><geometry><box><size>0.14 1.30 1.30</size></box></geometry><material><ambient>0.26 0.30 0.36 1</ambient><diffuse>0.26 0.30 0.36 1</diffuse></material></visual>
+
+        <collision name="east_bot_c"><pose>2.10 -4.05 0.65 0 0 0</pose><geometry><box><size>0.14 1.70 1.30</size></box></geometry></collision>
+        <visual name="east_bot_v"><pose>2.10 -4.05 0.65 0 0 0</pose><geometry><box><size>0.14 1.70 1.30</size></box></geometry><material><ambient>0.26 0.30 0.36 1</ambient><diffuse>0.26 0.30 0.36 1</diffuse></material></visual>
+
+        <!-- 우상단 침실 남쪽 파티션 (y=1.35, x=3.70..5.91, 출입구 x=2.17..3.70 = 1.53m) -->
+        <collision name="bed_div_c"><pose>4.805 1.35 0.65 0 0 0</pose><geometry><box><size>2.21 0.14 1.30</size></box></geometry></collision>
+        <visual name="bed_div_v"><pose>4.805 1.35 0.65 0 0 0</pose><geometry><box><size>2.21 0.14 1.30</size></box></geometry><material><ambient>0.26 0.30 0.36 1</ambient><diffuse>0.26 0.30 0.36 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <!-- 가구 및 장애물 (plan_home과 완전히 다른 배치) -->
+    <model name="studio_furniture">
+      <static>true</static>
+      <link name="link">
+        <!-- 좌하단 라운지 소파 & 원형 테이블 -->
+        <collision name="sofa_c"><pose>-5.45 -1.40 0.35 0 0 0</pose><geometry><box><size>0.75 2.10 0.70</size></box></geometry></collision>
+        <visual name="sofa_v"><pose>-5.45 -1.40 0.35 0 0 0</pose><geometry><box><size>0.75 2.10 0.70</size></box></geometry><material><ambient>0.30 0.45 0.62 1</ambient><diffuse>0.30 0.45 0.62 1</diffuse></material></visual>
+
+        <collision name="round_tbl_c"><pose>-3.30 -0.90 0.25 0 0 0</pose><geometry><cylinder><radius>0.42</radius><length>0.50</length></cylinder></geometry></collision>
+        <visual name="round_tbl_v"><pose>-3.30 -0.90 0.25 0 0 0</pose><geometry><cylinder><radius>0.42</radius><length>0.50</length></cylinder></geometry><material><ambient>0.82 0.70 0.52 1</ambient><diffuse>0.82 0.70 0.52 1</diffuse></material></visual>
+
+        <!-- 좌상단 팬트리 카운터 -->
+        <collision name="counter_c"><pose>-5.45 3.30 0.45 0 0 0</pose><geometry><box><size>0.70 2.40 0.90</size></box></geometry></collision>
+        <visual name="counter_v"><pose>-5.45 3.30 0.45 0 0 0</pose><geometry><box><size>0.70 2.40 0.90</size></box></geometry><material><ambient>0.88 0.88 0.84 1</ambient><diffuse>0.88 0.88 0.84 1</diffuse></material></visual>
+
+        <!-- 우상단 돌봄 침실 침대 -->
+        <collision name="care_bed_c"><pose>5.10 3.70 0.28 0 0 0</pose><geometry><box><size>1.45 2.00 0.56</size></box></geometry></collision>
+        <visual name="care_bed_v"><pose>5.10 3.70 0.28 0 0 0</pose><geometry><box><size>1.45 2.00 0.56</size></box></geometry><material><ambient>0.94 0.92 0.88 1</ambient><diffuse>0.94 0.92 0.88 1</diffuse></material></visual>
+
+        <!-- 우하단 재활/식당 테이블 + 의자 2개 -->
+        <collision name="rehab_tbl_c"><pose>4.80 -3.60 0.35 0 0 0</pose><geometry><box><size>1.20 0.90 0.70</size></box></geometry></collision>
+        <visual name="rehab_tbl_v"><pose>4.80 -3.60 0.35 0 0 0</pose><geometry><box><size>1.20 0.90 0.70</size></box></geometry><material><ambient>0.76 0.60 0.42 1</ambient><diffuse>0.76 0.60 0.42 1</diffuse></material></visual>
+
+        <!-- 중앙 복도 화분 장애물 -->
+        <collision name="plant1_c"><pose>-0.90 4.45 0.35 0 0 0</pose><geometry><cylinder><radius>0.24</radius><length>0.70</length></cylinder></geometry></collision>
+        <visual name="plant1_v"><pose>-0.90 4.45 0.35 0 0 0</pose><geometry><cylinder><radius>0.24</radius><length>0.70</length></cylinder></geometry><material><ambient>0.18 0.48 0.28 1</ambient><diffuse>0.18 0.48 0.28 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <!-- 가족/어르신 모델 (kinematic+gravity=false, 초록 명찰 & 원형 배지) -->
+    <model name="elderly_person">
+      <static>false</static>
+      <pose>3.35 3.10 0.0 0 0 3.14159</pose>
+      <link name="body">
+        <kinematic>true</kinematic>
+        <gravity>false</gravity>
+        <inertial>
+          <pose>0 0 0.78 0 0 0</pose>
+          <mass>60.0</mass>
+          <inertia><ixx>12.0</ixx><iyy>12.0</iyy><izz>2.0</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+        </inertial>
+        <collision name="feet_c"><pose>0 0 0.04 0 0 0</pose><geometry><box><size>0.28 0.36 0.08</size></box></geometry></collision>
+        <visual name="feet_v"><pose>0 0 0.04 0 0 0</pose><geometry><box><size>0.26 0.34 0.08</size></box></geometry><material><ambient>0.22 0.22 0.25 1</ambient><diffuse>0.22 0.22 0.25 1</diffuse></material></visual>
+        <collision name="leg_l_c"><pose>0 0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry></collision>
+        <visual name="leg_l_v"><pose>0 0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry><material><ambient>0.24 0.30 0.42 1</ambient><diffuse>0.24 0.30 0.42 1</diffuse></material></visual>
+        <collision name="leg_r_c"><pose>0 -0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry></collision>
+        <visual name="leg_r_v"><pose>0 -0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry><material><ambient>0.24 0.30 0.42 1</ambient><diffuse>0.24 0.30 0.42 1</diffuse></material></visual>
+        <collision name="torso_c"><pose>0 0 1.10 0 0 0</pose><geometry><box><size>0.22 0.36 0.58</size></box></geometry></collision>
+        <visual name="torso_v"><pose>0 0 1.10 0 0 0</pose><geometry><box><size>0.22 0.36 0.58</size></box></geometry><material><ambient>0.78 0.30 0.26 1</ambient><diffuse>0.78 0.30 0.26 1</diffuse></material></visual>
+        <visual name="arm_l_v"><pose>0 0.23 1.05 0 0 0</pose><geometry><cylinder><radius>0.045</radius><length>0.52</length></cylinder></geometry><material><ambient>0.82 0.78 0.72 1</ambient><diffuse>0.82 0.78 0.72 1</diffuse></material></visual>
+        <visual name="arm_r_v"><pose>0 -0.23 1.05 0 0 0</pose><geometry><cylinder><radius>0.045</radius><length>0.52</length></cylinder></geometry><material><ambient>0.82 0.78 0.72 1</ambient><diffuse>0.82 0.78 0.72 1</diffuse></material></visual>
+        <collision name="head_c"><pose>0 0 1.52 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry></collision>
+        <visual name="head_v"><pose>0 0 1.52 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.92 0.78 0.66 1</ambient><diffuse>0.92 0.78 0.66 1</diffuse></material></visual>
+        <visual name="nametag_front_bg"><pose>0.125 0 1.18 0 0 0</pose><geometry><box><size>0.02 0.24 0.11</size></box></geometry><material><ambient>0.96 0.98 0.96 1</ambient><diffuse>0.96 0.98 0.96 1</diffuse><emissive>0.18 0.30 0.20 1</emissive></material></visual>
+        <visual name="nametag_front_bar"><pose>0.138 0 1.18 0 0 0</pose><geometry><box><size>0.01 0.19 0.05</size></box></geometry><material><ambient>0.08 0.85 0.32 1</ambient><diffuse>0.08 0.85 0.32 1</diffuse><emissive>0.10 0.65 0.22 1</emissive></material></visual>
+        <visual name="nametag_back_bg"><pose>-0.125 0 1.18 0 0 0</pose><geometry><box><size>0.02 0.24 0.11</size></box></geometry><material><ambient>0.96 0.98 0.96 1</ambient><diffuse>0.96 0.98 0.96 1</diffuse><emissive>0.18 0.30 0.20 1</emissive></material></visual>
+        <visual name="nametag_back_bar"><pose>-0.138 0 1.18 0 0 0</pose><geometry><box><size>0.01 0.19 0.05</size></box></geometry><material><ambient>0.08 0.85 0.32 1</ambient><diffuse>0.08 0.85 0.32 1</diffuse><emissive>0.10 0.65 0.22 1</emissive></material></visual>
+        <visual name="overhead_family_badge"><pose>0 0 1.78 0 0 0</pose><geometry><cylinder><radius>0.15</radius><length>0.04</length></cylinder></geometry><material><ambient>0.08 0.92 0.35 1</ambient><diffuse>0.08 0.92 0.35 1</diffuse><emissive>0.10 0.78 0.28 1</emissive></material></visual>
+        <visual name="overhead_family_core"><pose>0 0 1.81 0 0 0</pose><geometry><cylinder><radius>0.07</radius><length>0.03</length></cylinder></geometry><material><ambient>0.95 1.0 0.95 1</ambient><diffuse>0.95 1.0 0.95 1</diffuse><emissive>0.75 0.95 0.78 1</emissive></material></visual>
+      </link>
+    </model>
+
+    <!-- 외부인/방문자 3D 마네킹 3명 -->
+    <model name="visitor_1">
+      <static>false</static>
+      <pose>9.5 1.0 0.0 0 0 3.14159</pose>
+      <link name="body">
+        <kinematic>true</kinematic>
+        <gravity>false</gravity>
+        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry></collision>
+        <visual name="legs_v"><pose>0 0 0.42 0 0 0</pose><geometry><cylinder><radius>0.13</radius><length>0.84</length></cylinder></geometry><material><ambient>0.18 0.20 0.26 1</ambient><diffuse>0.18 0.20 0.26 1</diffuse></material></visual>
+        <visual name="torso_v"><pose>0 0 1.08 0 0 0</pose><geometry><box><size>0.24 0.38 0.56</size></box></geometry><material><ambient>0.20 0.42 0.72 1</ambient><diffuse>0.20 0.42 0.72 1</diffuse></material></visual>
+        <visual name="head_v"><pose>0 0 1.50 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.90 0.76 0.64 1</ambient><diffuse>0.90 0.76 0.64 1</diffuse></material></visual>
+        <visual name="nametag_front_bg"><pose>0.135 0 1.16 0 0 0</pose><geometry><box><size>0.02 0.24 0.11</size></box></geometry><material><ambient>0.98 0.94 0.94 1</ambient><diffuse>0.98 0.94 0.94 1</diffuse><emissive>0.30 0.12 0.12 1</emissive></material></visual>
+        <visual name="nametag_front_bar"><pose>0.148 0 1.16 0 0 0</pose><geometry><box><size>0.01 0.19 0.05</size></box></geometry><material><ambient>0.95 0.12 0.12 1</ambient><diffuse>0.95 0.12 0.12 1</diffuse><emissive>0.80 0.10 0.10 1</emissive></material></visual>
+        <visual name="overhead_stranger_badge"><pose>0 0 1.78 0 0 0.7854</pose><geometry><box><size>0.24 0.24 0.04</size></box></geometry><material><ambient>0.96 0.14 0.14 1</ambient><diffuse>0.96 0.14 0.14 1</diffuse><emissive>0.85 0.10 0.10 1</emissive></material></visual>
+      </link>
+    </model>
+
+    <model name="visitor_2">
+      <static>false</static>
+      <pose>9.5 2.5 0.0 0 0 3.14159</pose>
+      <link name="body">
+        <kinematic>true</kinematic>
+        <gravity>false</gravity>
+        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry></collision>
+        <visual name="legs_v"><pose>0 0 0.42 0 0 0</pose><geometry><cylinder><radius>0.13</radius><length>0.84</length></cylinder></geometry><material><ambient>0.22 0.22 0.24 1</ambient><diffuse>0.22 0.22 0.24 1</diffuse></material></visual>
+        <visual name="torso_v"><pose>0 0 1.08 0 0 0</pose><geometry><box><size>0.24 0.38 0.56</size></box></geometry><material><ambient>0.48 0.28 0.66 1</ambient><diffuse>0.48 0.28 0.66 1</diffuse></material></visual>
+        <visual name="head_v"><pose>0 0 1.50 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.90 0.76 0.64 1</ambient><diffuse>0.90 0.76 0.64 1</diffuse></material></visual>
+        <visual name="nametag_front_bg"><pose>0.135 0 1.16 0 0 0</pose><geometry><box><size>0.02 0.24 0.11</size></box></geometry><material><ambient>0.98 0.94 0.94 1</ambient><diffuse>0.98 0.94 0.94 1</diffuse><emissive>0.30 0.12 0.12 1</emissive></material></visual>
+        <visual name="nametag_front_bar"><pose>0.148 0 1.16 0 0 0</pose><geometry><box><size>0.01 0.19 0.05</size></box></geometry><material><ambient>0.95 0.12 0.12 1</ambient><diffuse>0.95 0.12 0.12 1</diffuse><emissive>0.80 0.10 0.10 1</emissive></material></visual>
+        <visual name="overhead_stranger_badge"><pose>0 0 1.78 0 0 0.7854</pose><geometry><box><size>0.24 0.24 0.04</size></box></geometry><material><ambient>0.96 0.14 0.14 1</ambient><diffuse>0.96 0.14 0.14 1</diffuse><emissive>0.85 0.10 0.10 1</emissive></material></visual>
+      </link>
+    </model>
+
+    <model name="visitor_3">
+      <static>false</static>
+      <pose>9.5 4.0 0.0 0 0 3.14159</pose>
+      <link name="body">
+        <kinematic>true</kinematic>
+        <gravity>false</gravity>
+        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry></collision>
+        <visual name="legs_v"><pose>0 0 0.42 0 0 0</pose><geometry><cylinder><radius>0.13</radius><length>0.84</length></cylinder></geometry><material><ambient>0.20 0.24 0.22 1</ambient><diffuse>0.20 0.24 0.22 1</diffuse></material></visual>
+        <visual name="torso_v"><pose>0 0 1.08 0 0 0</pose><geometry><box><size>0.24 0.38 0.56</size></box></geometry><material><ambient>0.32 0.38 0.42 1</ambient><diffuse>0.32 0.38 0.42 1</diffuse></material></visual>
+        <visual name="head_v"><pose>0 0 1.50 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.90 0.76 0.64 1</ambient><diffuse>0.90 0.76 0.64 1</diffuse></material></visual>
+        <visual name="nametag_front_bg"><pose>0.135 0 1.16 0 0 0</pose><geometry><box><size>0.02 0.24 0.11</size></box></geometry><material><ambient>0.98 0.96 0.90 1</ambient><diffuse>0.98 0.96 0.90 1</diffuse><emissive>0.30 0.24 0.10 1</emissive></material></visual>
+        <visual name="nametag_front_bar"><pose>0.148 0 1.16 0 0 0</pose><geometry><box><size>0.01 0.19 0.05</size></box></geometry><material><ambient>0.98 0.60 0.08 1</ambient><diffuse>0.98 0.60 0.08 1</diffuse><emissive>0.85 0.50 0.06 1</emissive></material></visual>
+        <visual name="overhead_visitor_badge"><pose>0 0 1.78 0 0 0.7854</pose><geometry><box><size>0.24 0.24 0.04</size></box></geometry><material><ambient>0.98 0.62 0.08 1</ambient><diffuse>0.98 0.62 0.08 1</diffuse><emissive>0.85 0.52 0.06 1</emissive></material></visual>
+      </link>
+    </model>
+  </world>
+</sdf>

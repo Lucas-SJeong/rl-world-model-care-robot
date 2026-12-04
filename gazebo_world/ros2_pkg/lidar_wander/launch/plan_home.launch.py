@@ -17,7 +17,13 @@ def _launch_setup(context, *_args, **_kwargs):
     pkg_dir = get_package_share_directory("lidar_wander")
     tb3_pkg_dir = get_package_share_directory("turtlebot3_gazebo")
     ros_gz_sim_dir = os.path.join(get_package_share_directory("ros_gz_sim"), "launch")
-    world_path = os.path.join(pkg_dir, "worlds", "plan_home.world")
+    world_arg = LaunchConfiguration("world").perform(context)
+    world_filename = world_arg if world_arg.endswith(".world") else f"{world_arg}.world"
+    world_path = (
+        world_filename
+        if os.path.isabs(world_filename)
+        else os.path.join(pkg_dir, "worlds", world_filename)
+    )
     waffle_sdf = os.path.join(pkg_dir, "models", "turtlebot3_waffle_care", "model.sdf")
     bridge_cfg = os.path.join(pkg_dir, "config", "waffle_bridge.yaml")
 
@@ -116,6 +122,7 @@ def _launch_setup(context, *_args, **_kwargs):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("world", default_value="plan_home", description="World preset: plan_home | unseen_studio"),
         DeclareLaunchArgument("use_sim_time", default_value="true"),
         DeclareLaunchArgument("x_pose", default_value="0.90"),
         DeclareLaunchArgument("y_pose", default_value="-4.20"),
