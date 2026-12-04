@@ -1530,6 +1530,14 @@ class GazeboCareEnv(gym.Env):
                 )
             if self._elder_fall_anim <= 0.0:
                 self._elder_standing_up = False
+        elif self.active_scenario == "emotion_showcase":
+            # Keep owner calmly conversing nearby facing Mobi so all 8 emotion expressions stay clearly visible!
+            telem_s = self.backend.get_telemetry()
+            self.elder_yaw = math.atan2(telem_s.robot_y - self.elder_y, telem_s.robot_x - self.elder_x)
+            if self.step_count % 10 == 0:
+                self.backend.set_entity_pose(
+                    self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw
+                )
         else:
             walk_speed = 0.48 if self.active_scenario == "moving_owner_wm" else 0.36  # Realistic walking speed (m/s)
             step_dist = walk_speed * self.DT
@@ -3149,15 +3157,26 @@ class GazeboCareEnv(gym.Env):
                 self._showcase_neglect_sec = 140.0
                 self.elder_mood = -0.25
                 self._showcase_caption = "[6/8 침울/슬픔] 주인 장시간 무관심·무접촉 → 축 처짐"
-            elif cyc == 185:
+            elif cyc in (185, 192, 200):
                 self._showcase_neglect_sec = 0.0
-                self.wm_surprise = 0.90
-                self.aggregator.record_loud_sound(self.sim_time, level=0.95, bearing_rad=0.35)
-                self._pending_caution_impulse += 0.65
+                self.organic_emotions.recent_abuse_load *= 0.25
+                self.organic_emotions.emo[self.organic_emotions.IDX_SULKY] *= 0.35
+                self.organic_emotions.emo[self.organic_emotions.IDX_GLOOM_SAD] *= 0.35
+                self.wm_surprise = 0.94
+                self._online_wm_surprise = 0.94
+                self.num_people = 3
+                self.aggregator.record_loud_sound(self.sim_time, level=0.95, bearing_rad=0.25)
+                self._pending_caution_impulse = 0.78
+                self.affective.reset(init_caution=0.82, init_confidence=0.18)
                 self._showcase_caption = "[7/8 놀람+공포 교집합] 돌발 굉음 + 위협 상황 → 움찔·눈가림"
             elif cyc == 215:
-                self._pending_caution_impulse = -0.75
-                self.wm_surprise = 0.08
+                self.num_people = 1
+                self._online_wm_surprise = None
+                self.wm_surprise = 0.06
+                self.affective.reset(init_caution=0.08, init_confidence=0.88)
+                self._pending_caution_impulse = 0.0
+                self.organic_emotions.emo[self.organic_emotions.IDX_FEAR] = 0.05
+                self.organic_emotions.emo[self.organic_emotions.IDX_SURPRISE] = 0.05
                 self.elder_mood = 0.85
                 self.receive_utterance("놀랐지 모비야 괜찮아 사랑해!", speaker_pid="elder_01")
                 self.organic_emotions.record_praise_or_pet(1.5)
