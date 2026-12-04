@@ -45,7 +45,34 @@ DEPTH_GRID_SIZE = 64
 NUM_INTENTS = 6  # WAIT, APPROACH, OBSERVE, GREET, CHECK_FALL, SEEK_COVER_OR_COWER
 CONT_ACTION_DIM = 5  # dist_offset, neck_yaw, neck_pitch, expressiveness, motion_speed_scale
 TOTAL_ACTION_DIM = NUM_INTENTS + CONT_ACTION_DIM  # 11
-NECK_HALF_RANGE_RAD = 1.5707963267948966  # +/- 90 deg (full 180-deg pan & tilt servo range)
+
+# Real Mobi CAD & Notion confirmed hardware specs (origin/feat/cad-assembly + 시스템 구성 확정본)
+NECK_HALF_RANGE_RAD = 1.5707963267948966  # +/- 90 deg pan servo cable-safe range
+NECK_YAW_LIMIT_RAD = 1.5707963267948966  # +/- 90 deg (STS3215 ID 1)
+NECK_PITCH_MIN_RAD = -0.6108652381980153  # -35 deg down CAD clearance (STS3215 ID 2)
+NECK_PITCH_MAX_RAD = 0.5235987755982988  # +30 deg up CAD clearance (STS3215 ID 2)
+SHOULDER_PITCH_MIN_RAD = -1.0471975511965976  # -60 deg backward swing (STS3215 ID 3/5)
+SHOULDER_PITCH_MAX_RAD = 2.0943951023931953  # +120 deg forward/up swing (STS3215 ID 3/5)
+SHOULDER_ROLL_MIN_RAD = -0.13962634015954636  # -8 deg inward CAD clearance (STS3215 ID 4/6)
+SHOULDER_ROLL_MAX_RAD = 1.7453292519943295  # +100 deg outward abduction/flap (STS3215 ID 4/6)
+
+MOBI_TOTAL_HEIGHT_M = 0.454  # 453.6 mm top of 06_head_frame
+MOBI_TOTAL_MASS_KG = 4.70  # 1.80 kg Waffle Pi base + 2.90 kg 4-tier upper body
+MOBI_COG_X_M = -0.068  # Global CoG x (front tip 21.7 deg, rear 32.4 deg, side 35.8 deg)
+MOBI_COG_Z_M = 0.171  # Global CoG height above floor
+MOBI_D435_Z_M = 0.436  # RealSense D435 optical axis height above floor (above 4.3" LCD)
+MOBI_D435_MIN_DEPTH_M = 0.28  # Intel RealSense D435 minimum stereo depth range
+MOBI_MAX_LIN_VEL_MPS = 0.26  # TurtleBot3 Waffle Pi XM430-W210 max linear velocity
+MOBI_MAX_LIN_ACCEL_MPS2 = 0.55  # Anti-tipping linear accel/decel cap (< 2.5 m/s^2 Notion spec)
+# Asymmetric Waffle Pi footprint polygon (front +0.08, rear -0.21, left/right +/-0.16 m)
+MOBI_FOOTPRINT_POLYGON = ((0.08, 0.16), (0.08, -0.16), (-0.21, -0.16), (-0.21, 0.16))
+# 4 first-tier brass standoff angular shadow bands from LDS-02 (18.7 deg CAD + 0.8 deg safety margin)
+MOBI_LIDAR_PILLAR_SHADOW_BANDS_DEG = (
+    (52.7, 59.5),
+    (-59.5, -52.7),
+    (135.9, 141.7),
+    (-141.7, -135.9),
+)
 
 
 class HighLevelIntent(IntEnum):
@@ -214,9 +241,80 @@ def decode_raw_action(vec: np.ndarray) -> PolicyAction:
         intent=HighLevelIntent(intent_idx),
         target_dist_offset_m=float(cont[0] * 0.6),
         neck_yaw_delta_rad=float(cont[1] * 0.28),
-        neck_pitch_delta_rad=float(cont[2] * 0.28),
+        neck_pitch_delta_rad=float(cont[2] * 0.16),
         expressiveness_gain=float((cont[3] + 1.0) * 0.5),
         motion_speed_scale=float(0.25 + 0.375 * (cont[4] + 1.0)),
+    )
+
+
+def compute_penguin_arm_pose(
+    gesture: str,
+    expressiveness: float,
+    tremble_intensity: float,
+    sim_time: float,
+    lin_vel: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """Map high-level gesture & expressiveness to Mobi's 4-DOF penguin arm STS3215 targets.
+
+    Returns (left_pitch, left_roll, right_pitch, right_roll) in radians, clamped to exact CAD limits:
+      - pitch: [-60, +120] deg (+forward/up, -backward)
+      - roll:  [-8, +100] deg (+outward flap, -inward tuck)
+    """
+    exp = float(np.clip(expressiveness, 0.0, 1.0))
+    tr = float(np.clip(tremble_intensity, 0.0, 1.0))
+    shiver = (0.09 * tr * float(np.sin(sim_time * 24.0))) if tr >= 0.20 else 0.0
+    walk_swing = float(np.clip(lin_vel / max(1e-3, MOBI_MAX_LIN_VEL_MPS), -1.0, 1.0)) * 0.22 * float(
+        np.sin(sim_time * 6.0)
+    )
+
+    if gesture == "cover_eyes":
+        # Protective penguin huddle: swing both arms forward/up, tuck inward within -8 deg CAD clearance
+        lp = 1.72 + shiver
+        rp = 1.72 - shiver
+        lr = -0.12
+        rr = -0.12
+    elif gesture == "wave":
+        # Friendly greeting wave with right penguin arm raised high
+        lp = 0.14 + 0.10 * exp
+        lr = 0.14
+        rp = 1.55 + 0.20 * exp
+        rr = 0.48 + (0.36 + 0.18 * exp) * float(np.sin(sim_time * 9.5))
+    elif gesture == "flap":
+        # Joyful / affectionate symmetric penguin arm flapping
+        flap_ang = 0.52 + (0.42 + 0.24 * exp) * (0.5 + 0.5 * float(np.sin(sim_time * 11.0)))
+        lp = 0.32 + 0.15 * exp
+        rp = 0.32 + 0.15 * exp
+        lr = flap_ang
+        rr = flap_ang
+    elif gesture == "flinch":
+        # Startled sudden outward/upward flinch
+        lp = 0.62 + shiver
+        rp = 0.62 - shiver
+        lr = 0.72
+        rr = 0.72
+    elif gesture == "droop":
+        # Wary / sad / cautious: arms tucked slightly back and close to body
+        lp = -0.18 + shiver
+        rp = -0.18 - shiver
+        lr = -0.04
+        rr = -0.04
+    elif gesture == "tremble":
+        lp = 0.25 + shiver * 1.4
+        rp = 0.25 - shiver * 1.4
+        lr = 0.10 + abs(shiver)
+        rr = 0.10 + abs(shiver)
+    else:
+        # Calm / nod / natural walking penguin sway
+        lp = 0.08 * exp + walk_swing + shiver
+        rp = 0.08 * exp - walk_swing - shiver
+        lr = 0.10 + 0.10 * exp
+        rr = 0.10 + 0.10 * exp
+
+    return (
+        float(np.clip(lp, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD)),
+        float(np.clip(lr, SHOULDER_ROLL_MIN_RAD, SHOULDER_ROLL_MAX_RAD)),
+        float(np.clip(rp, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD)),
+        float(np.clip(rr, SHOULDER_ROLL_MIN_RAD, SHOULDER_ROLL_MAX_RAD)),
     )
 
 

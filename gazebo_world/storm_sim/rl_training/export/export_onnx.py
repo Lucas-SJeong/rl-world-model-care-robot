@@ -22,6 +22,7 @@ from rl_training.world_model.storm import (
     StormConfig,
     StormDeployPolicy,
     StormWorldModel,
+    load_storm_checkpoint,
 )
 
 
@@ -33,11 +34,10 @@ def export_storm_onnx(
     """Export StormDeployPolicy to static-shape ONNX and return max_abs_diff."""
     if checkpoint_path is not None and checkpoint_path.exists():
         ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        storm_cfg = StormConfig(**ckpt["storm_config"])
+        storm_cfg = StormConfig.from_dict(ckpt["storm_config"])
         wm = StormWorldModel(storm_cfg)
         ac = StormActorCritic(storm_cfg)
-        wm.load_state_dict(ckpt["wm_state_dict"])
-        ac.load_state_dict(ckpt["ac_state_dict"])
+        load_storm_checkpoint(wm, ac, ckpt)
     elif config_path is not None:
         raw_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         storm_cfg = build_storm_config(raw_cfg)

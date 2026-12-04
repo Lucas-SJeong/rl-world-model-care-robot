@@ -228,35 +228,57 @@
         </visual>
       </link>
 
-      <!-- 2-Axis 180-deg Pan/Tilt Neck + ESP32-S3 Face Screen + RealSense D435 Visual -->
+      <!-- 2-Axis Neck (Pan +/-90 deg, Tilt -35..+30 deg CAD) + 4-Tier Body + RealSense D435 (z=436mm) -->
       <link name="neck_pan_link">
-        <pose>0 0 0.48 0 0 0</pose>
+        <pose>-0.0301 0 0.3481 0 0 0</pose>
         <inertial>
-          <mass>0.03</mass>
+          <mass>0.095</mass>
           <inertia><ixx>0.0001</ixx><iyy>0.0001</iyy><izz>0.0001</izz></inertia>
         </inertial>
       </link>
 
       <link name="neck_link">
-        <pose>0 0 0.48 0 0 0</pose>
+        <pose>-0.0301 0 0.3658 0 0 0</pose>
         <inertial>
-          <mass>0.25</mass>
-          <inertia><ixx>0.001</ixx><iyy>0.001</iyy><izz>0.001</izz></inertia>
+          <mass>0.247</mass>
+          <inertia><ixx>0.0006</ixx><iyy>0.0005</iyy><izz>0.0006</izz></inertia>
         </inertial>
         <visual name="head_box">
-          <geometry><box><size>0.12 0.18 0.13</size></box></geometry>
-          <material><ambient>0.20 0.72 0.96 1</ambient><diffuse>0.20 0.72 0.96 1</diffuse></material>
+          <pose>0.012 0 0.0324 0 0 0</pose>
+          <geometry><box><size>0.062 0.122 0.111</size></box></geometry>
+          <material><ambient>0.88 0.84 0.68 1</ambient><diffuse>0.92 0.88 0.72 1</diffuse></material>
         </visual>
         <visual name="face_screen">
-          <pose>0.062 0 0 0 0 0</pose>
-          <geometry><box><size>0.008 0.14 0.09</size></box></geometry>
+          <pose>0.044 0 0.0159 0 0 0</pose>
+          <geometry><box><size>0.008 0.106 0.068</size></box></geometry>
           <material><ambient>0.04 0.08 0.16 1</ambient><diffuse>0.04 0.08 0.16 1</diffuse></material>
         </visual>
         <visual name="d435_bar">
-          <pose>0.068 0 0.075 0 0 0</pose>
-          <geometry><box><size>0.025 0.09 0.025</size></box></geometry>
+          <pose>0.028 0 0.0703 0 0 0</pose>
+          <geometry><box><size>0.025 0.090 0.025</size></box></geometry>
           <material><ambient>0.75 0.78 0.80 1</ambient><diffuse>0.75 0.78 0.80 1</diffuse></material>
         </visual>
+      </link>
+
+      <link name="left_shoulder_link">
+        <pose>-0.0588 0.0855 0.2714 0 0 0</pose>
+        <inertial><mass>0.095</mass><inertia><ixx>0.0001</ixx><iyy>0.0001</iyy><izz>0.0001</izz></inertia></inertial>
+      </link>
+      <link name="left_arm_link">
+        <pose>-0.0588 0.0855 0.2514 0 0 0</pose>
+        <inertial><mass>0.030</mass><inertia><ixx>0.00004</ixx><iyy>0.00004</iyy><izz>0.00001</izz></inertia></inertial>
+        <visual name="left_arm_v"><pose>0 0 -0.055 0 0 0</pose><geometry><box><size>0.030 0.012 0.110</size></box></geometry>
+          <material><ambient>0.92 0.88 0.76 1</ambient><diffuse>0.96 0.92 0.80 1</diffuse></material></visual>
+      </link>
+      <link name="right_shoulder_link">
+        <pose>-0.0588 -0.0855 0.2714 0 0 0</pose>
+        <inertial><mass>0.095</mass><inertia><ixx>0.0001</ixx><iyy>0.0001</iyy><izz>0.0001</izz></inertia></inertial>
+      </link>
+      <link name="right_arm_link">
+        <pose>-0.0588 -0.0855 0.2514 0 0 0</pose>
+        <inertial><mass>0.030</mass><inertia><ixx>0.00004</ixx><iyy>0.00004</iyy><izz>0.00001</izz></inertia></inertial>
+        <visual name="right_arm_v"><pose>0 0 -0.055 0 0 0</pose><geometry><box><size>0.030 0.012 0.110</size></box></geometry>
+          <material><ambient>0.92 0.88 0.76 1</ambient><diffuse>0.96 0.92 0.80 1</diffuse></material></visual>
       </link>
 
       <joint name="left_wheel_joint" type="revolute">
@@ -276,7 +298,7 @@
         <child>neck_pan_link</child>
         <axis>
           <xyz>0 0 1</xyz>
-          <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.5</effort><velocity>5.0</velocity></limit>
+          <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
         </axis>
       </joint>
 
@@ -285,17 +307,34 @@
         <child>neck_link</child>
         <axis>
           <xyz>0 -1 0</xyz>
-          <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.5</effort><velocity>5.0</velocity></limit>
+          <limit><lower>-0.6109</lower><upper>0.5236</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
         </axis>
       </joint>
 
-      <!-- Differential Drive Plugin (/cmd_vel -> /odom) -->
+      <joint name="left_shoulder_pitch_joint" type="revolute">
+        <parent>base_link</parent><child>left_shoulder_link</child>
+        <axis><xyz>0 -1 0</xyz><limit><lower>-1.0472</lower><upper>2.0944</upper><effort>2.94</effort><velocity>4.7</velocity></limit></axis>
+      </joint>
+      <joint name="left_shoulder_roll_joint" type="revolute">
+        <parent>left_shoulder_link</parent><child>left_arm_link</child>
+        <axis><xyz>1 0 0</xyz><limit><lower>-0.1396</lower><upper>1.7453</upper><effort>2.94</effort><velocity>4.7</velocity></limit></axis>
+      </joint>
+      <joint name="right_shoulder_pitch_joint" type="revolute">
+        <parent>base_link</parent><child>right_shoulder_link</child>
+        <axis><xyz>0 -1 0</xyz><limit><lower>-1.0472</lower><upper>2.0944</upper><effort>2.94</effort><velocity>4.7</velocity></limit></axis>
+      </joint>
+      <joint name="right_shoulder_roll_joint" type="revolute">
+        <parent>right_shoulder_link</parent><child>right_arm_link</child>
+        <axis><xyz>-1 0 0</xyz><limit><lower>-0.1396</lower><upper>1.7453</upper><effort>2.94</effort><velocity>4.7</velocity></limit></axis>
+      </joint>
+
+      <!-- Differential Drive Plugin (/cmd_vel -> /odom) with anti-tipping accel cap -->
       <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
         <left_joint>left_wheel_joint</left_joint>
         <right_joint>right_wheel_joint</right_joint>
-        <wheel_separation>0.287</wheel_separation>
+        <wheel_separation>0.288</wheel_separation>
         <wheel_radius>0.033</wheel_radius>
-        <max_linear_acceleration>1.0</max_linear_acceleration>
+        <max_linear_acceleration>0.55</max_linear_acceleration>
         <topic>/cmd_vel</topic>
         <odom_topic>/odom</odom_topic>
         <frame_id>odom</frame_id>
@@ -303,21 +342,36 @@
         <odom_publish_frequency>20</odom_publish_frequency>
       </plugin>
 
-      <!-- Neck Pan & Tilt 180-deg Position Controllers (/mobi/neck_yaw_cmd, /mobi/neck_pitch_cmd) -->
+      <!-- 6-DOF STS3215 Position Controllers -->
       <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
         <joint_name>neck_yaw_joint</joint_name>
         <topic>/mobi/neck_yaw_cmd</topic>
-        <p_gain>5.0</p_gain>
-        <i_gain>0.05</i_gain>
-        <d_gain>0.4</d_gain>
+        <p_gain>8.0</p_gain><i_gain>0.1</i_gain><d_gain>0.6</d_gain>
       </plugin>
-
       <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
         <joint_name>neck_pitch_joint</joint_name>
         <topic>/mobi/neck_pitch_cmd</topic>
-        <p_gain>5.0</p_gain>
-        <i_gain>0.05</i_gain>
-        <d_gain>0.4</d_gain>
+        <p_gain>12.0</p_gain><i_gain>0.2</i_gain><d_gain>0.8</d_gain>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>left_shoulder_pitch_joint</joint_name>
+        <topic>/mobi/left_shoulder_pitch_cmd</topic>
+        <p_gain>8.0</p_gain><i_gain>0.1</i_gain><d_gain>0.5</d_gain>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>left_shoulder_roll_joint</joint_name>
+        <topic>/mobi/left_shoulder_roll_cmd</topic>
+        <p_gain>5.0</p_gain><i_gain>0.05</i_gain><d_gain>0.35</d_gain>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>right_shoulder_pitch_joint</joint_name>
+        <topic>/mobi/right_shoulder_pitch_cmd</topic>
+        <p_gain>8.0</p_gain><i_gain>0.1</i_gain><d_gain>0.5</d_gain>
+      </plugin>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>right_shoulder_roll_joint</joint_name>
+        <topic>/mobi/right_shoulder_roll_cmd</topic>
+        <p_gain>5.0</p_gain><i_gain>0.05</i_gain><d_gain>0.35</d_gain>
       </plugin>
     </model>
   </world>

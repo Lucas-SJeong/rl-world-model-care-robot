@@ -44,7 +44,19 @@ from rl_training.common.people_tracker import (
 from rl_training.common.safety_shield import SafetyShield
 from rl_training.common.schema import (
     DEPTH_GRID_SIZE,
+    MOBI_D435_MIN_DEPTH_M,
+    MOBI_D435_Z_M,
+    MOBI_LIDAR_PILLAR_SHADOW_BANDS_DEG,
+    MOBI_MAX_LIN_ACCEL_MPS2,
+    MOBI_MAX_LIN_VEL_MPS,
     NECK_HALF_RANGE_RAD,
+    NECK_PITCH_MAX_RAD,
+    NECK_PITCH_MIN_RAD,
+    NECK_YAW_LIMIT_RAD,
+    SHOULDER_PITCH_MAX_RAD,
+    SHOULDER_PITCH_MIN_RAD,
+    SHOULDER_ROLL_MAX_RAD,
+    SHOULDER_ROLL_MIN_RAD,
     STATE_DIM,
     TOTAL_ACTION_DIM,
     CameraPerceptionPacket,
@@ -55,6 +67,7 @@ from rl_training.common.schema import (
     RpiBasePacket,
     Stm32BodyPacket,
     classify_social_feedback,
+    compute_penguin_arm_pose,
     decode_raw_action,
 )
 from rl_training.common.state_aggregator import StateAggregator
@@ -65,12 +78,13 @@ try:  # Guard ROS 2 imports so Windows unit tests run via MockGazeboBackend
     from nav_msgs.msg import Odometry, Path as RosPath
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-    from sensor_msgs.msg import JointState, LaserScan
+    from sensor_msgs.msg import Image as RosImage, JointState, LaserScan
     from std_msgs.msg import Float64, String
 
     HAS_ROS2 = True
 except ImportError:  # pragma: no cover - Windows host without rclpy
     HAS_ROS2 = False
+    RosImage = None  # type: ignore[assignment]
 
 try:  # Persistent Gazebo Harmonic transport client (avoids spawning `gz service` CLI subprocesses!)
     import gz.transport13 as gz_transport
@@ -156,13 +170,31 @@ ALL_PERSONAS = (
 
 
 def _load_sdf_planner(world_path: Path) -> Any:
-    """Import SdfHousePlanner from lidar_wander package if available."""
+    """Import SdfHousePlanner from lidar_wander workspace if available."""
     ws_pkg = _resolve_lidar_wander_pkg()
     if ws_pkg.exists() and str(ws_pkg) not in sys.path:
         sys.path.insert(0, str(ws_pkg))
     from lidar_wander.sdf_planner import SdfHousePlanner  # type: ignore
 
     return SdfHousePlanner(str(world_path))
+
+
+def filter_mobi_lidar_pillars(
+    ranges: np.ndarray,
+    angles: np.ndarray,
+    pillar_max_range_m: float = 0.35,
+) -> np.ndarray:
+    """Return boolean mask keeping rays outside Mobi's 4 first-tier brass standoff shadows (18.7 deg).
+
+    Mirrors ROS 2 `laser_filters` angular bounds filtering for the 4 M3x45 corner standoffs
+    at +/-56.1 deg and +/-138.8 deg from the LDS-02 LiDAR optical center.
+    """
+    ang_deg = np.degrees(angles)
+    in_pillar_wedge = np.zeros(ang_deg.shape, dtype=bool)
+    for lo_deg, hi_deg in MOBI_LIDAR_PILLAR_SHADOW_BANDS_DEG:
+        in_pillar_wedge |= (ang_deg >= lo_deg) & (ang_deg <= hi_deg)
+    # Reject self-occluding standoff returns inside the 4 pillar wedges (close hits < 0.35m)
+    return ~(in_pillar_wedge & (ranges < pillar_max_range_m))
 
 
 def build_depth_grid_from_scan(
@@ -208,11 +240,13 @@ class GazeboTelemetry:
     lidar_front_m: float = 3.0
     lidar_right_m: float = 3.0
     lidar_rear_m: float = 3.0
+    d435_low_obstacle_m: float = 5.0
     depth_grid: np.ndarray = field(
         default_factory=lambda: np.ones((1, DEPTH_GRID_SIZE, DEPTH_GRID_SIZE), dtype=np.float32)
     )
     actual_neck_yaw: float | None = None
     actual_neck_pitch: float | None = None
+    actual_arm_joints: tuple[float, float, float, float] | None = None
     has_gz_world_pose: bool = False
     elder_gz_x: float | None = None
     elder_gz_y: float | None = None
@@ -252,10 +286,22 @@ class GazeboBackend(ABC):
         raise NotImplementedError
 
     def send_neck_pitch(self, pitch_rad: float) -> None:
-        """Optional vertical tilt neck servo command ([-pi/2, +pi/2], +up / -down)."""
+        """Optional vertical tilt neck servo command ([-35, +30] deg CAD clearance, +up / -down)."""
+
+    def send_arm_joints(
+        self, left_pitch: float, left_roll: float, right_pitch: float, right_roll: float
+    ) -> None:
+        """Optional 4-DOF penguin arm STS3215 joint commands (pitch [-60,+120] deg, roll [-8,+100] deg)."""
 
     def send_expression_joints(self, cover_eyes: bool, tremble_angle: float) -> None:
-        """Optional articulated 3D expression joints (cover-eyes hands & tremble indicator)."""
+        """Backward-compatible helper forwarding expression state to 4-DOF penguin arms."""
+        lp, lr, rp, rr = compute_penguin_arm_pose(
+            "cover_eyes" if cover_eyes else "none",
+            expressiveness=0.5,
+            tremble_intensity=min(1.0, abs(tremble_angle)),
+            sim_time=0.0,
+        )
+        self.send_arm_joints(lp, lr, rp, rr)
 
     @abstractmethod
     def set_entity_pose(
@@ -323,6 +369,8 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
         self.node.create_subscription(Odometry, "/odom", self._on_odom, 10)
         self.node.create_subscription(LaserScan, self.scan_topic, self._on_scan, qos_sensor)
         self.node.create_subscription(JointState, "/joint_states", self._on_joint_states, 10)
+        if RosImage is not None:
+            self.node.create_subscription(RosImage, "/camera/depth_image", self._on_depth_image, qos_sensor)
 
         if self.use_twist_stamped:
             self.pub_cmd = self.node.create_publisher(TwistStamped, "/cmd_vel", 10)
@@ -330,9 +378,10 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
             self.pub_cmd = self.node.create_publisher(Twist, "/cmd_vel", 10)
         self.pub_neck = self.node.create_publisher(Float64, "/mobi/neck_yaw_cmd", 10)
         self.pub_neck_pitch = self.node.create_publisher(Float64, "/mobi/neck_pitch_cmd", 10)
-        self.pub_cover_left = self.node.create_publisher(Float64, "/mobi/cover_left_cmd", 10)
-        self.pub_cover_right = self.node.create_publisher(Float64, "/mobi/cover_right_cmd", 10)
-        self.pub_tremble = self.node.create_publisher(Float64, "/mobi/tremble_cmd", 10)
+        self.pub_l_sh_pitch = self.node.create_publisher(Float64, "/mobi/left_shoulder_pitch_cmd", 10)
+        self.pub_l_sh_roll = self.node.create_publisher(Float64, "/mobi/left_shoulder_roll_cmd", 10)
+        self.pub_r_sh_pitch = self.node.create_publisher(Float64, "/mobi/right_shoulder_pitch_cmd", 10)
+        self.pub_r_sh_roll = self.node.create_publisher(Float64, "/mobi/right_shoulder_roll_cmd", 10)
         self.pub_path = self.node.create_publisher(RosPath, "/emergency_path", 10)
         self.pub_status = self.node.create_publisher(String, "/storm_status", 10)
         # Single persistent gz.transport13 Node: zero-drift true world poses + fast set_pose without ZMQ warnings
@@ -365,12 +414,62 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
                 self._telem.elder_gz_yaw = float(math.atan2(siny_cosp, cosy_cosp))
 
     def _on_joint_states(self, msg: Any) -> None:
-        """Read actual Gazebo 2-axis neck (yaw & pitch) joint angles so FOV matches rendered view 100%."""
-        for name, pos in zip(msg.name, msg.position):
-            if name == "neck_yaw_joint":
-                self._telem.actual_neck_yaw = float(pos)
-            elif name == "neck_pitch_joint":
-                self._telem.actual_neck_pitch = float(pos)
+        """Read actual Gazebo 6-DOF STS3215 neck & penguin-arm joint angles."""
+        jmap = {name: float(pos) for name, pos in zip(msg.name, msg.position)}
+        if "neck_yaw_joint" in jmap:
+            self._telem.actual_neck_yaw = jmap["neck_yaw_joint"]
+        if "neck_pitch_joint" in jmap:
+            self._telem.actual_neck_pitch = jmap["neck_pitch_joint"]
+        if all(
+            k in jmap
+            for k in (
+                "left_shoulder_pitch_joint",
+                "left_shoulder_roll_joint",
+                "right_shoulder_pitch_joint",
+                "right_shoulder_roll_joint",
+            )
+        ):
+            self._telem.actual_arm_joints = (
+                jmap["left_shoulder_pitch_joint"],
+                jmap["left_shoulder_roll_joint"],
+                jmap["right_shoulder_pitch_joint"],
+                jmap["right_shoulder_roll_joint"],
+            )
+
+    def _on_depth_image(self, msg: Any) -> None:
+        """Extract low-obstacle forward distance from RealSense D435 depth (min range 0.28m, floor-masked)."""
+        try:
+            h, w = int(msg.height), int(msg.width)
+            if h < 16 or w < 16 or msg.encoding not in ("32FC1", "16UC1"):
+                return
+            if msg.encoding == "32FC1":
+                depth = np.frombuffer(msg.data, dtype=np.float32).reshape((h, w))
+            else:
+                depth = np.frombuffer(msg.data, dtype=np.uint16).reshape((h, w)).astype(np.float32) * 0.001
+            # Inspect center-lower band (excluding flat floor plane using current neck_pitch & D435 height 0.436m)
+            pitch_now = float(self._telem.actual_neck_pitch or 0.0)
+            y0, y1 = int(h * 0.42), int(h * 0.80)
+            x0, x1 = int(w * 0.25), int(w * 0.75)
+            roi = depth[y0:y1, x0:x1]
+            rows = np.linspace(0.42, 0.80, roi.shape[0], dtype=np.float32)[:, None]
+            # Vertical ray angle relative to horizon (+up / -down; D435 VFOV ~ 58 deg)
+            ray_pitch = pitch_now + (0.5 - rows) * math.radians(58.0)
+            z_hit = MOBI_D435_Z_M + roi * np.sin(ray_pitch)
+            valid = (
+                np.isfinite(roi)
+                & (roi >= MOBI_D435_MIN_DEPTH_M)
+                & (roi <= 3.5)
+                & (z_hit >= 0.04)  # Above floor plane
+                & (z_hit <= 0.48)  # Below robot top height (catches low obstacles under 132mm LiDAR!)
+            )
+            if np.any(valid):
+                vals = roi[valid]
+                k = min(15, vals.size)
+                self._telem.d435_low_obstacle_m = float(np.mean(np.partition(vals, k - 1)[:k]))
+            else:
+                self._telem.d435_low_obstacle_m = 5.0
+        except Exception:
+            pass
 
     def _on_odom(self, msg: Any) -> None:
         pos = msg.pose.pose.position
@@ -416,7 +515,12 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
         angles = msg.angle_min + np.arange(ranges.size, dtype=np.float32) * msg.angle_increment
         angles = np.arctan2(np.sin(angles), np.cos(angles))
         min_valid_r = max(float(msg.range_min), 0.16)  # Ignore self-chassis reflections (< 0.16m)
-        valid = np.isfinite(ranges) & (ranges >= min_valid_r) & (ranges <= msg.range_max)
+        valid = (
+            np.isfinite(ranges)
+            & (ranges >= min_valid_r)
+            & (ranges <= msg.range_max)
+            & filter_mobi_lidar_pillars(ranges, angles)
+        )
         if not np.any(valid):
             return
         r_valid = ranges[valid]
@@ -432,11 +536,15 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
             mask = (a_valid >= lo) & (a_valid <= hi)
             return _robust_min(r_valid[mask])
 
-        self._telem.lidar_front_m = _sector_min(-0.52, 0.52)
+        lidar_front = _sector_min(-0.52, 0.52)
+        # Fuse RealSense D435 low-obstacle depth when neck is centered (catches obstacles below 132mm LiDAR plane)
+        if abs(float(self._telem.actual_neck_yaw or 0.0)) < 0.35 and self._telem.d435_low_obstacle_m < 3.5:
+            lidar_front = min(lidar_front, self._telem.d435_low_obstacle_m)
+        self._telem.lidar_front_m = lidar_front
         self._telem.lidar_left_m = _sector_min(0.52, 2.35)
         self._telem.lidar_right_m = _sector_min(-2.35, -0.52)
         self._telem.lidar_rear_m = _robust_min(r_valid[np.abs(a_valid) > 2.35])
-        self._telem.min_lidar_dist_m = _robust_min(r_valid)
+        self._telem.min_lidar_dist_m = min(_robust_min(r_valid), lidar_front)
         self._telem.depth_grid = build_depth_grid_from_scan(r_valid, a_valid, DEPTH_GRID_SIZE)
 
     def get_telemetry(self) -> GazeboTelemetry:
@@ -467,7 +575,7 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
             return
         try:
             msg = Float64()
-            msg.data = float(np.clip(yaw_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            msg.data = float(np.clip(yaw_rad, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
             self.pub_neck.publish(msg)
         except Exception:
             pass
@@ -477,24 +585,29 @@ class Ros2GazeboBackend(GazeboBackend):  # pragma: no cover - runs in WSL2 / Ubu
             return
         try:
             msg = Float64()
-            msg.data = float(np.clip(pitch_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            msg.data = float(np.clip(pitch_rad, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
             self.pub_neck_pitch.publish(msg)
         except Exception:
             pass
 
-    def send_expression_joints(self, cover_eyes: bool, tremble_angle: float) -> None:
+    def send_arm_joints(
+        self, left_pitch: float, left_roll: float, right_pitch: float, right_roll: float
+    ) -> None:
         if not rclpy.ok():
             return
         try:
-            left_msg = Float64()
-            left_msg.data = -1.12 if cover_eyes else 0.0
-            right_msg = Float64()
-            right_msg.data = 1.12 if cover_eyes else 0.0
-            tr_msg = Float64()
-            tr_msg.data = float(np.clip(tremble_angle, -0.80, 0.80))
-            self.pub_cover_left.publish(left_msg)
-            self.pub_cover_right.publish(right_msg)
-            self.pub_tremble.publish(tr_msg)
+            lp_msg = Float64()
+            lp_msg.data = float(np.clip(left_pitch, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
+            lr_msg = Float64()
+            lr_msg.data = float(np.clip(left_roll, SHOULDER_ROLL_MIN_RAD, SHOULDER_ROLL_MAX_RAD))
+            rp_msg = Float64()
+            rp_msg.data = float(np.clip(right_pitch, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
+            rr_msg = Float64()
+            rr_msg.data = float(np.clip(right_roll, SHOULDER_ROLL_MIN_RAD, SHOULDER_ROLL_MAX_RAD))
+            self.pub_l_sh_pitch.publish(lp_msg)
+            self.pub_l_sh_roll.publish(lr_msg)
+            self.pub_r_sh_pitch.publish(rp_msg)
+            self.pub_r_sh_roll.publish(rr_msg)
         except Exception:
             pass
 
@@ -619,9 +732,11 @@ class MockGazeboBackend(GazeboBackend):
         self.last_ang = 0.0
         self.last_neck_yaw = 0.0
         self.last_neck_pitch = 0.0
+        self.last_arm_joints: tuple[float, float, float, float] = (0.0, 0.1, 0.0, 0.1)
         self.pose_history: list[dict[str, Any]] = []
         self.cmd_vel_history: list[tuple[float, float]] = []
         self.expr_history: list[tuple[bool, float]] = []
+        self.arm_history: list[tuple[float, float, float, float]] = []
         self.status_history: list[str] = []
         self.forced_min_lidar: float | None = None
 
@@ -634,13 +749,26 @@ class MockGazeboBackend(GazeboBackend):
         self.cmd_vel_history.append((self.last_lin, self.last_ang))
 
     def send_neck_yaw(self, yaw_rad: float) -> None:
-        self.last_neck_yaw = float(np.clip(yaw_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+        self.last_neck_yaw = float(np.clip(yaw_rad, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
 
     def send_neck_pitch(self, pitch_rad: float) -> None:
-        self.last_neck_pitch = float(np.clip(pitch_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+        self.last_neck_pitch = float(np.clip(pitch_rad, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
+
+    def send_arm_joints(
+        self, left_pitch: float, left_roll: float, right_pitch: float, right_roll: float
+    ) -> None:
+        pose = (
+            float(np.clip(left_pitch, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD)),
+            float(np.clip(left_roll, SHOULDER_ROLL_MIN_RAD, SHOULDER_ROLL_MAX_RAD)),
+            float(np.clip(right_pitch, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD)),
+            float(np.clip(right_roll, SHOULDER_ROLL_MIN_RAD, SHOULDER_ROLL_MAX_RAD)),
+        )
+        self.last_arm_joints = pose
+        self.arm_history.append(pose)
 
     def send_expression_joints(self, cover_eyes: bool, tremble_angle: float) -> None:
         self.expr_history.append((bool(cover_eyes), float(tremble_angle)))
+        super().send_expression_joints(cover_eyes, tremble_angle)
 
     def publish_status(self, text: str) -> None:
         self.status_history.append(text)
@@ -683,9 +811,10 @@ class GazeboCareEnv(gym.Env):
     multi-modal belief fusion (52D + Mic Audio + STORM WM), and 1~4 stranger crowd fear."""
 
     DT = 0.1
-    MAX_LIN_VEL = 0.26
+    MAX_LIN_VEL = MOBI_MAX_LIN_VEL_MPS  # 0.26 m/s TurtleBot3 Waffle Pi XM430-W210
     MAX_ANG_VEL = 1.40
-    D435_FOV_HALF = math.radians(32.0)
+    MAX_LIN_ACCEL = MOBI_MAX_LIN_ACCEL_MPS2  # 0.55 m/s^2 anti-tipping accel/decel cap (454mm / 4.7kg)
+    D435_FOV_HALF = math.radians(34.7)  # Intel RealSense D435 RGB HFOV 69.4 deg
     D435_MAX_RANGE = 4.5
 
     def __init__(
@@ -775,6 +904,8 @@ class GazeboCareEnv(gym.Env):
         self._prev_robot_yaw: float | None = None
         self._last_social_event: str = "none"
         self._pending_caution_impulse: float = 0.0
+        self._prev_lin_cmd: float = 0.0
+        self._last_arm_pose: tuple[float, float, float, float] = (0.0, 0.1, 0.0, 0.1)
 
         state_box = spaces.Box(low=-1.0, high=1.0, shape=(STATE_DIM,), dtype=np.float32)
         if self.use_depth_cnn:
@@ -1361,6 +1492,8 @@ class GazeboCareEnv(gym.Env):
         self.sim_time = 0.0
         self.neck_yaw = 0.0
         self.neck_pitch = 0.0
+        self._prev_lin_cmd = 0.0
+        self._last_arm_pose = (0.0, 0.1, 0.0, 0.1)
         self._waypoints = []
         self._wp_idx = 0
         self._wander_goal = None
@@ -1858,12 +1991,17 @@ class GazeboCareEnv(gym.Env):
         shiver_yaw = (
             float(0.11 * tremble_now * math.sin(self.sim_time * 24.0)) if tremble_now >= 0.20 else 0.0
         )
-        tremble_fin = (
-            float(0.68 * tremble_now * math.sin(self.sim_time * 28.0)) if tremble_now >= 0.20 else 0.0
+        self.backend.send_neck_yaw(float(np.clip(self.neck_yaw + shiver_yaw, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)))
+        self.backend.send_neck_pitch(float(np.clip(self.neck_pitch, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)))
+        arm_pose = compute_penguin_arm_pose(
+            gesture="cover_eyes" if cover_eyes_now else cmd.robot_gesture,
+            expressiveness=cmd.expressiveness_gain,
+            tremble_intensity=tremble_now,
+            sim_time=self.sim_time,
+            lin_vel=telem.lin_vel,
         )
-        self.backend.send_neck_yaw(float(np.clip(self.neck_yaw + shiver_yaw, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)))
-        self.backend.send_neck_pitch(float(np.clip(self.neck_pitch, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)))
-        self.backend.send_expression_joints(cover_eyes=cover_eyes_now, tremble_angle=tremble_fin)
+        self._last_arm_pose = arm_pose
+        self.backend.send_arm_joints(*arm_pose)
 
         # Trigger visible 3D fall right where elder walked + acoustic impact thud ("쿵!") heard by microphone
         if self.step_count == self.elder_fall_trigger_step and not self.elder_falling:
@@ -1952,12 +2090,12 @@ class GazeboCareEnv(gym.Env):
             and perc_pre.primary.identity_source == "unverified"
         )
         if is_camera_fall_emergency and clear_to_fallen:
-            lock_yaw = float(np.clip(heading_to_fallen, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            lock_yaw = float(np.clip(heading_to_fallen, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
             fallen_pitch = float(
                 np.clip(
-                    math.atan2(0.24 - PerceivedPeopleTracker.CAM_Z_M, max(0.25, dist_belief_now)) + 0.06,
-                    -NECK_HALF_RANGE_RAD,
-                    NECK_HALF_RANGE_RAD,
+                    math.atan2(0.24 - PerceivedPeopleTracker.CAM_Z_M, max(0.25, dist_belief_now)),
+                    NECK_PITCH_MIN_RAD,
+                    NECK_PITCH_MAX_RAD,
                 )
             )
             self.neck_yaw = lock_yaw
@@ -1965,17 +2103,17 @@ class GazeboCareEnv(gym.Env):
             self.backend.send_neck_yaw(lock_yaw)
             self.backend.send_neck_pitch(fallen_pitch)
         elif unverified_spotted and not cover_eyes_now and perc_pre is not None:
-            # Prefer moving 2-axis 180-deg neck servos (yaw + pitch up to face) rather than spinning chassis!
-            target_fy = float(np.clip(perc_pre.primary_bearing_rad, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            # Prefer moving 2-axis neck servos (yaw +/-90, pitch -35..+30 deg CAD) rather than spinning chassis!
+            target_fy = float(np.clip(perc_pre.primary_bearing_rad, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
             target_fp = float(
-                np.clip(perc_pre.primary_face_pitch_rad + 0.06, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+                np.clip(perc_pre.primary_face_pitch_rad, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
             )
             assist_yaw = self.neck_yaw + float(np.clip(target_fy - self.neck_yaw, -0.28, 0.28))
-            assist_pitch = self.neck_pitch + float(np.clip(target_fp - self.neck_pitch, -0.28, 0.28))
+            assist_pitch = self.neck_pitch + float(np.clip(target_fp - self.neck_pitch, -0.18, 0.18))
             w_rl = 0.25 if abs(raw_action.neck_yaw_delta_rad) >= 0.06 else 0.0
-            w_rl_p = 0.25 if abs(raw_action.neck_pitch_delta_rad) >= 0.06 else 0.0
-            self.neck_yaw = float(np.clip(w_rl * self.neck_yaw + (1.0 - w_rl) * assist_yaw, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
-            self.neck_pitch = float(np.clip(w_rl_p * self.neck_pitch + (1.0 - w_rl_p) * assist_pitch, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+            w_rl_p = 0.25 if abs(raw_action.neck_pitch_delta_rad) >= 0.05 else 0.0
+            self.neck_yaw = float(np.clip(w_rl * self.neck_yaw + (1.0 - w_rl) * assist_yaw, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+            self.neck_pitch = float(np.clip(w_rl_p * self.neck_pitch + (1.0 - w_rl_p) * assist_pitch, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
             self.backend.send_neck_yaw(self.neck_yaw)
             self.backend.send_neck_pitch(self.neck_pitch)
         elif self.is_plan_home and self.activity_phase == "companion" and not self.is_stranger_episode and not cover_eyes_now:
@@ -1983,16 +2121,16 @@ class GazeboCareEnv(gym.Env):
                 owner_rel = self._wrap_angle(
                     math.atan2(self.elder_y - telem.robot_y, self.elder_x - telem.robot_x) - telem.robot_yaw
                 )
-                # Keep owner comfortably inside camera FOV using full ±90 deg neck pan/tilt while body roams!
+                # Keep owner comfortably inside D435 FOV using neck pan/tilt while body roams!
                 if abs(self._wrap_angle(owner_rel - self.neck_yaw)) > 0.26:
-                    track_yaw = float(np.clip(owner_rel, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+                    track_yaw = float(np.clip(owner_rel, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
                     self.neck_yaw = float(
-                        np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.28, 0.28), -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+                        np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.28, 0.28), -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
                     )
                 if perc_pre is not None:
-                    aim_p = float(np.clip(perc_pre.primary_face_pitch_rad * 0.78 + 0.06, -0.60, 1.10))
+                    aim_p = float(np.clip(perc_pre.primary_face_pitch_rad * 0.85, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
                     self.neck_pitch = float(
-                        np.clip(self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.24, 0.24), -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+                        np.clip(self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.18, 0.18), NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
                     )
                 self.backend.send_neck_yaw(self.neck_yaw)
                 self.backend.send_neck_pitch(self.neck_pitch)
@@ -2000,18 +2138,14 @@ class GazeboCareEnv(gym.Env):
                 wm_rel = self._wrap_angle(
                     math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
                 )
-                track_yaw = float(np.clip(wm_rel, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+                track_yaw = float(np.clip(wm_rel, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
                 self.neck_yaw = float(
-                    np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.26, 0.26), -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD)
+                    np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.26, 0.26), -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
                 )
-                # Keep blind search pitch near eye-level horizon (+0.18 rad) instead of staring at floor/ceiling
-                self.neck_pitch = float(np.clip(0.82 * self.neck_pitch + 0.18 * 0.18, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
+                # Slight forward horizon/floor scan while searching
+                self.neck_pitch = float(np.clip(0.82 * self.neck_pitch + 0.18 * 0.05, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
                 self.backend.send_neck_yaw(self.neck_yaw)
                 self.backend.send_neck_pitch(self.neck_pitch)
-        elif (not self.last_person_visible) and (not cover_eyes_now) and abs(self.neck_pitch) > 0.75:
-            # Gently recover from blind extreme ceiling/floor pitch saturation while preserving full ±90 deg reach
-            self.neck_pitch = float(np.clip(0.80 * self.neck_pitch + 0.20 * 0.16, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
-            self.backend.send_neck_pitch(self.neck_pitch)
 
         # Arrived right beside the fallen elder's torso/body (optimal 0.78~1.05m camera framing!)
         neck_eff_now = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
@@ -2334,6 +2468,16 @@ class GazeboCareEnv(gym.Env):
                 else 0.0
             )
 
+        # Anti-tipping linear acceleration slew-rate cap for 454mm / 4.7kg high-CoG Waffle Pi
+        # (normal driving <= 0.55 m/s^2; obstacle-escape <= 1.80 m/s^2, strictly < 2.5 m/s^2 Notion spec)
+        if cmd.stop_wheels and abs(lin_x) < 1e-6:
+            self._prev_lin_cmd = 0.0
+        else:
+            accel_cap = 1.80 if do_lidar_escape else self.MAX_LIN_ACCEL
+            max_dv = accel_cap * self.DT
+            lin_x = float(np.clip(lin_x, self._prev_lin_cmd - max_dv, self._prev_lin_cmd + max_dv))
+            lin_x = float(np.clip(lin_x, -self.MAX_LIN_VEL, self.MAX_LIN_VEL))
+            self._prev_lin_cmd = lin_x
         self.backend.send_cmd_vel(lin_x, ang_z)
 
         if self.elder_falling:
@@ -2481,7 +2625,7 @@ class GazeboCareEnv(gym.Env):
         # (Req #2) Anti-in-place-spinning penalty + blind extreme floor/ceiling pitch penalty
         if (self._inplace_spin_ticks >= 4 or self._spin_accum_rad > 2.4) and cmd.motion_style != "cowering":
             reward -= 0.32 if self._spin_accum_rad > 4.0 else 0.20
-        if (not self.last_person_visible) and abs(self.neck_pitch) > 1.15 and cmd.motion_style != "cowering":
+        if (not self.last_person_visible) and (self.neck_pitch < -0.55 or self.neck_pitch > 0.48) and cmd.motion_style != "cowering":
             reward -= 0.08
 
         # (Req #1 & #3a) Face-check reward with 2-axis 180-deg neck pan/tilt preference over body spinning!
@@ -2869,6 +3013,8 @@ class GazeboCareEnv(gym.Env):
             "tremble_intensity": round(self._last_tremble_intensity, 3),
             "neck_yaw_deg": round(math.degrees(neck_yaw_eff), 1),
             "neck_pitch_deg": round(math.degrees(neck_pitch_eff), 1),
+            "arm_pose_deg": [round(math.degrees(a), 1) for a in self._last_arm_pose],
+            "d435_low_obs_m": round(telem.d435_low_obstacle_m, 3),
             "intimacy": round(self.intimacy, 3),
             "person_familiarity": round(self.person_familiarity, 3),
             "social_event": self._last_social_event,

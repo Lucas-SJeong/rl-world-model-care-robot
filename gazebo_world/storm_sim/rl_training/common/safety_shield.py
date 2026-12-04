@@ -9,7 +9,10 @@ import numpy as np
 from rl_training.common.affective_model import AffectiveSnapshot, _sigmoid
 from rl_training.common.schema import (
     ESP32_FACES,
-    NECK_HALF_RANGE_RAD,
+    MOBI_D435_Z_M,
+    NECK_PITCH_MAX_RAD,
+    NECK_PITCH_MIN_RAD,
+    NECK_YAW_LIMIT_RAD,
     HighLevelIntent,
     PolicyAction,
     RobotCommand,
@@ -36,16 +39,18 @@ class SafetyShield:
     COMFORT_BASE_DIST_M = 0.90
     MIN_TARGET_DIST_M = 0.45
     MAX_TARGET_DIST_M = 2.40
-    MAX_TILT_DEG = 35.0
+    MAX_TILT_DEG = 21.0  # Real 454mm / 4.7kg Mobi front tipping limit is 21.7 deg!
     FALL_PROB_THRESH = 0.70
     FALL_HOLD_THRESH_SEC = 0.60
     CHAT_COOLDOWN_MIN = 2.0
     EMERGENCY_KEYWORDS = ("도와줘", "살려", "아이고", "넘어졌", "쓰러졌", "아파", "119")
 
-    NECK_YAW_LIMIT = NECK_HALF_RANGE_RAD  # +/- 90 deg (full 180-deg pan servo)
-    NECK_PITCH_MIN = -NECK_HALF_RANGE_RAD  # -90 deg down (full 180-deg tilt servo)
-    NECK_PITCH_MAX = NECK_HALF_RANGE_RAD  # +90 deg up (full 180-deg tilt servo)
+    NECK_YAW_LIMIT = NECK_YAW_LIMIT_RAD  # +/- 90 deg cable-safe pan (STS3215 ID 1)
+    NECK_PITCH_MIN = NECK_PITCH_MIN_RAD  # -35 deg down CAD clearance (STS3215 ID 2)
+    NECK_PITCH_MAX = NECK_PITCH_MAX_RAD  # +30 deg up CAD clearance (STS3215 ID 2)
     NECK_MAX_SLEW_RAD = 0.28
+    NECK_PITCH_MAX_SLEW_RAD = 0.18
+    DRIVE_FLOOR_SCAN_PITCH_RAD = -0.18  # -10.3 deg downward tilt while driving to spot low obstacles below LiDAR
 
     def __init__(self, delegate_confirmed_fall: bool = False, seed: int | None = None) -> None:
         self.delegate_confirmed_fall = delegate_confirmed_fall
@@ -88,30 +93,46 @@ class SafetyShield:
         yielded_to_fall_response = False
         overrides: list[str] = []
 
-        # Base 2-axis 180-deg neck target from RL policy delta, clamped & slew-limited (RL-first!)
+        # Base 2-axis neck target from RL policy delta, clamped & slew-limited to real CAD STS3215 range (RL-first!)
         rl_yaw_cmd = abs(float(action.neck_yaw_delta_rad))
         rl_pitch_cmd = abs(float(action.neck_pitch_delta_rad))
         desired_yaw = emo.neck_yaw_rad + float(
             np.clip(action.neck_yaw_delta_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
         )
         desired_pitch = emo.neck_pitch_rad + float(
-            np.clip(action.neck_pitch_delta_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+            np.clip(action.neck_pitch_delta_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
         )
 
         # Gentle 2-axis neck assist ONLY when RL isn't actively steering the neck itself:
-        # - For an unverified person (face_match_conf < 0.45), gently tilt camera toward their face height!
+        # - For an unverified person (face_match_conf < 0.45), tilt D435 (z=0.436m) toward standing face height (1.50m)
+        # - While driving with no person visible, gently tilt slightly down (-10.3 deg) so D435 catches low floor obstacles
         if cam.person_detected:
             if rl_yaw_cmd < 0.05:
                 yaw_err = float(
                     np.clip(cam.bearing_rad - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
                 )
                 desired_yaw = 0.70 * desired_yaw + 0.30 * (emo.neck_yaw_rad + yaw_err)
-            if rl_pitch_cmd < 0.05 and cam.face_match_conf < 0.45 and cam.fall_prob < 0.5:
-                est_face_pitch = math.atan2(1.29, max(0.45, float(cam.rel_dist_m)))
+            if rl_pitch_cmd < 0.04 and cam.face_match_conf < 0.45 and cam.fall_prob < 0.5:
+                est_face_pitch = float(
+                    np.clip(
+                        math.atan2(1.50 - MOBI_D435_Z_M, max(0.55, float(cam.rel_dist_m))),
+                        self.NECK_PITCH_MIN,
+                        self.NECK_PITCH_MAX,
+                    )
+                )
                 pitch_step = float(
-                    np.clip(est_face_pitch - emo.neck_pitch_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+                    np.clip(est_face_pitch - emo.neck_pitch_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
                 )
                 desired_pitch = 0.60 * desired_pitch + 0.40 * (emo.neck_pitch_rad + pitch_step)
+        elif (not stop_wheels) and rl_pitch_cmd < 0.04:
+            floor_step = float(
+                np.clip(
+                    self.DRIVE_FLOOR_SCAN_PITCH_RAD - emo.neck_pitch_rad,
+                    -self.NECK_PITCH_MAX_SLEW_RAD,
+                    self.NECK_PITCH_MAX_SLEW_RAD,
+                )
+            )
+            desired_pitch = 0.75 * desired_pitch + 0.25 * (emo.neck_pitch_rad + floor_step)
 
         target_dist_m = float(
             np.clip(
@@ -212,7 +233,7 @@ class SafetyShield:
             gesture = "cover_eyes"  # Firmly keep eyes covered (no jittery switching!)
             gaze = "hold"
             desired_pitch = emo.neck_pitch_rad + float(
-                np.clip(-0.38 - emo.neck_pitch_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+                np.clip(-0.55 - emo.neck_pitch_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
             )
             if loud_active:
                 overrides.append("EXTREME_FEAR_COWER")
@@ -370,8 +391,19 @@ class SafetyShield:
                         np.clip(cam.bearing_rad - emo.neck_yaw_rad, -0.28, 0.28)
                     )
                     desired_yaw = emo.neck_yaw_rad + yaw_step
+                fall_target_pitch = float(
+                    np.clip(
+                        math.atan2(0.22 - MOBI_D435_Z_M, max(0.45, float(cam.rel_dist_m))),
+                        self.NECK_PITCH_MIN,
+                        -0.12,
+                    )
+                )
                 desired_pitch = emo.neck_pitch_rad + float(
-                    np.clip(-0.25 - emo.neck_pitch_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+                    np.clip(
+                        fall_target_pitch - emo.neck_pitch_rad,
+                        -self.NECK_PITCH_MAX_SLEW_RAD,
+                        self.NECK_PITCH_MAX_SLEW_RAD,
+                    )
                 )
                 overrides.append("CAMERA_FALL_ALERT")
 

@@ -29,7 +29,12 @@ from rl_training.algorithms.train_storm import (
 )
 from rl_training.common.schema import TOTAL_ACTION_DIM
 from rl_training.envs.gazebo_care_env import GazeboCareEnv
-from rl_training.world_model.storm import StormActorCritic, StormConfig, StormWorldModel
+from rl_training.world_model.storm import (
+    StormActorCritic,
+    StormConfig,
+    StormWorldModel,
+    load_storm_checkpoint,
+)
 
 
 def _ensure_cudnn_ready(device: torch.device, amp_dtype: torch.dtype) -> None:
@@ -141,14 +146,14 @@ def run_gazebo_storm_training(
     ac = StormActorCritic(storm_cfg).to(device)
     if resume_path is not None and resume_path.exists():
         ckpt = torch.load(resume_path, map_location=device, weights_only=True)
-        ckpt_cfg = StormConfig(**ckpt["storm_config"])
+        ckpt_cfg = StormConfig.from_dict(ckpt["storm_config"])
         wm = StormWorldModel(ckpt_cfg).to(device)
         ac = StormActorCritic(ckpt_cfg).to(device)
-        wm.load_state_dict(ckpt["wm_state_dict"])
-        ac.load_state_dict(ckpt["ac_state_dict"])
+        loaded_k, skipped_k = load_storm_checkpoint(wm, ac, ckpt)
         storm_cfg = ckpt_cfg
         print(
-            f"[Gazebo-STORM] Resumed weights from {resume_path} (use_depth_cnn={storm_cfg.use_depth_cnn})",
+            f"[Gazebo-STORM] Resumed weights from {resume_path} "
+            f"(use_depth_cnn={storm_cfg.use_depth_cnn}, loaded={loaded_k}, upgraded={skipped_k})",
             flush=True,
         )
 
@@ -306,6 +311,7 @@ def run_gazebo_storm_training(
                 torch.nn.utils.clip_grad_norm_(ac.parameters(), 100.0)
                 scaler.step(ac_opt)
                 scaler.update()
+                ac.update_target_critic()
 
                 last_wm_loss = wm_metrics["loss/wm_total"]
                 last_actor_loss = ac_metrics["loss/actor"]

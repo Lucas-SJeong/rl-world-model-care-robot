@@ -58,13 +58,30 @@ def test_sdf_worlds_waffle_model_cpp_pkg_and_bridges() -> None:
     for marker in ("overhead_family_badge", "overhead_stranger_badge", "overhead_visitor_badge", "nametag_front_bg"):
         assert marker in plan_txt
 
-    # 3) Waffle care SDF: centered LiDAR /scan, unobstructed 4:3 pitched camera, raised pointer, hands, tremble fin
+    # 3) Mobi 6-DOF CAD Waffle Pi SDF: 4-tier torso (454mm/4.7kg), D435 RGB+Depth (z=436mm), 6x STS3215 servos
     waffle_txt = (LIDAR_PKG_DIR / "models" / "turtlebot3_waffle_care" / "model.sdf").read_text(encoding="utf-8")
     assert "<topic>/scan</topic>" in waffle_txt
     assert "<gz_frame_id>base_scan</gz_frame_id>" not in waffle_txt
-    assert "<pose>0.074 0.0 -0.002 0 0.06 0</pose>" in waffle_txt
-    assert "<pose>0.075 0.0 0.044 0 0 0</pose>" in waffle_txt
-    for part in ("gaze_head_link", "neck_pitch_joint", "/mobi/neck_pitch_cmd", "hand_left_link", "hand_right_link", "tremble_fin_link", "/camera/image_raw"):
+    assert "<pose>0.048 0.0 0.0703 0 0 0</pose>" in waffle_txt
+    assert "<pose>0.064 0.0 0.094 0 0 0</pose>" in waffle_txt
+    for part in (
+        "mobi_torso_link",
+        "gaze_head_link",
+        "realsense_d435_body_v",
+        "esp32_lcd_body_v",
+        "respeaker_xvf3800_v",
+        "seeed_speaker_v",
+        "neck_pitch_joint",
+        "-0.6109",
+        "0.5236",
+        "/mobi/neck_pitch_cmd",
+        "left_arm_link",
+        "right_arm_link",
+        "/mobi/left_shoulder_pitch_cmd",
+        "/mobi/right_shoulder_roll_cmd",
+        "/camera/image_raw",
+        "/camera/depth_image",
+    ):
         assert part in waffle_txt
 
     # 3b) Launch files set frame_prefix="" (connected TF tree without leading '/' disconnect!)
@@ -75,7 +92,17 @@ def test_sdf_worlds_waffle_model_cpp_pkg_and_bridges() -> None:
     # 4) Bridge & STORM configs parse cleanly
     waffle_bridge = yaml.safe_load((LIDAR_PKG_DIR / "config" / "waffle_bridge.yaml").read_text(encoding="utf-8"))
     topics = {item["ros_topic_name"] for item in waffle_bridge}
-    for req in ("/scan", "/odom", "/cmd_vel", "/mobi/neck_yaw_cmd", "/mobi/neck_pitch_cmd", "/mobi/cover_left_cmd", "/mobi/tremble_cmd"):
+    for req in (
+        "/scan",
+        "/odom",
+        "/cmd_vel",
+        "/mobi/neck_yaw_cmd",
+        "/mobi/neck_pitch_cmd",
+        "/mobi/left_shoulder_pitch_cmd",
+        "/mobi/left_shoulder_roll_cmd",
+        "/mobi/right_shoulder_pitch_cmd",
+        "/mobi/right_shoulder_roll_cmd",
+    ):
         assert req in topics
 
     storm_cfg = yaml.safe_load((LIDAR_PKG_DIR / "config" / "storm_config.yaml").read_text(encoding="utf-8"))
@@ -308,12 +335,27 @@ def test_social_buffering_hud_renderer_and_storm_train_eval_smoke(tmp_path: Path
 
 
 def test_vision_people_tracker_face_id_opposite_flee_and_dynamic_relationships() -> None:
-    """Verify vision-only people count, 2-axis face check/WM inference, opposite flee & relationship updates."""
+    """Verify vision-only people count, CAD 6-DOF limits, D435 face check, LiDAR pillar filter, opposite flee & STORM v2."""
     from rl_training.common.people_tracker import PerceivedPeopleTracker, ScenePersonTruth
-    from rl_training.common.schema import NECK_HALF_RANGE_RAD, classify_social_feedback
+    from rl_training.common.schema import (
+        NECK_PITCH_MAX_RAD,
+        NECK_PITCH_MIN_RAD,
+        NECK_YAW_LIMIT_RAD,
+        classify_social_feedback,
+        compute_penguin_arm_pose,
+    )
+    from rl_training.envs.gazebo_care_env import filter_mobi_lidar_pillars
 
-    assert np.isclose(SafetyShield.NECK_YAW_LIMIT, NECK_HALF_RANGE_RAD, atol=1e-4)
-    assert np.isclose(SafetyShield.NECK_PITCH_MAX, NECK_HALF_RANGE_RAD, atol=1e-4)
+    assert np.isclose(SafetyShield.NECK_YAW_LIMIT, NECK_YAW_LIMIT_RAD, atol=1e-4)
+    assert np.isclose(SafetyShield.NECK_PITCH_MAX, NECK_PITCH_MAX_RAD, atol=1e-4)
+    assert np.isclose(SafetyShield.NECK_PITCH_MIN, NECK_PITCH_MIN_RAD, atol=1e-4)
+
+    # 4-pillar LiDAR shadow filter & 4-DOF penguin arm pose
+    ang = np.radians(np.array([0.0, 56.1, -138.8]))
+    rng = np.array([0.25, 0.20, 0.22], dtype=np.float32)
+    assert filter_mobi_lidar_pillars(rng, ang).tolist() == [True, False, False]
+    lp, lr, rp, rr = compute_penguin_arm_pose("cover_eyes", 0.5, 0.8, 0.2)
+    assert lp > 1.5 and rp > 1.5 and lr < 0.0 and rr < 0.0
 
     agg = StateAggregator()
     agg.reset(0.0)
@@ -330,7 +372,7 @@ def test_vision_people_tracker_face_id_opposite_flee_and_dynamic_relationships()
     )
     assert s0.perceived_num_people == 0
 
-    # Body seen at pitch=0 -> unverified (wary), then neck pitch UP (+0.62) -> face verified!
+    # Body seen at pitch=0 -> unverified (wary), then neck pitch UP (+0.49 rad = +28 deg <= +30 deg CAD limit!) -> face verified!
     s1 = tracker.step_perception(
         robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.0,
         now_sec=0.2, dt=0.1,
@@ -339,7 +381,7 @@ def test_vision_people_tracker_face_id_opposite_flee_and_dynamic_relationships()
     )
     assert s1.perceived_num_people == 1 and s1.primary is not None and s1.primary.identity_source == "unverified"
     s2 = tracker.step_perception(
-        robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.62,
+        robot_x=0.0, robot_y=0.0, robot_yaw=0.0, neck_yaw=0.0, neck_pitch=0.49,
         now_sec=0.3, dt=0.1,
         scene_people=[ScenePersonTruth("elder", "elder_01", 2.0, 0.0, math.pi)],
         has_clear_sight=clear_all, aggregator=agg,

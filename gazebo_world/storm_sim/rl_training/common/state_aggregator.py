@@ -10,7 +10,10 @@ import numpy as np
 from rl_training.common.schema import (
     ALL_QWEN_ACTIONS,
     DEPTH_GRID_SIZE,
-    NECK_HALF_RANGE_RAD,
+    MOBI_MAX_LIN_VEL_MPS,
+    NECK_PITCH_MAX_RAD,
+    NECK_PITCH_MIN_RAD,
+    NECK_YAW_LIMIT_RAD,
     STATE_DIM,
     CameraPerceptionPacket,
     EmotionInternalState,
@@ -333,15 +336,23 @@ class StateAggregator:
                 float(np.clip(self.camera.torso_angle_deg / 90.0, 0.0, 1.0)),
                 float(np.clip(self.camera.fall_hold_sec / 15.0, 0.0, 1.0)),
                 fall_confirmed,
-                # [12..19] Robot proprioception & LiDAR
-                float(np.clip(self.rpi.lin_vel_mps / 0.30, -1.0, 1.0)),
+                # [12..19] Robot proprioception & LiDAR (Waffle Pi 0.26m/s + CAD neck yaw +/-90, pitch -35..+30 deg)
+                float(np.clip(self.rpi.lin_vel_mps / MOBI_MAX_LIN_VEL_MPS, -1.0, 1.0)),
                 float(np.clip(self.rpi.ang_vel_rps / 1.82, -1.0, 1.0)),
                 float(np.clip(self.rpi.min_lidar_dist_m / 5.0, 0.0, 1.0)),
                 float(np.clip(self.rpi.lidar_left_m / 5.0, 0.0, 1.0)),
                 float(np.clip(self.rpi.lidar_front_m / 5.0, 0.0, 1.0)),
                 float(np.clip(self.rpi.lidar_right_m / 5.0, 0.0, 1.0)),
-                float(np.clip(self.emotion.neck_yaw_rad / NECK_HALF_RANGE_RAD, -1.0, 1.0)),
-                float(np.clip(self.emotion.neck_pitch_rad / NECK_HALF_RANGE_RAD, -1.0, 1.0)),
+                float(np.clip(self.emotion.neck_yaw_rad / NECK_YAW_LIMIT_RAD, -1.0, 1.0)),
+                float(
+                    np.clip(
+                        self.emotion.neck_pitch_rad / NECK_PITCH_MAX_RAD
+                        if self.emotion.neck_pitch_rad >= 0.0
+                        else self.emotion.neck_pitch_rad / abs(NECK_PITCH_MIN_RAD),
+                        -1.0,
+                        1.0,
+                    )
+                ),
                 # [20..25] Touch & interaction lock
                 head_touch,
                 body_touch,

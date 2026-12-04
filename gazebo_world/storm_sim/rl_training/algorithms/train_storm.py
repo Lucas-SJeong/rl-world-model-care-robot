@@ -22,7 +22,12 @@ from tqdm import tqdm
 
 from rl_training.common.schema import DEPTH_GRID_SIZE, STATE_DIM, TOTAL_ACTION_DIM
 from rl_training.envs.care_sim_env import CareSimEnv
-from rl_training.world_model.storm import StormActorCritic, StormConfig, StormWorldModel
+from rl_training.world_model.storm import (
+    StormActorCritic,
+    StormConfig,
+    StormWorldModel,
+    load_storm_checkpoint,
+)
 
 EVAL_PERSONAS = (
     "normal_chat",
@@ -109,8 +114,14 @@ class EpisodeReplayBuffer:
             else None
         )
 
+        n_valid = len(valid)
+        recent_start = max(0, n_valid - max(1, n_valid // 4))
         for b in range(batch_size):
-            ep = valid[int(rng.integers(0, len(valid)))]
+            # 50% recency-biased sampling + 50% uniform replay (faster OOD/social adaptation w/o forgetting)
+            if n_valid >= 4 and (b % 2 == 1):
+                ep = valid[int(rng.integers(recent_start, n_valid))]
+            else:
+                ep = valid[int(rng.integers(0, n_valid))]
             max_start = len(ep["state"]) - seq_len
             s0 = int(rng.integers(0, max_start + 1))
             s1 = s0 + seq_len
@@ -355,9 +366,8 @@ def train(
 
     if resume_path is not None and resume_path.exists():
         ckpt = torch.load(resume_path, map_location=device, weights_only=True)
-        wm.load_state_dict(ckpt["wm_state_dict"])
-        ac.load_state_dict(ckpt["ac_state_dict"])
-        print(f"[STORM] Resumed weights from {resume_path}", flush=True)
+        loaded_k, skipped_k = load_storm_checkpoint(wm, ac, ckpt)
+        print(f"[STORM] Resumed weights from {resume_path} (loaded={loaded_k}, upgraded={skipped_k})", flush=True)
 
     if (
         bool(hw_cfg.get("torch_compile", False))
@@ -506,6 +516,7 @@ def train(
                 torch.nn.utils.clip_grad_norm_(ac.parameters(), 100.0)
                 scaler.step(ac_opt)
                 scaler.update()
+                getattr(ac, "_orig_mod", ac).update_target_critic()
 
                 last_wm_loss = wm_metrics["loss/wm_total"]
                 for k, v in {**wm_metrics, **ac_metrics}.items():

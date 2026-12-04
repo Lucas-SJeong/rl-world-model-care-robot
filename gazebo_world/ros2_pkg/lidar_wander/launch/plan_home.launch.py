@@ -91,7 +91,7 @@ def _launch_setup(context, *_args, **_kwargs):
         Node(
             package="ros_gz_image",
             executable="image_bridge",
-            arguments=["/camera/image_raw"],
+            arguments=["/camera/image_raw", "/camera/depth_image"],
             output="screen",
         ),
         # Connect Gazebo scoped sensor frames cleanly onto connected ROS 2 TF tree (odom->base_footprint->base_link->base_scan)

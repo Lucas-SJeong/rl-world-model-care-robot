@@ -21,6 +21,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from rl_training.common.affective_model import PersonCue
+from rl_training.common.schema import MOBI_D435_MIN_DEPTH_M, MOBI_D435_Z_M
 from rl_training.common.state_aggregator import StateAggregator
 
 
@@ -91,10 +92,12 @@ class PerceptionSummary:
 class PerceivedPeopleTracker:
     """Tracks perceived people count, 3D face verification, WM identity inference & departures."""
 
-    CAM_Z_M = 0.21
-    CAM_MOUNT_PITCH_BIAS_RAD = -0.06  # model.sdf camera has slight 0.06 rad downward pitch mount
-    HFOV_HALF_RAD = math.radians(35.0)
-    VFOV_HALF_RAD = math.radians(28.0)
+    # Exact CAD RealSense D435 optical geometry on 06_head_frame (above 4.3" LCD, level mount)
+    CAM_Z_M = MOBI_D435_Z_M  # 0.436m above floor
+    CAM_MOUNT_PITCH_BIAS_RAD = 0.0  # Level D435 mount aimed by STS3215 tilt servo (-35..+30 deg)
+    HFOV_HALF_RAD = math.radians(34.7)  # D435 RGB HFOV 69.4 deg
+    VFOV_HALF_RAD = math.radians(29.0)  # D435 vertical FOV 58 deg half-angle
+    MIN_DEPTH_RANGE_M = MOBI_D435_MIN_DEPTH_M  # 0.28m minimum stereo depth range
     MAX_DETECT_RANGE_M = 4.6
     MAX_FACE_VERIFY_RANGE_M = 3.6
     FACE_YAW_TOL_RAD = 0.36
@@ -226,8 +229,8 @@ class PerceivedPeopleTracker:
         allow_initial_body_face_hint: bool = False,
     ) -> PerceptionSummary:
         """Update perceived people from 3D camera frustum, face check, WM inference & departures."""
-        cam_x = robot_x + 0.10 * math.cos(robot_yaw)
-        cam_y = robot_y + 0.10 * math.sin(robot_yaw)
+        cam_x = robot_x + 0.015 * math.cos(robot_yaw)
+        cam_y = robot_y + 0.015 * math.sin(robot_yaw)
         cam_yaw = _wrap_angle(robot_yaw + neck_yaw)
         cam_pitch = float(neck_pitch + self.CAM_MOUNT_PITCH_BIAS_RAD)
 

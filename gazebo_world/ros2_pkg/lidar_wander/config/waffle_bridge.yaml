@@ -1,4 +1,4 @@
-# Gazebo Harmonic <-> ROS 2 Jazzy bridge aligned to TurtleBot3 Waffle (/scan centered on waffle)
+# Gazebo Harmonic <-> ROS 2 Jazzy bridge aligned to Mobi 6-DOF TurtleBot3 Waffle Pi CAD model
 - ros_topic_name: "/clock"
   gz_topic_name: "/clock"
   ros_type_name: "rosgraph_msgs/msg/Clock"
@@ -47,7 +47,7 @@
   gz_type_name: "gz.msgs.CameraInfo"
   direction: GZ_TO_ROS
 
-# 2-axis 180-deg gaze head (yaw/pitch), eye-covering hands, and tremble indicator joint controllers
+# 6-DOF Feetech STS3215 Servo Position Controllers (2-axis neck + 4-axis penguin arms)
 - ros_topic_name: "/mobi/neck_yaw_cmd"
   gz_topic_name: "/mobi/neck_yaw_cmd"
   ros_type_name: "std_msgs/msg/Float64"
@@ -60,20 +60,26 @@
   gz_type_name: "gz.msgs.Double"
   direction: ROS_TO_GZ
 
-- ros_topic_name: "/mobi/cover_left_cmd"
-  gz_topic_name: "/mobi/cover_left_cmd"
+- ros_topic_name: "/mobi/left_shoulder_pitch_cmd"
+  gz_topic_name: "/mobi/left_shoulder_pitch_cmd"
   ros_type_name: "std_msgs/msg/Float64"
   gz_type_name: "gz.msgs.Double"
   direction: ROS_TO_GZ
 
-- ros_topic_name: "/mobi/cover_right_cmd"
-  gz_topic_name: "/mobi/cover_right_cmd"
+- ros_topic_name: "/mobi/left_shoulder_roll_cmd"
+  gz_topic_name: "/mobi/left_shoulder_roll_cmd"
   ros_type_name: "std_msgs/msg/Float64"
   gz_type_name: "gz.msgs.Double"
   direction: ROS_TO_GZ
 
-- ros_topic_name: "/mobi/tremble_cmd"
-  gz_topic_name: "/mobi/tremble_cmd"
+- ros_topic_name: "/mobi/right_shoulder_pitch_cmd"
+  gz_topic_name: "/mobi/right_shoulder_pitch_cmd"
+  ros_type_name: "std_msgs/msg/Float64"
+  gz_type_name: "gz.msgs.Double"
+  direction: ROS_TO_GZ
+
+- ros_topic_name: "/mobi/right_shoulder_roll_cmd"
+  gz_topic_name: "/mobi/right_shoulder_roll_cmd"
   ros_type_name: "std_msgs/msg/Float64"
   gz_type_name: "gz.msgs.Double"
   direction: ROS_TO_GZ

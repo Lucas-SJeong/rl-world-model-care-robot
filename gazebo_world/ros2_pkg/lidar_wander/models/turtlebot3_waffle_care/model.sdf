@@ -1,30 +1,48 @@
 <?xml version="1.0" ?>
+<!--
+  Mobi (모비) 6-DOF Care Robot — Exact CAD Assembly Model (origin/feat/cad-assembly + Notion 확정본)
+  Base:        TurtleBot3 Waffle Pi (266x266x104mm, 1.80kg, wheel sep 288mm, casters x=-177mm)
+  Upper Body:  4-Tier TB3 Waffle Plate stack (layer_shift=-15mm behind LiDAR, 4 M3 corner standoffs)
+               Tier 1 (149..158mm): Morui MT-65 20000mAh, LB-012 3S, WAGO 221 + 7.5A Fuse, HUB-4U rear
+               Tier 2 (193..202mm): Jetson Orin Nano 8GB (+20mm fan gap), MPR121, Seeed 4R 5W Speaker front
+               Tier 3 (247..256mm): Nucleo-F411RE + MPU-6050, Bus Servo Adapter rear, 2x Shoulder Pitch STS3215
+               Tier 4 (291..300mm): ReSpeaker XVF3800 4-Mic Array (134mm from speaker), Neck Pan STS3215 front
+  Head:        06_head_frame + Waveshare ESP32-S3-Touch-LCD-4.3 + Intel RealSense D435 (RGB+Depth, z=436mm)
+  6-DOF Arms & Neck (Feetech STS3215 12V 30kg.cm x6):
+               - neck_yaw_joint:            [-90, +90] deg (cable-safe pan)
+               - neck_pitch_joint:          [-35, +30] deg (CAD clearance: down 35 deg, up 30 deg; +up / -down)
+               - left/right_shoulder_pitch: [-60, +120] deg (Y-axis swing forward/back)
+               - left/right_shoulder_roll:  [-8, +100] deg (X-axis abduction/flap; 110mm penguin arms 07_arm)
+  Total Height: 454mm | Total Mass: 4.70kg | CoG: x=-68mm, z=171mm | Tip angles: F 21.7 / B 32.4 / S 35.8 deg
+  LiDAR Occlusion: 4 first-tier brass standoffs occlude 18.7 deg (filtered in software / laser_filters)
+-->
 <sdf version="1.8">
   <model name="turtlebot3_waffle">
-  <pose>0.0 0.0 0.0 0.0 0.0 0.0</pose>
+    <pose>0.0 0.0 0.0 0.0 0.0 0.0</pose>
 
     <link name="base_footprint"/>
 
+    <!-- ==================== WAFFLE PI LOWER BASE (1.80 kg total w/ wheels+LiDAR) ==================== -->
     <link name="base_link">
-
       <inertial>
-        <pose>-0.064 0 0.048 0 0 0</pose>
+        <pose>-0.064 0 0.044 0 0 0</pose>
+        <mass>1.59</mass>
         <inertia>
-          <ixx>4.2111447e-02</ixx>
+          <ixx>0.022</ixx>
           <ixy>0</ixy>
           <ixz>0</ixz>
-          <iyy>4.2111447e-02</iyy>
+          <iyy>0.022</iyy>
           <iyz>0</iyz>
-          <izz>7.5254874e-02</izz>
+          <izz>0.036</izz>
         </inertia>
-        <mass>1.3729096e+00</mass>
       </inertial>
 
+      <!-- Asymmetric Waffle Pi collision envelope: front +0.08, rear -0.21, left/right +/-0.153m -->
       <collision name="base_collision">
-        <pose>-0.064 0 0.048 0 0 0</pose>
+        <pose>-0.065 0 0.047 0 0 0</pose>
         <geometry>
           <box>
-            <size>0.265 0.265 0.089</size>
+            <size>0.290 0.306 0.094</size>
           </box>
         </geometry>
       </collision>
@@ -38,12 +56,187 @@
           </mesh>
         </geometry>
         <material>
-          <ambient>0.3 0.3 0.3 1.0</ambient>
-          <diffuse>0.3 0.3 0.3 1.0</diffuse>
+          <ambient>0.22 0.23 0.26 1.0</ambient>
+          <diffuse>0.24 0.25 0.28 1.0</diffuse>
         </material>
       </visual>
     </link>
 
+    <!-- ==================== MOBI 4-TIER WAFFLE PLATE UPPER TORSO (CAD EXACT) ==================== -->
+    <!-- Coordinate offset note: base_joint is at z=+0.010m above floor, so z_base = z_cad - 0.010m -->
+    <link name="mobi_torso_link">
+      <pose>0.0 0.0 0.0 0.0 0.0 0.0</pose>
+      <inertial>
+        <!-- Combined mass of 4 plates + standoffs + batteries + Orin + Nucleo + speaker + XVF3800 + shell -->
+        <pose>-0.079 0.0 0.215 0 0 0</pose>
+        <mass>2.22</mass>
+        <inertia>
+          <ixx>0.0120</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>0.0120</iyy>
+          <iyz>0</iyz>
+          <izz>0.0080</izz>
+        </inertia>
+      </inertial>
+
+      <!-- Upper body collision box (above LiDAR plane z_base=0.122m) -->
+      <collision name="torso_collision">
+        <pose>-0.079 0.0 0.225 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.156 0.156 0.172</size>
+          </box>
+        </geometry>
+      </collision>
+
+      <!-- 4-Tier TB3 Waffle Plates (138 x 138 x 9 mm, center x=-0.079m) -->
+      <visual name="waffle_plate_tier1_v">
+        <pose>-0.079 0.0 0.1435 0 0 0</pose>
+        <geometry><box><size>0.128 0.138 0.009</size></box></geometry>
+        <material><ambient>0.65 0.72 0.80 1</ambient><diffuse>0.68 0.76 0.86 1</diffuse></material>
+      </visual>
+      <visual name="waffle_plate_tier2_v">
+        <pose>-0.079 0.0 0.1875 0 0 0</pose>
+        <geometry><box><size>0.128 0.138 0.009</size></box></geometry>
+        <material><ambient>0.65 0.72 0.80 1</ambient><diffuse>0.68 0.76 0.86 1</diffuse></material>
+      </visual>
+      <visual name="waffle_plate_tier3_v">
+        <pose>-0.079 0.0 0.2415 0 0 0</pose>
+        <geometry><box><size>0.128 0.138 0.009</size></box></geometry>
+        <material><ambient>0.65 0.72 0.80 1</ambient><diffuse>0.68 0.76 0.86 1</diffuse></material>
+      </visual>
+      <visual name="waffle_plate_tier4_v">
+        <pose>-0.079 0.0 0.2855 0 0 0</pose>
+        <geometry><box><size>0.128 0.138 0.009</size></box></geometry>
+        <material><ambient>0.65 0.72 0.80 1</ambient><diffuse>0.68 0.76 0.86 1</diffuse></material>
+      </visual>
+
+      <!-- 4 Brass Corner Standoff Pillars (d=7mm, x=-137/-21mm, y=+/-64mm, z_base=0.094..0.281m) -->
+      <!-- Note: First-tier section crosses LiDAR plane at r=77.1mm & 97.1mm (< 120mm range_min) -> 18.7 deg real occlusion! -->
+      <visual name="standoff_fl_v">
+        <pose>-0.021 0.064 0.1875 0 0 0</pose>
+        <geometry><cylinder><radius>0.0035</radius><length>0.187</length></cylinder></geometry>
+        <material><ambient>0.82 0.68 0.22 1</ambient><diffuse>0.88 0.74 0.25 1</diffuse></material>
+      </visual>
+      <visual name="standoff_fr_v">
+        <pose>-0.021 -0.064 0.1875 0 0 0</pose>
+        <geometry><cylinder><radius>0.0035</radius><length>0.187</length></cylinder></geometry>
+        <material><ambient>0.82 0.68 0.22 1</ambient><diffuse>0.88 0.74 0.25 1</diffuse></material>
+      </visual>
+      <visual name="standoff_rl_v">
+        <pose>-0.137 0.064 0.1875 0 0 0</pose>
+        <geometry><cylinder><radius>0.0035</radius><length>0.187</length></cylinder></geometry>
+        <material><ambient>0.82 0.68 0.22 1</ambient><diffuse>0.88 0.74 0.25 1</diffuse></material>
+      </visual>
+      <visual name="standoff_rr_v">
+        <pose>-0.137 -0.064 0.1875 0 0 0</pose>
+        <geometry><cylinder><radius>0.0035</radius><length>0.187</length></cylinder></geometry>
+        <material><ambient>0.82 0.68 0.22 1</ambient><diffuse>0.88 0.74 0.25 1</diffuse></material>
+      </visual>
+
+      <!-- Tier 1: Power — Morui MT-65 (335g), LB-012 3S (106g), WAGO 221 + 7.5A Fuse, HUB-4U rear -->
+      <visual name="battery_mt65_v">
+        <pose>-0.1055 0.0 0.164 0 0 0</pose>
+        <geometry><box><size>0.071 0.105 0.032</size></box></geometry>
+        <material><ambient>0.18 0.36 0.78 1</ambient><diffuse>0.22 0.42 0.86 1</diffuse></material>
+      </visual>
+      <visual name="battery_lb012_v">
+        <pose>-0.0505 0.0 0.161 0 0 0</pose>
+        <geometry><box><size>0.035 0.088 0.026</size></box></geometry>
+        <material><ambient>0.46 0.20 0.65 1</ambient><diffuse>0.52 0.24 0.72 1</diffuse></material>
+      </visual>
+      <visual name="wago_fuse_v">
+        <pose>-0.024 0.0 0.156 0 0 0</pose>
+        <geometry><box><size>0.016 0.052 0.016</size></box></geometry>
+        <material><ambient>0.92 0.44 0.10 1</ambient><diffuse>0.96 0.48 0.12 1</diffuse></material>
+      </visual>
+      <visual name="usb_hub_4u_v">
+        <pose>-0.158 0.0 0.178 0 0 0</pose>
+        <geometry><box><size>0.024 0.100 0.061</size></box></geometry>
+        <material><ambient>0.68 0.70 0.74 1</ambient><diffuse>0.74 0.76 0.80 1</diffuse></material>
+      </visual>
+
+      <!-- Tier 2: Jetson Orin Nano 8GB (rear, +20mm fan clearance), MPR121, Seeed 4R 5W Speaker (front) -->
+      <visual name="jetson_orin_nano_v">
+        <pose>-0.1015 0.0 0.2045 0 0 0</pose>
+        <geometry><box><size>0.079 0.100 0.021</size></box></geometry>
+        <material><ambient>0.10 0.42 0.18 1</ambient><diffuse>0.14 0.50 0.22 1</diffuse></material>
+      </visual>
+      <visual name="mpr121_touch_board_v">
+        <pose>-0.048 0.0 0.206 0 0 0</pose>
+        <geometry><box><size>0.006 0.030 0.025</size></box></geometry>
+        <material><ambient>0.08 0.54 0.58 1</ambient><diffuse>0.10 0.62 0.66 1</diffuse></material>
+      </visual>
+      <visual name="seeed_speaker_v">
+        <pose>0.002 0.0 0.2145 0 0 0</pose>
+        <geometry><box><size>0.022 0.0446 0.0496</size></box></geometry>
+        <material><ambient>0.12 0.12 0.14 1</ambient><diffuse>0.16 0.16 0.18 1</diffuse></material>
+      </visual>
+
+      <!-- Tier 3: Nucleo-F411RE + MPU-6050 (rear), Bus Servo Adapter (rear outside), 2x Shoulder 1-axis STS3215 -->
+      <visual name="nucleo_f411re_v">
+        <pose>-0.106 0.0 0.258 0 0 0</pose>
+        <geometry><box><size>0.070 0.0825 0.020</size></box></geometry>
+        <material><ambient>0.88 0.90 0.92 1</ambient><diffuse>0.94 0.95 0.96 1</diffuse></material>
+      </visual>
+      <visual name="servo_adapter_v">
+        <pose>-0.152 0.0 0.264 0 0 0</pose>
+        <geometry><box><size>0.012 0.042 0.033</size></box></geometry>
+        <material><ambient>0.08 0.52 0.56 1</ambient><diffuse>0.10 0.60 0.64 1</diffuse></material>
+      </visual>
+      <visual name="shoulder_pitch_servo_l_v">
+        <pose>-0.0463 0.0367 0.2614 0 0 0</pose>
+        <geometry><box><size>0.0454 0.0288 0.0248</size></box></geometry>
+        <material><ambient>0.14 0.14 0.16 1</ambient><diffuse>0.18 0.18 0.20 1</diffuse></material>
+      </visual>
+      <visual name="shoulder_pitch_servo_r_v">
+        <pose>-0.0463 -0.0367 0.2614 0 0 0</pose>
+        <geometry><box><size>0.0454 0.0288 0.0248</size></box></geometry>
+        <material><ambient>0.14 0.14 0.16 1</ambient><diffuse>0.18 0.18 0.20 1</diffuse></material>
+      </visual>
+
+      <!-- Tier 4: ReSpeaker XVF3800 4-Mic Array (rear top, 134mm from speaker) + 03 Neck Pan Base & Servo -->
+      <visual name="respeaker_xvf3800_v">
+        <pose>-0.1009 0.0 0.300 0 0 0</pose>
+        <geometry><cylinder><radius>0.051</radius><length>0.010</length></cylinder></geometry>
+        <material><ambient>0.26 0.28 0.32 1</ambient><diffuse>0.32 0.35 0.40 1</diffuse></material>
+      </visual>
+      <visual name="neck_pan_base_03_v">
+        <pose>-0.0301 -0.008 0.302 0 0 0</pose>
+        <geometry><box><size>0.0302 0.068 0.023</size></box></geometry>
+        <material><ambient>0.82 0.76 0.56 1</ambient><diffuse>0.88 0.82 0.62 1</diffuse></material>
+      </visual>
+      <visual name="neck_pan_servo_v">
+        <pose>-0.0301 -0.0125 0.3194 0 0 0</pose>
+        <geometry><box><size>0.0248 0.0454 0.0288</size></box></geometry>
+        <material><ambient>0.14 0.14 0.16 1</ambient><diffuse>0.18 0.18 0.20 1</diffuse></material>
+      </visual>
+
+      <!-- 10_front_cover (Belly Capacitive Touch + Speaker Grille) & 11_body_sheet (Translucent PP Shell) -->
+      <visual name="front_cover_10_v">
+        <pose>0.014 0.0 0.2145 0 0 0</pose>
+        <geometry><box><size>0.006 0.138 0.148</size></box></geometry>
+        <material><ambient>0.90 0.85 0.72 0.65</ambient><diffuse>0.94 0.89 0.76 0.65</diffuse></material>
+      </visual>
+      <visual name="body_sheet_left_v">
+        <pose>-0.080 0.074 0.2145 0 0 0</pose>
+        <geometry><box><size>0.158 0.002 0.148</size></box></geometry>
+        <material><ambient>0.94 0.95 0.97 0.36</ambient><diffuse>0.96 0.97 0.99 0.36</diffuse></material>
+      </visual>
+      <visual name="body_sheet_right_v">
+        <pose>-0.080 -0.074 0.2145 0 0 0</pose>
+        <geometry><box><size>0.158 0.002 0.148</size></box></geometry>
+        <material><ambient>0.94 0.95 0.97 0.36</ambient><diffuse>0.96 0.97 0.99 0.36</diffuse></material>
+      </visual>
+      <visual name="body_sheet_rear_v">
+        <pose>-0.172 0.0 0.2145 0 0 0</pose>
+        <geometry><box><size>0.002 0.146 0.148</size></box></geometry>
+        <material><ambient>0.94 0.95 0.97 0.36</ambient><diffuse>0.96 0.97 0.99 0.36</diffuse></material>
+      </visual>
+    </link>
+
+    <!-- ==================== IMU & LDS-02 LIDAR ==================== -->
     <link name="imu_link">
       <sensor name="tb3_imu" type="imu">
         <always_on>true</always_on>
@@ -51,44 +244,14 @@
         <topic>imu</topic>
         <imu>
           <angular_velocity>
-            <x>
-              <noise type="gaussian">
-                <mean>0.0</mean>
-                <stddev>2e-4</stddev>
-              </noise>
-            </x>
-            <y>
-              <noise type="gaussian">
-                <mean>0.0</mean>
-                <stddev>2e-4</stddev>
-              </noise>
-            </y>
-            <z>
-              <noise type="gaussian">
-                <mean>0.0</mean>
-                <stddev>2e-4</stddev>
-              </noise>
-            </z>
+            <x><noise type="gaussian"><mean>0.0</mean><stddev>2e-4</stddev></noise></x>
+            <y><noise type="gaussian"><mean>0.0</mean><stddev>2e-4</stddev></noise></y>
+            <z><noise type="gaussian"><mean>0.0</mean><stddev>2e-4</stddev></noise></z>
           </angular_velocity>
           <linear_acceleration>
-            <x>
-              <noise type="gaussian">
-                <mean>0.0</mean>
-                <stddev>1.7e-2</stddev>
-              </noise>
-            </x>
-            <y>
-              <noise type="gaussian">
-                <mean>0.0</mean>
-                <stddev>1.7e-2</stddev>
-              </noise>
-            </y>
-            <z>
-              <noise type="gaussian">
-                <mean>0.0</mean>
-                <stddev>1.7e-2</stddev>
-              </noise>
-            </z>
+            <x><noise type="gaussian"><mean>0.0</mean><stddev>1.7e-2</stddev></noise></x>
+            <y><noise type="gaussian"><mean>0.0</mean><stddev>1.7e-2</stddev></noise></y>
+            <z><noise type="gaussian"><mean>0.0</mean><stddev>1.7e-2</stddev></noise></z>
           </linear_acceleration>
         </imu>
       </sensor>
@@ -96,30 +259,26 @@
 
     <link name="base_scan">
       <inertial>
-        <pose>-0.052 0 0.111 0 0 0</pose>
-        <inertia>
-          <ixx>0.001</ixx>
-          <ixy>0.000</ixy>
-          <ixz>0.000</ixz>
-          <iyy>0.001</iyy>
-          <iyz>0.000</iyz>
-          <izz>0.001</izz>
-        </inertia>
+        <pose>-0.064 0 0.116 0 0 0</pose>
         <mass>0.114</mass>
+        <inertia>
+          <ixx>0.001</ixx><ixy>0.000</ixy><ixz>0.000</ixz>
+          <iyy>0.001</iyy><iyz>0.000</iyz><izz>0.001</izz>
+        </inertia>
       </inertial>
 
       <collision name="lidar_sensor_collision">
-        <pose>-0.052 0 0.111 0 0 0</pose>
+        <pose>-0.064 0 0.116 0 0 0</pose>
         <geometry>
           <cylinder>
-            <radius>0.0508</radius>
-            <length>0.055</length>
+            <radius>0.036</radius>
+            <length>0.038</length>
           </cylinder>
         </geometry>
       </collision>
 
       <visual name="lidar_sensor_visual">
-        <pose>-0.064 0 0.121 0 0 0</pose>
+        <pose>-0.064 0 0.122 0 0 0</pose>
         <geometry>
           <mesh>
             <uri>model://turtlebot3_common/meshes/sensors/lds.stl</uri>
@@ -127,15 +286,15 @@
           </mesh>
         </geometry>
         <material>
-          <ambient>0.2 0.2 0.2 1.0</ambient>
-          <diffuse>0.2 0.2 0.2 1.0</diffuse>
+          <ambient>0.18 0.18 0.20 1.0</ambient>
+          <diffuse>0.20 0.20 0.22 1.0</diffuse>
         </material>
       </visual>
 
       <sensor name="hls_lfcd_lds" type="gpu_lidar">
         <always_on>true</always_on>
         <visualize>true</visualize>
-        <pose>-0.064 0 0.121 0 0 0</pose>
+        <pose>-0.064 0 0.122 0 0 0</pose>
         <update_rate>10</update_rate>
         <topic>/scan</topic>
         <lidar>
@@ -161,127 +320,64 @@
       </sensor>
     </link>
 
+    <!-- ==================== WAFFLE PI WHEELS & REAR CASTERS ==================== -->
     <link name="wheel_left_link">
-
       <inertial>
         <pose>0.0 0.144 0.023 -1.57 0 0</pose>
-        <inertia>
-          <ixx>1.1175580e-05</ixx>
-          <ixy>-4.2369783e-11</ixy>
-          <ixz>-5.9381719e-09</ixz>
-          <iyy>1.1192413e-05</iyy>
-          <iyz>-1.4400107e-11</iyz>
-          <izz>2.0712558e-05</izz>
-        </inertia>
         <mass>0.1</mass>
+        <inertia>
+          <ixx>1.1175580e-05</ixx><ixy>-4.2369783e-11</ixy><ixz>-5.9381719e-09</ixz>
+          <iyy>1.1192413e-05</iyy><iyz>-1.4400107e-11</iyz><izz>2.0712558e-05</izz>
+        </inertia>
       </inertial>
-
       <collision name="wheel_left_collision">
         <pose>0.0 0.144 0.023 -1.57 0 0</pose>
-        <geometry>
-          <cylinder>
-            <radius>0.033</radius>
-            <length>0.018</length>
-          </cylinder>
-        </geometry>
+        <geometry><cylinder><radius>0.033</radius><length>0.018</length></cylinder></geometry>
         <surface>
-          <!-- This friction pamareter don't contain reliable data!! -->
           <friction>
-            <ode>
-              <mu>100000.0</mu>
-              <mu2>100000.0</mu2>
-              <fdir1>0 0 0</fdir1>
-              <slip1>0.0</slip1>
-              <slip2>0.0</slip2>
-            </ode>
+            <ode><mu>100000.0</mu><mu2>100000.0</mu2><fdir1>0 0 0</fdir1><slip1>0.0</slip1><slip2>0.0</slip2></ode>
           </friction>
           <contact>
-            <ode>
-              <soft_cfm>0</soft_cfm>
-              <soft_erp>0.2</soft_erp>
-              <kp>1e+5</kp>
-              <kd>1</kd>
-              <max_vel>0.01</max_vel>
-              <min_depth>0.001</min_depth>
-            </ode>
+            <ode><soft_cfm>0</soft_cfm><soft_erp>0.2</soft_erp><kp>1e+5</kp><kd>1</kd><max_vel>0.01</max_vel><min_depth>0.001</min_depth></ode>
           </contact>
         </surface>
       </collision>
-
       <visual name="wheel_left_visual">
         <pose>0.0 0.144 0.023 0 0 0</pose>
         <geometry>
-          <mesh>
-            <uri>model://turtlebot3_common/meshes/wheels/left_tire.stl</uri>
-            <scale>0.001 0.001 0.001</scale>
-          </mesh>
+          <mesh><uri>model://turtlebot3_common/meshes/wheels/left_tire.stl</uri><scale>0.001 0.001 0.001</scale></mesh>
         </geometry>
-        <material>
-          <ambient>0.2 0.2 0.2 1.0</ambient>
-          <diffuse>0.2 0.2 0.2 1.0</diffuse>
-        </material>
+        <material><ambient>0.18 0.18 0.20 1.0</ambient><diffuse>0.20 0.20 0.22 1.0</diffuse></material>
       </visual>
     </link>
 
     <link name="wheel_right_link">
-
       <inertial>
         <pose>0.0 -0.144 0.023 -1.57 0 0</pose>
-        <inertia>
-          <ixx>1.1175580e-05</ixx>
-          <ixy>-4.2369783e-11</ixy>
-          <ixz>-5.9381719e-09</ixz>
-          <iyy>1.1192413e-05</iyy>
-          <iyz>-1.4400107e-11</iyz>
-          <izz>2.0712558e-05</izz>
-        </inertia>
         <mass>0.1</mass>
+        <inertia>
+          <ixx>1.1175580e-05</ixx><ixy>-4.2369783e-11</ixy><ixz>-5.9381719e-09</ixz>
+          <iyy>1.1192413e-05</iyy><iyz>-1.4400107e-11</iyz><izz>2.0712558e-05</izz>
+        </inertia>
       </inertial>
-
       <collision name="wheel_right_collision">
         <pose>0.0 -0.144 0.023 -1.57 0 0</pose>
-        <geometry>
-          <cylinder>
-            <radius>0.033</radius>
-            <length>0.018</length>
-          </cylinder>
-        </geometry>
+        <geometry><cylinder><radius>0.033</radius><length>0.018</length></cylinder></geometry>
         <surface>
-          <!-- This friction pamareter don't contain reliable data!! -->
           <friction>
-            <ode>
-              <mu>100000.0</mu>
-              <mu2>100000.0</mu2>
-              <fdir1>0 0 0</fdir1>
-              <slip1>0.0</slip1>
-              <slip2>0.0</slip2>
-            </ode>
+            <ode><mu>100000.0</mu><mu2>100000.0</mu2><fdir1>0 0 0</fdir1><slip1>0.0</slip1><slip2>0.0</slip2></ode>
           </friction>
           <contact>
-            <ode>
-              <soft_cfm>0</soft_cfm>
-              <soft_erp>0.2</soft_erp>
-              <kp>1e+5</kp>
-              <kd>1</kd>
-              <max_vel>0.01</max_vel>
-              <min_depth>0.001</min_depth>
-            </ode>
+            <ode><soft_cfm>0</soft_cfm><soft_erp>0.2</soft_erp><kp>1e+5</kp><kd>1</kd><max_vel>0.01</max_vel><min_depth>0.001</min_depth></ode>
           </contact>
         </surface>
       </collision>
-
       <visual name="wheel_right_visual">
         <pose>0.0 -0.144 0.023 0 0 0</pose>
         <geometry>
-          <mesh>
-            <uri>model://turtlebot3_common/meshes/wheels/right_tire.stl</uri>
-            <scale>0.001 0.001 0.001</scale>
-          </mesh>
+          <mesh><uri>model://turtlebot3_common/meshes/wheels/right_tire.stl</uri><scale>0.001 0.001 0.001</scale></mesh>
         </geometry>
-        <material>
-          <ambient>0.2 0.2 0.2 1.0</ambient>
-          <diffuse>0.2 0.2 0.2 1.0</diffuse>
-        </material>
+        <material><ambient>0.18 0.18 0.20 1.0</ambient><diffuse>0.20 0.20 0.22 1.0</diffuse></material>
       </visual>
     </link>
 
@@ -289,33 +385,11 @@
       <pose>-0.177 -0.064 -0.004 -1.57 0 0</pose>
       <inertial>
         <mass>0.001</mass>
-        <inertia>
-          <ixx>0.00001</ixx>
-          <ixy>0.000</ixy>
-          <ixz>0.000</ixz>
-          <iyy>0.00001</iyy>
-          <iyz>0.000</iyz>
-          <izz>0.00001</izz>
-        </inertia>
+        <inertia><ixx>0.00001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.00001</iyy><iyz>0</iyz><izz>0.00001</izz></inertia>
       </inertial>
       <collision name='collision'>
-        <geometry>
-          <sphere>
-            <radius>0.005000</radius>
-          </sphere>
-        </geometry>
-        <surface>
-          <contact>
-            <ode>
-              <soft_cfm>0</soft_cfm>
-              <soft_erp>0.2</soft_erp>
-              <kp>1e+5</kp>
-              <kd>1</kd>
-              <max_vel>0.01</max_vel>
-              <min_depth>0.001</min_depth>
-            </ode>
-          </contact>
-        </surface>
+        <geometry><sphere><radius>0.005000</radius></sphere></geometry>
+        <surface><contact><ode><soft_cfm>0</soft_cfm><soft_erp>0.2</soft_erp><kp>1e+5</kp><kd>1</kd><max_vel>0.01</max_vel><min_depth>0.001</min_depth></ode></contact></surface>
       </collision>
     </link>
 
@@ -323,200 +397,251 @@
       <pose>-0.177 0.064 -0.004 -1.57 0 0</pose>
       <inertial>
         <mass>0.001</mass>
-        <inertia>
-          <ixx>0.00001</ixx>
-          <ixy>0.000</ixy>
-          <ixz>0.000</ixz>
-          <iyy>0.00001</iyy>
-          <iyz>0.000</iyz>
-          <izz>0.00001</izz>
-        </inertia>
+        <inertia><ixx>0.00001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.00001</iyy><iyz>0</iyz><izz>0.00001</izz></inertia>
       </inertial>
       <collision name='collision'>
-        <geometry>
-          <sphere>
-            <radius>0.005000</radius>
-          </sphere>
-        </geometry>
-        <surface>
-          <contact>
-            <ode>
-              <soft_cfm>0</soft_cfm>
-              <soft_erp>0.2</soft_erp>
-              <kp>1e+5</kp>
-              <kd>1</kd>
-              <max_vel>0.01</max_vel>
-              <min_depth>0.001</min_depth>
-            </ode>
-          </contact>
-        </surface>
+        <geometry><sphere><radius>0.005000</radius></sphere></geometry>
+        <surface><contact><ode><soft_cfm>0</soft_cfm><soft_erp>0.2</soft_erp><kp>1e+5</kp><kd>1</kd><max_vel>0.01</max_vel><min_depth>0.001</min_depth></ode></contact></surface>
       </collision>
     </link>
 
     <link name="camera_link"/>
-
     <link name="camera_rgb_frame">
       <inertial>
-        <pose>0.069 -0.047 0.107 0 0 0</pose>
-        <inertia>
-          <ixx>0.001</ixx><ixy>0.0</ixy><ixz>0.0</ixz>
-          <iyy>0.001</iyy><iyz>0.0</iyz><izz>0.001</izz>
-        </inertia>
-        <mass>0.01</mass>
+        <pose>0.015 0.0 0.426 0 0 0</pose>
+        <mass>0.005</mass>
+        <inertia><ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz></inertia>
       </inertial>
     </link>
 
-    <!-- [2축 180도 목 팬/틸트 서보 + 응시 카메라 헤드] LiDAR 평면(z=0.121) 위 z=0.21에 장착 -->
+    <!-- ==================== 2-AXIS NECK (PAN +/-90 deg, TILT -35..+30 deg) + HEAD ==================== -->
     <link name="neck_pan_link">
-      <pose>0.03 0.0 0.21 0 0 0</pose>
+      <!-- Exact CAD pan output horn top: x=-30.1mm, z_world=348.1mm (z_base=0.3381m) -->
+      <pose>-0.0301 0.0 0.3381 0 0 0</pose>
       <inertial>
-        <inertia>
-          <ixx>0.0001</ixx><ixy>0.0</ixy><ixz>0.0</ixz>
-          <iyy>0.0001</iyy><iyz>0.0</iyz><izz>0.0001</izz>
-        </inertia>
-        <mass>0.015</mass>
+        <pose>-0.010 0.0 0.016 0 0 0</pose>
+        <mass>0.095</mass>
+        <inertia><ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz></inertia>
       </inertial>
-      <visual name="neck_pedestal_v">
-        <pose>0.0 0.0 -0.025 0 0 0</pose>
-        <geometry><cylinder><radius>0.018</radius><length>0.045</length></cylinder></geometry>
-        <material><ambient>0.22 0.25 0.30 1</ambient><diffuse>0.22 0.25 0.30 1</diffuse></material>
+      <!-- 04_neck_tilt_bracket -->
+      <visual name="neck_tilt_bracket_04_v">
+        <pose>-0.014 0.0 0.015 0 0 0</pose>
+        <geometry><box><size>0.048 0.036 0.030</size></box></geometry>
+        <material><ambient>0.82 0.76 0.56 1</ambient><diffuse>0.88 0.82 0.62 1</diffuse></material>
+      </visual>
+      <!-- Neck Tilt STS3215 Servo -->
+      <visual name="neck_tilt_servo_v">
+        <pose>-0.0125 0.0 0.0177 0 0 0</pose>
+        <geometry><box><size>0.0454 0.0374 0.0248</size></box></geometry>
+        <material><ambient>0.14 0.14 0.16 1</ambient><diffuse>0.18 0.18 0.20 1</diffuse></material>
       </visual>
     </link>
 
     <link name="gaze_head_link">
-      <pose>0.03 0.0 0.21 0 0 0</pose>
+      <!-- Exact CAD tilt axis: x=-30.1mm, z_world=365.8mm (z_base=0.3558m). Top reaches z_world=453.6mm (454mm)! -->
+      <pose>-0.0301 0.0 0.3558 0 0 0</pose>
       <inertial>
-        <inertia>
-          <ixx>0.0005</ixx><ixy>0.0</ixy><ixz>0.0</ixz>
-          <iyy>0.0005</iyy><iyz>0.0</iyz><izz>0.0005</izz>
-        </inertia>
-        <mass>0.04</mass>
+        <!-- 06_head_frame (80g) + ESP32-S3 4.3" (70g) + D435 (72g) + 12_head_sheet (25g) -->
+        <pose>0.020 0.0 0.032 0 0 0</pose>
+        <mass>0.247</mass>
+        <inertia><ixx>0.0006</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0005</iyy><iyz>0</iyz><izz>0.0006</izz></inertia>
       </inertial>
-      <!-- 카메라 본체 -->
-      <visual name="cam_body_v">
-        <geometry><box><size>0.08 0.115 0.068</size></box></geometry>
-        <material><ambient>0.14 0.16 0.22 1</ambient><diffuse>0.14 0.16 0.22 1</diffuse></material>
+
+      <!-- 06_head_frame front face plate (122 x 111mm) -->
+      <visual name="head_frame_front_v">
+        <pose>0.0425 0.0 0.0324 0 0 0</pose>
+        <geometry><box><size>0.003 0.122 0.1108</size></box></geometry>
+        <material><ambient>0.84 0.78 0.58 1</ambient><diffuse>0.90 0.84 0.64 1</diffuse></material>
       </visual>
-      <!-- 정면 카메라 렌즈 경통 (+X 응시 방향) -->
-      <visual name="cam_lens_barrel_v">
-        <pose>0.048 0.0 -0.004 0 1.5708 0</pose>
-        <geometry><cylinder><radius>0.024</radius><length>0.036</length></cylinder></geometry>
-        <material><ambient>0.25 0.28 0.34 1</ambient><diffuse>0.25 0.28 0.34 1</diffuse></material>
+      <!-- 12_head_sheet translucent rear housing -->
+      <visual name="head_sheet_back_v">
+        <pose>0.012 0.0 0.0324 0 0 0</pose>
+        <geometry><box><size>0.058 0.120 0.106</size></box></geometry>
+        <material><ambient>0.94 0.96 0.98 0.42</ambient><diffuse>0.96 0.98 1.0 0.42</diffuse></material>
       </visual>
-      <visual name="cam_lens_glass_v">
-        <pose>0.067 0.0 -0.004 0 1.5708 0</pose>
-        <geometry><cylinder><radius>0.018</radius><length>0.006</length></cylinder></geometry>
-        <material><ambient>0.10 0.85 1.0 1</ambient><diffuse>0.10 0.85 1.0 1</diffuse><emissive>0.15 0.75 0.95 1</emissive></material>
+
+      <!-- Waveshare ESP32-S3-Touch-LCD-4.3 (106.1 x 67.8 x 8.8mm, center x=36.6mm, z=+15.9mm) -->
+      <visual name="esp32_lcd_body_v">
+        <pose>0.0366 0.0 0.0159 0 0 0</pose>
+        <geometry><box><size>0.0088 0.1061 0.0678</size></box></geometry>
+        <material><ambient>0.05 0.08 0.15 1</ambient><diffuse>0.07 0.11 0.20 1</diffuse></material>
       </visual>
-      <!-- 양쪽 눈 표현 (손으로 가릴 대상) -->
+      <visual name="esp32_lcd_glass_v">
+        <pose>0.0442 0.0 0.0159 0 0 0</pose>
+        <geometry><box><size>0.002 0.0955 0.0544</size></box></geometry>
+        <material><ambient>0.03 0.06 0.12 1</ambient><diffuse>0.04 0.08 0.16 1</diffuse></material>
+      </visual>
+      <!-- Expressive Mobi eyes rendered on the 4.3" IPS display -->
       <visual name="eye_l_v">
-        <pose>0.042 0.032 0.018 0 0 0</pose>
-        <geometry><sphere><radius>0.011</radius></sphere></geometry>
-        <material><ambient>0.95 0.98 1.0 1</ambient><diffuse>0.95 0.98 1.0 1</diffuse><emissive>0.55 0.85 1.0 1</emissive></material>
+        <pose>0.0456 0.024 0.018 0 0 0</pose>
+        <geometry><box><size>0.002 0.016 0.022</size></box></geometry>
+        <material><ambient>0.18 0.90 1.0 1</ambient><diffuse>0.22 0.92 1.0 1</diffuse><emissive>0.25 0.85 1.0 1</emissive></material>
       </visual>
       <visual name="eye_r_v">
-        <pose>0.042 -0.032 0.018 0 0 0</pose>
-        <geometry><sphere><radius>0.011</radius></sphere></geometry>
-        <material><ambient>0.95 0.98 1.0 1</ambient><diffuse>0.95 0.98 1.0 1</diffuse><emissive>0.55 0.85 1.0 1</emissive></material>
+        <pose>0.0456 -0.024 0.018 0 0 0</pose>
+        <geometry><box><size>0.002 0.016 0.022</size></box></geometry>
+        <material><ambient>0.18 0.90 1.0 1</ambient><diffuse>0.22 0.92 1.0 1</diffuse><emissive>0.25 0.85 1.0 1</emissive></material>
       </visual>
-      <!-- 응시 방향 표시 포인터 (카메라 상단 z=+0.046에 배치하여 정면 카메라 시야 가림 0%) -->
+
+      <!-- Intel RealSense D435 mounted ABOVE screen (90 x 25 x 25mm, center x=+27.5mm, z=+70.3mm -> z_world=436.1mm) -->
+      <visual name="realsense_d435_body_v">
+        <pose>0.0275 0.0 0.0703 0 0 0</pose>
+        <geometry><box><size>0.025 0.090 0.025</size></box></geometry>
+        <material><ambient>0.74 0.76 0.80 1</ambient><diffuse>0.80 0.82 0.86 1</diffuse></material>
+      </visual>
+      <visual name="realsense_d435_visor_v">
+        <pose>0.0442 0.0 0.0703 0 0 0</pose>
+        <geometry><box><size>0.003 0.084 0.018</size></box></geometry>
+        <material><ambient>0.06 0.07 0.09 1</ambient><diffuse>0.08 0.09 0.11 1</diffuse></material>
+      </visual>
+      <visual name="realsense_d435_rgb_lens_v">
+        <pose>0.0462 0.022 0.0703 0 1.5708 0</pose>
+        <geometry><cylinder><radius>0.0055</radius><length>0.002</length></cylinder></geometry>
+        <material><ambient>0.10 0.82 1.0 1</ambient><diffuse>0.10 0.85 1.0 1</diffuse><emissive>0.12 0.70 0.95 1</emissive></material>
+      </visual>
+
+      <!-- Subtle top gaze indicator (z_local=+0.094 -> above D435, zero optical occlusion) -->
       <visual name="gaze_pointer_v">
-        <pose>0.075 0.0 0.044 0 0 0</pose>
-        <geometry><box><size>0.11 0.012 0.010</size></box></geometry>
+        <pose>0.064 0.0 0.094 0 0 0</pose>
+        <geometry><box><size>0.080 0.010 0.008</size></box></geometry>
         <material><ambient>0.10 0.90 1.0 0.85</ambient><diffuse>0.10 0.90 1.0 0.85</diffuse><emissive>0.15 0.85 1.0 1</emissive></material>
       </visual>
-      <visual name="gaze_tip_v">
-        <pose>0.135 0.0 0.044 0 0 0.7854</pose>
-        <geometry><box><size>0.022 0.022 0.012</size></box></geometry>
-        <material><ambient>0.20 1.0 0.95 0.9</ambient><diffuse>0.20 1.0 0.95 0.9</diffuse><emissive>0.25 0.95 0.90 1</emissive></material>
-      </visual>
-      <!-- 실제 정면 카메라 센서 (렌즈 맨 앞 x=0.074, 4:3 광각 + 약간 하향 0.06 rad -> 바닥 낙상자/기립자 모두 중앙 시야 확보!) -->
+
+      <!-- RealSense D435 RGB Optical Sensor (level mount at z_world=436.1mm, HFOV 69.4 deg = 1.21 rad) -->
       <sensor name="camera" type="camera">
         <always_on>true</always_on>
         <visualize>false</visualize>
-        <pose>0.074 0.0 -0.002 0 0.06 0</pose>
+        <pose>0.048 0.0 0.0703 0 0 0</pose>
         <update_rate>15</update_rate>
         <topic>/camera/image_raw</topic>
-        <camera name="mobi_front_cam">
+        <camera name="realsense_d435_rgb">
           <camera_info_topic>/camera/camera_info</camera_info_topic>
-          <horizontal_fov>1.22</horizontal_fov>
+          <horizontal_fov>1.211</horizontal_fov>
           <image>
             <width>640</width>
             <height>480</height>
             <format>R8G8B8</format>
           </image>
           <clip>
-            <near>0.012</near>
+            <near>0.02</near>
             <far>40</far>
+          </clip>
+        </camera>
+      </sensor>
+
+      <!-- RealSense D435 Stereo Depth Sensor (87x58 deg FOV, min depth 0.28m per datasheet) -->
+      <sensor name="d435_depth" type="depth_camera">
+        <always_on>true</always_on>
+        <visualize>false</visualize>
+        <pose>0.048 0.0 0.0703 0 0 0</pose>
+        <update_rate>10</update_rate>
+        <topic>/camera/depth_image</topic>
+        <camera name="realsense_d435_depth">
+          <horizontal_fov>1.518</horizontal_fov>
+          <image>
+            <width>160</width>
+            <height>120</height>
+            <format>R_FLOAT32</format>
+          </image>
+          <clip>
+            <near>0.28</near>
+            <far>6.0</far>
           </clip>
         </camera>
       </sensor>
     </link>
 
-    <!-- [눈 가리는 왼손/오른손] 평소 양옆으로 접혀 카메라 시야 밖, 공포 시 앞쪽으로 접혀 카메라/눈을 가림 -->
-    <link name="hand_left_link">
-      <pose>0.056 0.082 0.21 0 0 0</pose>
+    <!-- ==================== 4-DOF PENGUIN ARMS (LEFT & RIGHT 2-DOF SHOULDERS + 07_arm) ==================== -->
+    <!-- Left Shoulder 1-axis (Pitch Y) -> 05b bracket + 2-axis STS3215 servo -->
+    <link name="left_shoulder_link">
+      <pose>-0.0588 0.0855 0.2614 0 0 0</pose>
       <inertial>
+        <pose>0.0 0.0 -0.008 0 0 0</pose>
+        <mass>0.095</mass>
         <inertia><ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz></inertia>
-        <mass>0.01</mass>
       </inertial>
-      <visual name="arm_l_v">
-        <pose>0.042 0.004 0.0 0 0 0</pose>
-        <geometry><box><size>0.084 0.016 0.056</size></box></geometry>
-        <material><ambient>0.96 0.92 0.84 1</ambient><diffuse>0.96 0.92 0.84 1</diffuse><emissive>0.22 0.20 0.16 1</emissive></material>
+      <visual name="left_shoulder_bracket_05b_v">
+        <pose>0.0 -0.012 0.0 0 0 0</pose>
+        <geometry><box><size>0.035 0.032 0.046</size></box></geometry>
+        <material><ambient>0.82 0.76 0.56 1</ambient><diffuse>0.88 0.82 0.62 1</diffuse></material>
       </visual>
-      <visual name="palm_l_v">
-        <pose>0.084 0.0 0.0 0 0 0</pose>
-        <geometry><box><size>0.024 0.022 0.068</size></box></geometry>
-        <material><ambient>0.98 0.72 0.66 1</ambient><diffuse>0.98 0.72 0.66 1</diffuse><emissive>0.30 0.18 0.16 1</emissive></material>
+      <visual name="left_shoulder_roll_servo_v">
+        <pose>0.0 0.0 -0.0075 0 0 0</pose>
+        <geometry><box><size>0.0318 0.0248 0.0454</size></box></geometry>
+        <material><ambient>0.14 0.14 0.16 1</ambient><diffuse>0.18 0.18 0.20 1</diffuse></material>
       </visual>
     </link>
 
-    <link name="hand_right_link">
-      <pose>0.056 -0.082 0.21 0 0 0</pose>
+    <!-- Left Penguin Arm (07_arm, length 110mm hanging down to z_world=141.4mm, 37.4mm above Waffle Pi deck) -->
+    <link name="left_arm_link">
+      <pose>-0.0588 0.0855 0.2414 0 0 0</pose>
       <inertial>
-        <inertia><ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz></inertia>
-        <mass>0.01</mass>
+        <pose>0.0 0.0 -0.055 0 0 0</pose>
+        <mass>0.030</mass>
+        <inertia><ixx>0.00004</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.00004</iyy><iyz>0</iyz><izz>0.00001</izz></inertia>
       </inertial>
-      <visual name="arm_r_v">
-        <pose>0.042 -0.004 0.0 0 0 0</pose>
-        <geometry><box><size>0.084 0.016 0.056</size></box></geometry>
-        <material><ambient>0.96 0.92 0.84 1</ambient><diffuse>0.96 0.92 0.84 1</diffuse><emissive>0.22 0.20 0.16 1</emissive></material>
+      <visual name="left_arm_paddle_v">
+        <pose>0.0 0.0 -0.055 0 0 0</pose>
+        <geometry><box><size>0.030 0.012 0.104</size></box></geometry>
+        <material><ambient>0.92 0.88 0.76 1</ambient><diffuse>0.96 0.92 0.80 1</diffuse></material>
       </visual>
-      <visual name="palm_r_v">
-        <pose>0.084 0.0 0.0 0 0 0</pose>
-        <geometry><box><size>0.024 0.022 0.068</size></box></geometry>
-        <material><ambient>0.98 0.72 0.66 1</ambient><diffuse>0.98 0.72 0.66 1</diffuse><emissive>0.30 0.18 0.16 1</emissive></material>
+      <visual name="left_arm_tip_v">
+        <pose>0.0 0.0 -0.106 0 0 0</pose>
+        <geometry><sphere><radius>0.013</radius></sphere></geometry>
+        <material><ambient>0.96 0.82 0.68 1</ambient><diffuse>0.98 0.86 0.72 1</diffuse></material>
       </visual>
     </link>
 
-    <!-- [떨림 표시 상단 귀/안테나] 평온 시 정지, 떨림 시 좌우로 빠르게 부르르 진동 -->
-    <link name="tremble_fin_link">
-      <pose>0.03 0.0 0.278 0 0 0</pose>
+    <!-- Right Shoulder 1-axis (Pitch Y) -> 05b bracket + 2-axis STS3215 servo -->
+    <link name="right_shoulder_link">
+      <pose>-0.0588 -0.0855 0.2614 0 0 0</pose>
       <inertial>
+        <pose>0.0 0.0 -0.008 0 0 0</pose>
+        <mass>0.095</mass>
         <inertia><ixx>0.0001</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.0001</iyy><iyz>0</iyz><izz>0.0001</izz></inertia>
-        <mass>0.01</mass>
       </inertial>
-      <visual name="fin_bar_v">
-        <geometry><box><size>0.024 0.13 0.016</size></box></geometry>
-        <material><ambient>1.0 0.78 0.12 1</ambient><diffuse>1.0 0.78 0.12 1</diffuse><emissive>0.65 0.45 0.05 1</emissive></material>
+      <visual name="right_shoulder_bracket_05b_v">
+        <pose>0.0 0.012 0.0 0 0 0</pose>
+        <geometry><box><size>0.035 0.032 0.046</size></box></geometry>
+        <material><ambient>0.82 0.76 0.56 1</ambient><diffuse>0.88 0.82 0.62 1</diffuse></material>
       </visual>
-      <visual name="fin_l_v">
-        <pose>0.0 0.068 0.024 0 0 0</pose>
-        <geometry><sphere><radius>0.022</radius></sphere></geometry>
-        <material><ambient>1.0 0.55 0.10 1</ambient><diffuse>1.0 0.55 0.10 1</diffuse><emissive>0.85 0.35 0.05 1</emissive></material>
-      </visual>
-      <visual name="fin_r_v">
-        <pose>0.0 -0.068 0.024 0 0 0</pose>
-        <geometry><sphere><radius>0.022</radius></sphere></geometry>
-        <material><ambient>1.0 0.55 0.10 1</ambient><diffuse>1.0 0.55 0.10 1</diffuse><emissive>0.85 0.35 0.05 1</emissive></material>
+      <visual name="right_shoulder_roll_servo_v">
+        <pose>0.0 0.0 -0.0075 0 0 0</pose>
+        <geometry><box><size>0.0318 0.0248 0.0454</size></box></geometry>
+        <material><ambient>0.14 0.14 0.16 1</ambient><diffuse>0.18 0.18 0.20 1</diffuse></material>
       </visual>
     </link>
 
+    <!-- Right Penguin Arm (07_arm, length 110mm) -->
+    <link name="right_arm_link">
+      <pose>-0.0588 -0.0855 0.2414 0 0 0</pose>
+      <inertial>
+        <pose>0.0 0.0 -0.055 0 0 0</pose>
+        <mass>0.030</mass>
+        <inertia><ixx>0.00004</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.00004</iyy><iyz>0</iyz><izz>0.00001</izz></inertia>
+      </inertial>
+      <visual name="right_arm_paddle_v">
+        <pose>0.0 0.0 -0.055 0 0 0</pose>
+        <geometry><box><size>0.030 0.012 0.104</size></box></geometry>
+        <material><ambient>0.92 0.88 0.76 1</ambient><diffuse>0.96 0.92 0.80 1</diffuse></material>
+      </visual>
+      <visual name="right_arm_tip_v">
+        <pose>0.0 0.0 -0.106 0 0 0</pose>
+        <geometry><sphere><radius>0.013</radius></sphere></geometry>
+        <material><ambient>0.96 0.82 0.68 1</ambient><diffuse>0.98 0.86 0.72 1</diffuse></material>
+      </visual>
+    </link>
+
+    <!-- ==================== JOINTS ==================== -->
     <joint name="base_joint" type="fixed">
       <parent>base_footprint</parent>
       <child>base_link</child>
       <pose>0.0 0.0 0.010 0 0 0</pose>
+    </joint>
+
+    <joint name="torso_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>mobi_torso_link</child>
     </joint>
 
     <joint name="wheel_left_joint" type="revolute">
@@ -525,9 +650,7 @@
       <pose>0.0 0.144 0.023 -1.57 0 0</pose>
       <axis>
         <xyz>0 0 1</xyz>
-        <limit>
-          <effort>20</effort>
-        </limit>
+        <limit><effort>25</effort></limit>
       </axis>
     </joint>
 
@@ -537,9 +660,7 @@
       <pose>0.0 -0.144 0.023 -1.57 0 0</pose>
       <axis>
         <xyz>0 0 1</xyz>
-        <limit>
-          <effort>20</effort>
-        </limit>
+        <limit><effort>25</effort></limit>
       </axis>
     </joint>
 
@@ -556,113 +677,108 @@
     <joint name="imu_joint" type="fixed">
       <parent>base_link</parent>
       <child>imu_link</child>
-      <pose>-0.032 0 0.068 0 0 0</pose>
-      <axis>
-        <xyz>0 0 1</xyz>
-      </axis>
+      <pose>-0.106 0 0.258 0 0 0</pose>
     </joint>
 
     <joint name="lidar_joint" type="fixed">
       <parent>base_link</parent>
       <child>base_scan</child>
-      <pose>-0.064 0 0.121 0 0 0</pose>
-      <axis>
-        <xyz>0 0 1</xyz>
-      </axis>
+      <pose>-0.064 0 0.122 0 0 0</pose>
     </joint>
 
     <joint name="camera_joint" type="fixed">
-      <parent>base_link</parent>
+      <parent>gaze_head_link</parent>
       <child>camera_link</child>
-      <pose>0.064 -0.065 0.094 0 0 0</pose>
-      <axis>
-        <xyz>0 0 1</xyz>
-      </axis>
+      <pose>0.048 0.0 0.0703 0 0 0</pose>
     </joint>
 
     <joint name="camera_rgb_joint" type="fixed">
       <parent>camera_link</parent>
       <child>camera_rgb_frame</child>
-      <pose>0.005 0.018 0.013 0 0 0</pose>
-      <axis>
-        <xyz>0 0 1</xyz>
-      </axis>
+      <pose>0.0 0.0 0.0 0 0 0</pose>
     </joint>
 
-    <!-- 관절: 2축 180도 목(Yaw ±90°, Pitch ±90°) + 양손 눈가림 + 떨림 안테나 -->
+    <!-- STS3215 Servo ID 1: Neck Pan (Yaw, +/-90 deg cable-safe) -->
     <joint name="neck_yaw_joint" type="revolute">
       <parent>base_link</parent>
       <child>neck_pan_link</child>
       <axis>
         <xyz>0 0 1</xyz>
-        <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.5</effort><velocity>5.0</velocity></limit>
-        <dynamics><damping>0.12</damping></dynamics>
+        <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
+        <dynamics><damping>0.18</damping></dynamics>
       </axis>
     </joint>
 
-    <!-- Pitch 축을 (0, -1, 0)으로 정의: +pitch = 위쪽(사람 얼굴 쳐다보기), -pitch = 아래쪽(바닥/낙상자 주시) -->
+    <!-- STS3215 Servo ID 2: Neck Tilt (Pitch, +up +30 deg / -down -35 deg CAD clearance!) -->
     <joint name="neck_pitch_joint" type="revolute">
       <parent>neck_pan_link</parent>
       <child>gaze_head_link</child>
       <axis>
         <xyz>0 -1 0</xyz>
-        <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.5</effort><velocity>5.0</velocity></limit>
-        <dynamics><damping>0.12</damping></dynamics>
+        <limit><lower>-0.6109</lower><upper>0.5236</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
+        <dynamics><damping>0.22</damping></dynamics>
       </axis>
     </joint>
 
-    <joint name="cover_left_joint" type="revolute">
-      <parent>gaze_head_link</parent>
-      <child>hand_left_link</child>
+    <!-- STS3215 Servo ID 3: Left Shoulder 1-axis Pitch (+forward/up, -backward) -->
+    <joint name="left_shoulder_pitch_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>left_shoulder_link</child>
       <axis>
-        <xyz>0 0 1</xyz>
-        <limit><lower>-1.50</lower><upper>0.25</upper><effort>1.5</effort><velocity>6.0</velocity></limit>
-        <dynamics><damping>0.08</damping></dynamics>
+        <xyz>0 -1 0</xyz>
+        <limit><lower>-1.0472</lower><upper>2.0944</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
+        <dynamics><damping>0.14</damping></dynamics>
       </axis>
     </joint>
 
-    <joint name="cover_right_joint" type="revolute">
-      <parent>gaze_head_link</parent>
-      <child>hand_right_link</child>
-      <axis>
-        <xyz>0 0 1</xyz>
-        <limit><lower>-0.25</lower><upper>1.50</upper><effort>1.5</effort><velocity>6.0</velocity></limit>
-        <dynamics><damping>0.08</damping></dynamics>
-      </axis>
-    </joint>
-
-    <joint name="tremble_joint" type="revolute">
-      <parent>gaze_head_link</parent>
-      <child>tremble_fin_link</child>
+    <!-- STS3215 Servo ID 4: Left Shoulder 2-axis Roll/Abduction (+outward 100 deg, -inward -8 deg CAD limit) -->
+    <joint name="left_shoulder_roll_joint" type="revolute">
+      <parent>left_shoulder_link</parent>
+      <child>left_arm_link</child>
       <axis>
         <xyz>1 0 0</xyz>
-        <limit><lower>-0.85</lower><upper>0.85</upper><effort>1.5</effort><velocity>14.0</velocity></limit>
-        <dynamics><damping>0.05</damping></dynamics>
+        <limit><lower>-0.1396</lower><upper>1.7453</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
+        <dynamics><damping>0.10</damping></dynamics>
       </axis>
     </joint>
 
-    <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
+    <!-- STS3215 Servo ID 5: Right Shoulder 1-axis Pitch (+forward/up, -backward) -->
+    <joint name="right_shoulder_pitch_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>right_shoulder_link</child>
+      <axis>
+        <xyz>0 -1 0</xyz>
+        <limit><lower>-1.0472</lower><upper>2.0944</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
+        <dynamics><damping>0.14</damping></dynamics>
+      </axis>
+    </joint>
 
-      <!-- wheels -->
+    <!-- STS3215 Servo ID 6: Right Shoulder 2-axis Roll/Abduction (+outward 100 deg, -inward -8 deg CAD limit) -->
+    <joint name="right_shoulder_roll_joint" type="revolute">
+      <parent>right_shoulder_link</parent>
+      <child>right_arm_link</child>
+      <axis>
+        <xyz>-1 0 0</xyz>
+        <limit><lower>-0.1396</lower><upper>1.7453</upper><effort>2.94</effort><velocity>4.7</velocity></limit>
+        <dynamics><damping>0.10</damping></dynamics>
+      </axis>
+    </joint>
+
+    <!-- ==================== PLUGINS (Anti-Tipping DiffDrive + 6-DOF STS3215 Controllers) ==================== -->
+    <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
       <left_joint>wheel_left_joint</left_joint>
       <right_joint>wheel_right_joint</right_joint>
-
-      <!-- kinematics -->
-      <wheel_separation>0.287</wheel_separation>
+      <wheel_separation>0.288</wheel_separation>
       <wheel_radius>0.033</wheel_radius>
-
-      <!-- limits -->
-      <max_linear_acceleration>1.0</max_linear_acceleration>
-
+      <!-- Anti-tipping deceleration cap for 454mm / 4.7kg high-CoG Mobi (Notion: < 2.5 m/s^2) -->
+      <max_linear_acceleration>0.55</max_linear_acceleration>
+      <max_angular_acceleration>1.80</max_angular_acceleration>
       <topic>cmd_vel</topic>
-
       <odom_topic>odom</odom_topic>
       <frame_id>odom</frame_id>
       <child_frame_id>base_footprint</child_frame_id>
       <odom_publisher_frequency>30</odom_publisher_frequency>
-
       <tf_topic>/tf</tf_topic>
-
     </plugin>
 
     <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher">
@@ -671,44 +787,58 @@
       <joint_name>wheel_right_joint</joint_name>
       <joint_name>neck_yaw_joint</joint_name>
       <joint_name>neck_pitch_joint</joint_name>
-      <joint_name>cover_left_joint</joint_name>
-      <joint_name>cover_right_joint</joint_name>
-      <joint_name>tremble_joint</joint_name>
+      <joint_name>left_shoulder_pitch_joint</joint_name>
+      <joint_name>left_shoulder_roll_joint</joint_name>
+      <joint_name>right_shoulder_pitch_joint</joint_name>
+      <joint_name>right_shoulder_roll_joint</joint_name>
     </plugin>
 
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>neck_yaw_joint</joint_name>
       <topic>/mobi/neck_yaw_cmd</topic>
-      <p_gain>6.0</p_gain>
-      <d_gain>0.4</d_gain>
+      <p_gain>8.0</p_gain>
+      <i_gain>0.1</i_gain>
+      <d_gain>0.6</d_gain>
     </plugin>
 
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>neck_pitch_joint</joint_name>
       <topic>/mobi/neck_pitch_cmd</topic>
-      <p_gain>6.0</p_gain>
-      <d_gain>0.4</d_gain>
-    </plugin>
-
-    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
-      <joint_name>cover_left_joint</joint_name>
-      <topic>/mobi/cover_left_cmd</topic>
-      <p_gain>8.0</p_gain>
-      <d_gain>0.5</d_gain>
-    </plugin>
-
-    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
-      <joint_name>cover_right_joint</joint_name>
-      <topic>/mobi/cover_right_cmd</topic>
-      <p_gain>8.0</p_gain>
-      <d_gain>0.5</d_gain>
-    </plugin>
-
-    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
-      <joint_name>tremble_joint</joint_name>
-      <topic>/mobi/tremble_cmd</topic>
       <p_gain>12.0</p_gain>
-      <d_gain>0.3</d_gain>
+      <i_gain>0.2</i_gain>
+      <d_gain>0.8</d_gain>
+    </plugin>
+
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>left_shoulder_pitch_joint</joint_name>
+      <topic>/mobi/left_shoulder_pitch_cmd</topic>
+      <p_gain>8.0</p_gain>
+      <i_gain>0.1</i_gain>
+      <d_gain>0.5</d_gain>
+    </plugin>
+
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>left_shoulder_roll_joint</joint_name>
+      <topic>/mobi/left_shoulder_roll_cmd</topic>
+      <p_gain>5.0</p_gain>
+      <i_gain>0.05</i_gain>
+      <d_gain>0.35</d_gain>
+    </plugin>
+
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>right_shoulder_pitch_joint</joint_name>
+      <topic>/mobi/right_shoulder_pitch_cmd</topic>
+      <p_gain>8.0</p_gain>
+      <i_gain>0.1</i_gain>
+      <d_gain>0.5</d_gain>
+    </plugin>
+
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>right_shoulder_roll_joint</joint_name>
+      <topic>/mobi/right_shoulder_roll_cmd</topic>
+      <p_gain>5.0</p_gain>
+      <i_gain>0.05</i_gain>
+      <d_gain>0.35</d_gain>
     </plugin>
 
   </model>

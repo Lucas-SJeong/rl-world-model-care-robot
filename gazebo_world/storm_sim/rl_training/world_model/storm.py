@@ -1,9 +1,28 @@
-"""STORM (Stochastic Transformer World Model) + Imagination Actor-Critic & ONNX Deploy Policy."""
+"""STORM v2 (DreamerV3-Stabilized Stochastic Transformer World Model) + ONNX Deploy Policy.
+
+Key upgrades tailored to the physical 6-DOF Mobi care robot (454mm / 4.7kg Waffle Pi + D435):
+  1. Two-Hot SymLog Distributional Critic & Reward Heads (41 bins in [-20, +20] symlog space):
+     scale-invariant bounded gradients across dense social/navigation shaping (+0.05) and sparse
+     fall/collision events (+15 / -10).
+  2. Slow EMA Target Critic (`target_critic_net`, tau=0.02) + Slow-Target Regularization:
+     prevents imagination value bootstrapping drift & overestimation.
+  3. DreamerV3 EMA Percentile Return Normalization (5th-95th percentile scale):
+     keeps actor advantages well-conditioned without hand-tuned reward scaling.
+  4. Salience-Weighted 52D State Reconstruction:
+     upweights person pose/face-conf, fall state, LiDAR/neck kinematics, intimacy & caution (2.5x)
+     to sharpen online WM identity inference, behind-wall tracking, and departure prediction.
+  5. High-CoG Action Smoothness (Jerk) Regularization:
+     discourages abrupt continuous velocity/neck jerk on the 454mm / 4.7kg tall Waffle Pi chassis.
+  6. Zero-Overhead ONNX / TensorRT FP16 Deployment (`StormDeployPolicy`):
+     strips decoder, reward head, and critic nets so Jetson Orin Nano 8GB stays ultra-fast.
+"""
 
 from __future__ import annotations
 
+import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -28,6 +47,48 @@ def symexp(x: torch.Tensor) -> torch.Tensor:
     return torch.sign(x) * torch.expm1(torch.abs(x))
 
 
+def twohot_encode(x: torch.Tensor, bins: torch.Tensor) -> torch.Tensor:
+    """Encode scalar tensor `x` (in symlog space) into a two-hot categorical target over `bins`."""
+    num_bins = bins.shape[0]
+    x_clamped = torch.clamp(x, bins[0], bins[-1])
+    # Uniformly spaced bins in [low, high]
+    low = bins[0]
+    step = (bins[-1] - bins[0]) / float(num_bins - 1)
+    pos = (x_clamped - low) / step
+    idx_lo = torch.floor(pos).long().clamp(0, num_bins - 2)
+    idx_hi = idx_lo + 1
+    w_hi = (pos - idx_lo.to(pos.dtype)).clamp(0.0, 1.0)
+    w_lo = 1.0 - w_hi
+
+    target = torch.zeros(*x.shape, num_bins, device=x.device, dtype=x.dtype)
+    target.scatter_add_(-1, idx_lo.unsqueeze(-1), w_lo.unsqueeze(-1))
+    target.scatter_add_(-1, idx_hi.unsqueeze(-1), w_hi.unsqueeze(-1))
+    return target
+
+
+def twohot_decode(logits: torch.Tensor, bins: torch.Tensor) -> torch.Tensor:
+    """Compute expected value (in symlog space) from categorical two-hot logits."""
+    probs = F.softmax(logits, dim=-1)
+    return torch.sum(probs * bins.to(dtype=probs.dtype), dim=-1)
+
+
+def twohot_ce_loss(logits: torch.Tensor, target_symlog: torch.Tensor, bins: torch.Tensor) -> torch.Tensor:
+    """DreamerV3 two-hot categorical cross-entropy loss."""
+    target_probs = twohot_encode(target_symlog, bins.to(dtype=target_symlog.dtype))
+    log_probs = F.log_softmax(logits, dim=-1)
+    return -(target_probs * log_probs).sum(dim=-1).mean()
+
+
+# High-salience channels in the 52D state vector for sharp WM identity, fall & kinematics prediction
+_SALIENCE_INDICES = (
+    0, 1, 2, 3, 4,        # person_detected, rel_dist, sin/cos(bearing), face_match_conf
+    8, 9, 10, 11,         # fall_prob, torso_angle, fall_hold, fall_confirmed
+    12, 13, 14, 15, 16, 17, 18, 19,  # lin/ang vel, LiDAR sectors, neck_yaw/pitch
+    29,                   # intimacy
+    43, 44, 45, 46, 47, 48,  # num_people, is_stranger, env_fam, wm_surprise, caution, person_fam
+)
+
+
 @dataclass
 class StormConfig:
     state_dim: int = STATE_DIM
@@ -45,6 +106,16 @@ class StormConfig:
     lr_actor_critic: float = 3.0e-5
     gamma: float = 0.99
     gae_lambda: float = 0.95
+    # STORM v2 / DreamerV3 stabilization hyperparameters
+    num_twohot_bins: int = 41
+    twohot_low: float = -20.0
+    twohot_high: float = 20.0
+    target_critic_tau: float = 0.02
+    slow_critic_reg: float = 1.0
+    return_ema_decay: float = 0.99
+    action_smooth_weight: float = 0.015
+    entropy_weight: float = 3.0e-3
+    salience_recon_boost: float = 2.5
 
     @property
     def stoch_flat_dim(self) -> int:
@@ -53,6 +124,11 @@ class StormConfig:
     @property
     def feat_dim(self) -> int:
         return self.d_model + self.stoch_flat_dim
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "StormConfig":
+        valid = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in raw.items() if k in valid})
 
 
 class DepthGridEncoder(nn.Module):
@@ -141,7 +217,7 @@ class CausalTransformerBlock(nn.Module):
 
 
 class StormWorldModel(nn.Module):
-    """Causal Transformer World Model with discrete categorical latents."""
+    """Causal Transformer World Model with discrete categorical latents & two-hot symlog rewards."""
 
     def __init__(self, cfg: StormConfig) -> None:
         super().__init__()
@@ -183,10 +259,12 @@ class StormWorldModel(nn.Module):
             nn.SiLU(),
             nn.Linear(cfg.d_model, cfg.stoch_flat_dim),
         )
+        # Two-hot symlog distributional reward head (41 bins in [-20, +20])
         self.reward_head = nn.Sequential(
             nn.Linear(trans_in, cfg.d_model),
+            nn.LayerNorm(cfg.d_model),
             nn.SiLU(),
-            nn.Linear(cfg.d_model, 1),
+            nn.Linear(cfg.d_model, cfg.num_twohot_bins),
         )
         self.continue_head = nn.Sequential(
             nn.Linear(trans_in, cfg.d_model),
@@ -199,6 +277,17 @@ class StormWorldModel(nn.Module):
             nn.SiLU(),
             nn.Linear(cfg.d_model, cfg.state_dim),
         )
+
+        bins = torch.linspace(cfg.twohot_low, cfg.twohot_high, cfg.num_twohot_bins)
+        self.register_buffer("twohot_bins", bins, persistent=False)
+
+        # Salience weights prioritizing person pose, fall, LiDAR/neck kinematics, intimacy & caution
+        w = torch.ones(cfg.state_dim, dtype=torch.float32)
+        for idx in _SALIENCE_INDICES:
+            if idx < cfg.state_dim:
+                w[idx] = float(cfg.salience_recon_boost)
+        w = w / w.mean()
+        self.register_buffer("state_recon_weights", w, persistent=False)
 
     def encode_posterior_logits(
         self, state: torch.Tensor, depth_grid: torch.Tensor | None = None
@@ -224,7 +313,6 @@ class StormWorldModel(nn.Module):
         if deterministic:
             max_vals = probs.max(dim=-1, keepdim=True).values
             one_hot = (probs >= max_vals).to(probs.dtype)
-            # Break exact ties cleanly by normalizing over max positions
             one_hot = one_hot / one_hot.sum(dim=-1, keepdim=True).clamp_min(1.0)
             return one_hot.flatten(-2), probs
         idx = torch.distributions.Categorical(probs=probs).sample()
@@ -245,9 +333,11 @@ class StormWorldModel(nn.Module):
     def predict_transition(
         self, h: torch.Tensor, z_flat: torch.Tensor, action: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (prior_logits, reward_symlog_expected, continue_logit)."""
         x = torch.cat([h, z_flat, action], dim=-1)
         prior_logits = self.prior_head(x).view(*x.shape[:-1], self.cfg.stoch_dims, self.cfg.stoch_classes)
-        reward_symlog = self.reward_head(x).squeeze(-1)
+        rew_logits = self.reward_head(x)
+        reward_symlog = twohot_decode(rew_logits, self.twohot_bins)
         continue_logit = self.continue_head(x).squeeze(-1)
         return prior_logits, reward_symlog, continue_logit
 
@@ -284,7 +374,7 @@ class StormWorldModel(nn.Module):
         dones: torch.Tensor,
         depth_grids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute reconstruction, reward, continue, and KL-balanced dynamics losses."""
+        """Compute salience-weighted recon, two-hot reward, continue, and KL-balanced dynamics losses."""
         post_logits = self.encode_posterior_logits(states, depth_grids)  # (B, T, D, C)
         z_flat, post_probs = self.sample_stoch(post_logits, deterministic=False)
 
@@ -293,14 +383,21 @@ class StormWorldModel(nn.Module):
 
         feat = torch.cat([h, z_flat], dim=-1)
         pred_states = self.state_decoder(feat)
-        recon_loss = F.mse_loss(pred_states, states)
+        sq_err = (pred_states - states).pow(2)
+        recon_loss = (sq_err * self.state_recon_weights.to(dtype=sq_err.dtype)).mean()
 
-        prior_logits, pred_rew_sym, pred_cont_logit = self.predict_transition(h, z_flat, actions)
-        rew_loss = F.mse_loss(pred_rew_sym, symlog(rewards))
+        trans_in = torch.cat([h, z_flat, actions], dim=-1)
+        prior_logits = self.prior_head(trans_in).view(
+            *trans_in.shape[:-1], self.cfg.stoch_dims, self.cfg.stoch_classes
+        )
+        rew_logits = self.reward_head(trans_in)
+        pred_cont_logit = self.continue_head(trans_in).squeeze(-1)
+
+        rew_loss = twohot_ce_loss(rew_logits, symlog(rewards), self.twohot_bins)
         cont_targets = 1.0 - dones
         cont_loss = F.binary_cross_entropy_with_logits(pred_cont_logit, cont_targets)
 
-        # Dynamics + representation KL loss between transition prior_{t+1} and posterior_{t+1}
+        # Dynamics + representation KL loss between transition prior_{t+1} and posterior_{t+1} (free nats=1.0)
         prior_probs = 0.99 * F.softmax(prior_logits[:, :-1], dim=-1) + 0.01 / float(self.cfg.stoch_classes)
         post_probs_next = post_probs[:, 1:]
 
@@ -322,7 +419,13 @@ class StormWorldModel(nn.Module):
 
 
 class StormActorCritic(nn.Module):
-    """Hybrid Actor-Critic trained inside STORM imagination rollouts."""
+    """DreamerV3-stabilized Hybrid Actor-Critic trained inside STORM imagination rollouts.
+
+    Features:
+      - Two-Hot SymLog distributional critic (41 bins) + Slow EMA target critic
+      - EMA 5th-95th percentile return normalization for scale-invariant policy advantages
+      - Continuous action smoothness (jerk) regularization for high-CoG Mobi stability
+    """
 
     def __init__(self, cfg: StormConfig) -> None:
         super().__init__()
@@ -343,9 +446,45 @@ class StormActorCritic(nn.Module):
             nn.LayerNorm(cfg.d_model),
             nn.SiLU(),
             nn.Linear(cfg.d_model, cfg.d_model),
+            nn.LayerNorm(cfg.d_model),
             nn.SiLU(),
-            nn.Linear(cfg.d_model, 1),
+            nn.Linear(cfg.d_model, cfg.num_twohot_bins),
         )
+        # Slow EMA target critic (never directly backpropped; synced via update_target_critic)
+        self.target_critic_net = copy.deepcopy(self.critic_net)
+        for p in self.target_critic_net.parameters():
+            p.requires_grad_(False)
+
+        bins = torch.linspace(cfg.twohot_low, cfg.twohot_high, cfg.num_twohot_bins)
+        self.register_buffer("twohot_bins", bins, persistent=False)
+        # DreamerV3 EMA 5th & 95th percentile return statistics
+        self.register_buffer("ret_ema_low", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("ret_ema_high", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("ret_ema_initialized", torch.tensor(0.0, dtype=torch.float32))
+
+    @torch.no_grad()
+    def update_target_critic(self, tau: float | None = None) -> None:
+        """Polyak / EMA update of slow target critic parameters."""
+        alpha = float(self.cfg.target_critic_tau if tau is None else tau)
+        for p_tgt, p_src in zip(self.target_critic_net.parameters(), self.critic_net.parameters()):
+            p_tgt.data.mul_(1.0 - alpha).add_(p_src.data, alpha=alpha)
+
+    @torch.no_grad()
+    def _update_return_scale(self, returns: torch.Tensor) -> float:
+        flat = returns.detach().float().reshape(-1)
+        if flat.numel() < 2:
+            return 1.0
+        q_lo = torch.quantile(flat, 0.05)
+        q_hi = torch.quantile(flat, 0.95)
+        if float(self.ret_ema_initialized.item()) < 0.5:
+            self.ret_ema_low.copy_(q_lo)
+            self.ret_ema_high.copy_(q_hi)
+            self.ret_ema_initialized.fill_(1.0)
+        else:
+            d = float(self.cfg.return_ema_decay)
+            self.ret_ema_low.mul_(d).add_(q_lo, alpha=1.0 - d)
+            self.ret_ema_high.mul_(d).add_(q_hi, alpha=1.0 - d)
+        return float(max(1.0, (self.ret_ema_high - self.ret_ema_low).item()))
 
     def forward_actor(self, feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.actor_net(feat)
@@ -354,18 +493,25 @@ class StormActorCritic(nn.Module):
         cont_std = torch.exp(torch.clamp(self.cont_log_std, -3.0, 0.5)).expand_as(cont_mean)
         return intent_logits, cont_mean, cont_std
 
-    def forward_critic(self, feat: torch.Tensor) -> torch.Tensor:
-        return self.critic_net(feat).squeeze(-1)
+    def forward_critic_logits(self, feat: torch.Tensor, use_target: bool = False) -> torch.Tensor:
+        net = self.target_critic_net if use_target else self.critic_net
+        return net(feat)
+
+    def forward_critic(self, feat: torch.Tensor, use_target: bool = False) -> torch.Tensor:
+        """Return expected value in symlog space (scalar per batch/timestep)."""
+        logits = self.forward_critic_logits(feat, use_target=use_target)
+        return twohot_decode(logits, self.twohot_bins)
 
     def sample_action(
         self, feat: torch.Tensor, deterministic: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return (raw_action[B,9], log_prob[B], entropy[B])."""
+        """Return (raw_action[B,11], log_prob[B], entropy[B])."""
         intent_logits, cont_mean, cont_std = self.forward_actor(feat)
         intent_probs = F.softmax(intent_logits, dim=-1)
         if deterministic:
             max_vals = intent_probs.max(dim=-1, keepdim=True).values
             intent_one_hot = (intent_probs >= max_vals).to(intent_probs.dtype)
+            intent_one_hot = intent_one_hot / intent_one_hot.sum(dim=-1, keepdim=True).clamp_min(1.0)
             raw = torch.cat([intent_one_hot * 2.0 - 1.0, cont_mean], dim=-1)
             dummy = torch.zeros(feat.shape[0], device=feat.device, dtype=feat.dtype)
             return raw, dummy, dummy
@@ -390,9 +536,8 @@ class StormActorCritic(nn.Module):
         start_h: torch.Tensor,
         start_z: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-        """Roll out H steps in latent space and compute Actor & Critic losses."""
-        bsz, seq_len, d_model = start_tokens.shape
-        # Pick last timestep states as imagination start points
+        """Roll out H steps in latent space and compute DreamerV3-stabilized Actor & Critic losses."""
+        bsz, seq_len, _d_model = start_tokens.shape
         h = start_h[:, -1, :]
         z = start_z[:, -1, :]
         ctx_len = min(seq_len, self.cfg.context_len)
@@ -403,6 +548,7 @@ class StormActorCritic(nn.Module):
         cont_preds = []
         log_probs = []
         entropies = []
+        cont_means = []
 
         # Freeze World Model weights cleanly during Actor-Critic imagination so AC gradients never pollute WM
         wm_req_grad = [p.requires_grad for p in wm.parameters()]
@@ -411,6 +557,7 @@ class StormActorCritic(nn.Module):
         try:
             for _ in range(self.cfg.imagination_horizon):
                 feat = feats[-1]
+                _, c_mean, _ = self.forward_actor(feat.detach())
                 act, lp, ent = self.sample_action(feat.detach(), deterministic=False)
                 prior_logits, rew_sym, cont_logit = wm.predict_transition(h, z, act)
                 next_z, _ = wm.sample_stoch(prior_logits, deterministic=False)
@@ -429,37 +576,90 @@ class StormActorCritic(nn.Module):
                 cont_preds.append(torch.sigmoid(cont_logit))
                 log_probs.append(lp)
                 entropies.append(ent)
+                cont_means.append(c_mean)
         finally:
             for p, req in zip(wm.parameters(), wm_req_grad):
                 p.requires_grad_(req)
 
         feat_seq = torch.stack(feats, dim=1)  # (B, H+1, feat_dim)
-        values = symexp(self.forward_critic(feat_seq))  # (B, H+1)
+        # Bootstrap lambda-returns from slow EMA target critic for rock-solid value stability
+        with torch.no_grad():
+            target_val_sym = self.forward_critic(feat_seq, use_target=True)
+            target_values = symexp(target_val_sym)  # (B, H+1)
+            target_logits_slow = self.forward_critic_logits(feat_seq[:, :-1], use_target=True)
+            target_probs_slow = F.softmax(target_logits_slow, dim=-1)
+
         rews = torch.stack(rew_preds, dim=1)  # (B, H)
         conts = torch.stack(cont_preds, dim=1)  # (B, H)
         lp_seq = torch.stack(log_probs, dim=1)  # (B, H)
         ent_seq = torch.stack(entropies, dim=1)  # (B, H)
+        cmean_seq = torch.stack(cont_means, dim=1)  # (B, H, CONT_ACTION_DIM)
 
-        # Compute lambda-returns
+        # Compute lambda-returns with slow target values
         returns = torch.zeros_like(rews)
-        next_ret = values[:, -1].detach()
+        next_ret = target_values[:, -1]
         for t in reversed(range(self.cfg.imagination_horizon)):
-            bootstrap = (1.0 - self.cfg.gae_lambda) * values[:, t + 1].detach() + self.cfg.gae_lambda * next_ret
+            bootstrap = (1.0 - self.cfg.gae_lambda) * target_values[:, t + 1] + self.cfg.gae_lambda * next_ret
             next_ret = rews[:, t] + self.cfg.gamma * conts[:, t] * bootstrap
             returns[:, t] = next_ret
 
-        raw_adv = (returns - values[:, :-1]).detach()
-        adv_scale = raw_adv.std().clamp_min(1.0)
-        advantage = raw_adv / adv_scale
-        actor_loss = -(lp_seq * advantage + 2e-3 * ent_seq).mean()
-        critic_loss = F.mse_loss(self.forward_critic(feat_seq[:, :-1].detach()), symlog(returns.detach()))
+        # DreamerV3 EMA 5th-95th percentile return scaling
+        ret_scale = self._update_return_scale(returns)
+        raw_adv = (returns - target_values[:, :-1]).detach()
+        advantage = raw_adv / ret_scale
+
+        # High-CoG smoothness (jerk) penalty on consecutive continuous actor means
+        if cmean_seq.shape[1] >= 2 and self.cfg.action_smooth_weight > 0.0:
+            smooth_loss = (cmean_seq[:, 1:, :] - cmean_seq[:, :-1, :]).pow(2).mean()
+        else:
+            smooth_loss = torch.zeros((), device=feat_seq.device, dtype=feat_seq.dtype)
+
+        actor_loss = (
+            -(lp_seq * advantage + float(self.cfg.entropy_weight) * ent_seq).mean()
+            + float(self.cfg.action_smooth_weight) * smooth_loss
+        )
+
+        # Two-Hot SymLog distributional critic loss + DreamerV3 slow-target regularizer
+        pred_critic_logits = self.forward_critic_logits(feat_seq[:, :-1].detach(), use_target=False)
+        ce_ret = twohot_ce_loss(pred_critic_logits, symlog(returns.detach()), self.twohot_bins)
+        slow_reg = -(target_probs_slow * F.log_softmax(pred_critic_logits, dim=-1)).sum(dim=-1).mean()
+        critic_loss = ce_ret + float(self.cfg.slow_critic_reg) * slow_reg
 
         metrics = {
             "loss/actor": float(actor_loss.detach().item()),
             "loss/critic": float(critic_loss.detach().item()),
+            "loss/actor_smooth": float(smooth_loss.detach().item()),
             "imagination/mean_return": float(returns.mean().detach().item()),
+            "imagination/return_scale": float(ret_scale),
         }
         return actor_loss, critic_loss, metrics
+
+
+def load_storm_checkpoint(
+    wm: StormWorldModel,
+    ac: StormActorCritic,
+    ckpt: dict[str, Any],
+) -> tuple[int, int]:
+    """Load STORM v2 (strict) or legacy v1 (shape-filtered upgrade) checkpoint cleanly.
+
+    Returns (loaded_keys, skipped_keys). Syncs target_critic_net when missing from legacy checkpoints.
+    """
+    loaded, skipped = 0, 0
+    for module, key in ((wm, "wm_state_dict"), (ac, "ac_state_dict")):
+        src = ckpt.get(key, {})
+        dst = module.state_dict()
+        filtered = {}
+        for k, v in src.items():
+            if k in dst and tuple(v.shape) == tuple(dst[k].shape):
+                filtered[k] = v
+                loaded += 1
+            else:
+                skipped += 1
+        module.load_state_dict(filtered, strict=False)
+    # If legacy checkpoint lacked target_critic_net, initialize slow target directly from critic_net
+    if not any(k.startswith("target_critic_net.") for k in ckpt.get("ac_state_dict", {})):
+        ac.update_target_critic(tau=1.0)
+    return loaded, skipped
 
 
 class StormDeployPolicy(nn.Module):

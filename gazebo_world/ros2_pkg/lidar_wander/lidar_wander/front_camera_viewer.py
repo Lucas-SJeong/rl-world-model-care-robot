@@ -45,6 +45,18 @@ PATROL_KO: dict[str, str] = {
     "search_unknown": "주인 수색",
 }
 
+GESTURE_KO: dict[str, str] = {
+    "none": "대기",
+    "nod": "끄덕임",
+    "shake": "도리도리",
+    "wave": "손흔듦",
+    "flap": "날갯짓",
+    "droop": "축처짐",
+    "flinch": "움찔",
+    "cover_eyes": "팔가림",
+    "tremble": "떨림",
+}
+
 PHASE_KO: dict[str, str] = {
     "companion": "주인동행",
     "explore": "자유탐험",
@@ -174,18 +186,19 @@ def render_hud_frame(
     draw.rounded_rectangle([(198, 10), (485, 43)], radius=8, fill=rel_col)
     draw.text((208, 17), rel_txt, fill=(255, 255, 255, 255), font=f_md)
 
-    # Top-right 2-axis 180-deg neck gaze (Yaw & Pitch) indicator
+    # Top-right 6-DOF CAD status: Neck (Y: +/-90 deg, P: -35..+30 deg) + Penguin Arm gesture
     neck_deg = float(status.get("neck_yaw_deg", 0.0) or 0.0)
     pitch_deg = float(status.get("neck_pitch_deg", 0.0) or 0.0)
+    gest_ko = GESTURE_KO.get(str(status.get("robot_gesture", "none")), "대기")
     draw.rounded_rectangle([(492, 10), (width - 10, 43)], radius=8, fill=(28, 36, 52, 220))
-    draw.text((502, 17), f"목 Y:{neck_deg:+5.1f}° P:{pitch_deg:+5.1f}°", fill=(115, 235, 255, 255), font=f_md)
-    # Mini yaw gauge bar (+/- 90 deg full 180-deg servo range)
-    gx0, gx1, gy = 678, width - 20, 27
+    draw.text((500, 17), f"목 Y:{neck_deg:+4.0f}° P:{pitch_deg:+3.0f}° | 팔:{gest_ko}", fill=(115, 235, 255, 255), font=f_md)
+    # Mini yaw gauge bar (+/- 90 deg pan servo range)
+    gx0, gx1, gy = 700, width - 16, 27
     gmid = (gx0 + gx1) // 2
     draw.line([(gx0, gy), (gx1, gy)], fill=(120, 140, 165, 220), width=3)
     draw.line([(gmid, gy - 6), (gmid, gy + 6)], fill=(200, 215, 230, 220), width=2)
     marker_x = int(np.clip(gmid - (neck_deg / 90.0) * ((gx1 - gx0) // 2), gx0, gx1))
-    draw.ellipse([(marker_x - 5, gy - 5), (marker_x + 5, gy + 5)], fill=(45, 235, 255, 255))
+    draw.ellipse([(marker_x - 4, gy - 4), (marker_x + 4, gy + 4)], fill=(45, 235, 255, 255))
 
     # Center alerts: Camera-Confirmed Fall Emergency, Sound/WM Investigation, Cover Eyes, or Trembling
     cover_eyes = bool(status.get("cover_eyes", False)) or status.get("robot_gesture") == "cover_eyes"
@@ -203,7 +216,7 @@ def render_hud_frame(
         draw.text((width // 2 - 172, 71), "소리/WM 감지 — 카메라 확인 이동 중", fill=(255, 255, 255, 255), font=f_lg)
     elif cover_eyes:
         draw.rounded_rectangle([(width // 2 - 180, 64), (width // 2 + 180, 102)], radius=10, fill=(135, 45, 200, 220))
-        draw.text((width // 2 - 148, 73), "손으로 눈 가리는 중 (웅크림)", fill=(255, 255, 255, 255), font=f_lg)
+        draw.text((width // 2 - 148, 73), "펭귄팔로 몸·얼굴 감싸는 중 (웅크림)", fill=(255, 255, 255, 255), font=f_lg)
 
     if tremble >= 0.20:
         wave = "~~~" if int(now_sec * 8) % 2 == 0 else "≈≈≈"
@@ -233,7 +246,7 @@ def render_hud_frame(
         f"{phase_str}{pmode}(ε={eps:.2f}) | {vis} {dist_m:.2f}m | LiDAR {lidar_m:.2f}m"
     )
     draw.text((12, height - 54), line1, fill=(235, 242, 252, 255), font=f_md)
-    legend = "3D 명찰 범례:  [초록 원형]=가족(어르신)   [빨강 마름모]=낯선 외부인   [주황 마름모]=저친밀 방문자   [하늘 포인터]=카메라 시선"
+    legend = "Mobi 6-DOF(D435 z=436mm) | [초록 원]=가족  [빨강 마름모]=낯선 외부인  [주황 마름모]=방문자  [하늘]=D435 시선"
     draw.text((12, height - 26), legend, fill=(175, 205, 230, 245), font=f_sm)
 
     return PilImage.alpha_composite(rgba, overlay).convert("RGB")

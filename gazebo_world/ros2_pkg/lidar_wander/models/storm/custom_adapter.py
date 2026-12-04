@@ -59,6 +59,7 @@ from rl_training.world_model.storm import (  # noqa: E402
     StormActorCritic,
     StormConfig,
     StormWorldModel,
+    load_storm_checkpoint,
 )
 
 
@@ -145,11 +146,10 @@ class STORMInference:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
         if not isinstance(ckpt, dict) or "storm_config" not in ckpt or "wm_state_dict" not in ckpt:
             raise ValueError(f"{path} is not a care-robot STORM checkpoint")
-        self.storm_cfg = StormConfig(**ckpt["storm_config"])
+        self.storm_cfg = StormConfig.from_dict(ckpt["storm_config"])
         self.wm = StormWorldModel(self.storm_cfg).to(self.device).eval()
         self.ac = StormActorCritic(self.storm_cfg).to(self.device).eval()
-        self.wm.load_state_dict(ckpt["wm_state_dict"])
-        self.ac.load_state_dict(ckpt["ac_state_dict"])
+        load_storm_checkpoint(self.wm, self.ac, ckpt)
         self.loaded_step = int(ckpt.get("step", 0))
         self.ckpt_path = path
         self.ckpt_mtime = path.stat().st_mtime

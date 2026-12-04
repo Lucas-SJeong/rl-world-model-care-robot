@@ -22,6 +22,7 @@ from rl_training.common.people_tracker import (
 from rl_training.common.safety_shield import SafetyShield
 from rl_training.common.schema import (
     DEPTH_GRID_SIZE,
+    MOBI_D435_Z_M,
     STATE_DIM,
     TOTAL_ACTION_DIM,
     CameraPerceptionPacket,
@@ -643,14 +644,14 @@ class CareSimEnv(gym.Env):
             reward -= 1.5
         if (self._inplace_spin_ticks >= 4 or self._spin_accum_rad > 2.4) and cmd.motion_style != "cowering":
             reward -= 0.28 if self._spin_accum_rad > 4.0 else 0.18
-        if (not self.last_person_visible) and abs(self.neck_pitch) > 1.15 and cmd.motion_style != "cowering":
+        if (not self.last_person_visible) and (self.neck_pitch < -0.55 or self.neck_pitch > 0.48) and cmd.motion_style != "cowering":
             reward -= 0.08
         if self.last_person_visible and not self.elder_falling:
-            desired_fp = math.atan2(1.29, max(0.35, elder_dist))
-            face_pitch_err = abs(desired_fp - (self.neck_pitch - 0.06))
+            desired_fp = math.atan2(1.50 - MOBI_D435_Z_M, max(0.35, elder_dist))
+            face_pitch_err = abs(desired_fp - self.neck_pitch)
             if self.is_stranger_episode and face_pitch_err < 0.34 and bearing_err < 0.36:
                 reward += 0.14
-            if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.05 and abs(self.ang_vel) < 0.35:
+            if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.04 and abs(self.ang_vel) < 0.35:
                 reward += 0.06
         if self.elder_falling:
             if self.last_person_visible:

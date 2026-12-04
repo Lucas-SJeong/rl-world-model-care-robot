@@ -24,13 +24,13 @@ gazebo_world/
 │  │  ├─ unseen_studio.world                  # 12m×10m 미학습 일반화(OOD) 검증용 스튜디오/돌봄주택 SDF (중앙 사각 기둥 포함)
 │  │  └─ custom_home.world                    # 4개 공간 경량 가정집 SDF
 │  ├─ models/
-│  │  ├─ turtlebot3_waffle_care/model.sdf     # Waffle 중심 LiDAR, 시선 회전 헤드, 무가림 카메라, 눈가림 손, 떨림 표시기
+│  │  ├─ turtlebot3_waffle_care/model.sdf     # 실물 Mobi CAD(454mm/4.7kg, 4층 와플플레이트, D435 RGB+Depth, 6-DOF STS3215 목+펭귄팔)
 │  │  ├─ prototypes/                          # 모듈형 외곽·문 벽체 프로토타입 SDF (outer_fence.sdf, door_wall.sdf)
 │  │  └─ storm/
 │  │     ├─ README.md                         # 외부 AI 개발자 월드모델 드롭인 안내
-│  │     └─ custom_adapter.py                 # care-robot STORM(52D + 64×64 Depth CNN) 자동 로드·핫리로드 어댑터
+│  │     └─ custom_adapter.py                 # care-robot STORM v2(52D + 64×64 Depth CNN) 자동 로드·핫리로드 어댑터
 │  ├─ config/
-│  │  ├─ waffle_bridge.yaml                   # Gazebo Harmonic <-> ROS 2 Jazzy 12개 토픽 브리지 설정
+│  │  ├─ waffle_bridge.yaml                   # Gazebo Harmonic <-> ROS 2 Jazzy 14개 토픽 브리지 설정 (6-DOF 서보 포함)
 │  │  └─ storm_config.yaml                    # STORM 플러그앤플레이 모델 경로·제어 모드·안전 쉴드 설정
 │  ├─ launch/
 │  │  ├─ plan_home.launch.py                  # plan_home.world + Waffle 스폰 + 브리지 + TF 프레임 정렬
@@ -56,7 +56,7 @@ gazebo_world/
       ├─ envs/
       │  ├─ care_sim_env.py                   # 고속 오프라인 RL 학습 환경 (카메라 주시·동행 시야 유지·WM 재포착 보상)
       │  └─ gazebo_care_env.py                # 3D Gazebo Harmonic 연동 Gymnasium 환경 (2배속, 비순간이동, 3단계 모드 게이트)
-      ├─ world_model/storm.py                 # STORM Causal Transformer 월드모델 + Imagination Actor-Critic
+      ├─ world_model/storm.py                 # STORM v2 월드모델 (Two-Hot SymLog 분포 크리틱/보상, Slow EMA 타깃, 5-95% 리턴 정규화, 저크 억제)
       ├─ algorithms/train_storm.py            # 시간 제한(--max-minutes) 고속 오프라인 학습 + ONNX 자동 내보내기
       ├─ export/export_onnx.py                # 정적 ONNX 추출 및 수치 오차 검증
       ├─ scripts/train_gazebo_demo.py         # 3D Gazebo 실시간 학습/평가(--eval-only) 드라이버
