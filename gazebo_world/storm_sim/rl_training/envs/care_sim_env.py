@@ -14,6 +14,7 @@ from rl_training.common.affective_model import (
     build_people_cues_from_summary,
 )
 from rl_training.common.elder_belief import ElderBeliefTracker
+from rl_training.common.organic_emotions import OrganicEmotionEngine
 from rl_training.common.people_tracker import (
     PerceivedPeopleTracker,
     PerceptionSummary,
@@ -182,6 +183,7 @@ class CareSimEnv(gym.Env):
         self.identity_mismatch_count: int = 0
         self._last_expressive_regime: str = "calm"
         self._last_expressive_style: int = 0
+        self.organic_emotions = OrganicEmotionEngine()
         self.head_down_comforted: bool = False
         self.stranger_rushed: bool = False
         self.novel_env_careful_steps: int = 0
@@ -360,6 +362,12 @@ class CareSimEnv(gym.Env):
         self.identity_mismatch_count = 0
         self._last_expressive_regime = "calm"
         self._last_expressive_style = 0
+        self.organic_emotions.reset(
+            init_happiness=0.20 if (is_novel_room or self.is_stranger_episode) else 0.55,
+            init_joy=0.25 if (is_novel_room or self.is_stranger_episode) else 0.42,
+            init_fear=0.45 if (is_novel_room or self.is_stranger_episode) else 0.05,
+            seed=int(self.np_random.integers(0, 2**31 - 1)),
+        )
 
         self.elder_fall_hold = 0.0
         self.fall_verified = False
@@ -1218,6 +1226,11 @@ class CareSimEnv(gym.Env):
         if expr_out is not None:
             self._last_expressive_regime = str(getattr(expr_out, "emotion_regime", "calm"))
             self._last_expressive_style = int(getattr(expr_out, "style_id", 0))
+
+    def get_organic_emotion_context(self) -> tuple[np.ndarray, int]:
+        """Return (continuous 9D intersecting emotion vector, command_stance_id) for TD-MPC2 expressive actor."""
+        snap = self.organic_emotions.last_snapshot
+        return snap.emotion_vector.copy(), int(snap.command_stance_id)
 
     def _compute_cover_point(self) -> tuple[float, float]:
         """Find a shelter spot strictly in the OPPOSITE direction away from the threat/sound source."""

@@ -504,6 +504,35 @@ class SafetyShield:
         greet_reason = self._infer_greet_reason(agg, stm32.body_touch or esp32.head_touch)
 
         assert face in ESP32_FACES, f"Unsupported ESP32 face: {face}"
+        org = getattr(agg, "last_organic_emotion", None)
+        org_regime = str(getattr(org, "dominant_regime", "calm")) if org is not None else "calm"
+        org_stance = str(getattr(org, "command_stance", "none")) if org is not None else "none"
+        org_blend = (
+            tuple(float(v) for v in org.emotion_vector)
+            if (org is not None and getattr(org, "emotion_vector", None) is not None)
+            else None
+        )
+        if org is not None and not is_emergency and not is_body_hazard and self._panic_mode == "none":
+            if org_stance == "affirm":
+                gesture = "wave" if float(getattr(org, "joy", 0.0)) >= 0.55 else "nod"
+            elif org_stance == "refuse":
+                gesture = "shake"
+                if float(getattr(org, "dizzy", 0.0)) >= 0.45:
+                    face = "confused"
+            elif float(getattr(org, "dizzy", 0.0)) >= 0.50:
+                mood = "worried"
+                face = "confused"
+            elif float(getattr(org, "head_tilt", 0.0)) >= 0.50 and face == "neutral":
+                face = "confused"
+            elif float(getattr(org, "sulky", 0.0)) >= 0.48 and float(getattr(org, "sulky", 0.0)) >= float(getattr(org, "gloom_sad", 0.0)):
+                mood = "sulky"
+                if face not in ("love", "worried", "surprised"):
+                    face = "sad" if float(getattr(org, "sulky", 0.0)) >= 0.70 else "confused"
+            elif float(getattr(org, "gloom_sad", 0.0)) >= 0.48:
+                mood = "sad"
+                if face not in ("love", "worried", "surprised"):
+                    face = "cry" if float(getattr(org, "gloom_sad", 0.0)) >= 0.80 else "sad"
+
         return RobotCommand(
             intent=intent,
             stop_wheels=stop_wheels,
@@ -531,6 +560,9 @@ class SafetyShield:
             hesitation_pause=hesitation_pause,
             tremble_intensity=tremble_intensity,
             startle_reaction=startle_reaction,
+            emotion_regime=org_regime,
+            command_stance=org_stance,
+            emotion_blend=org_blend,
         )
 
     def _map_rich_expression(

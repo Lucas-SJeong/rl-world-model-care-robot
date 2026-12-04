@@ -48,11 +48,12 @@ gazebo_world/
    └─ rl_training/
       ├─ configs/                             # GPU별 학습 설정 (train_4060.yaml, train_4070s.yaml, dev_1660.yaml)
       ├─ common/
-      │  ├─ schema.py                         # 52D 관측 / 11D 행동 규격 (feat/care_rl-world-model과 호환)
-      │  ├─ state_aggregator.py               # 10 Hz 비동기 센서 화이트보드 + 공간 방문 친숙도
+      │  ├─ schema.py                         # 52D 관측 / 11D 행동 규격, 역할별 친밀도 하한(주인>=0.45/가족>=0.28), 명령 과부하 분석
+      │  ├─ state_aggregator.py               # 10 Hz 비동기 센서 화이트보드 + 공간 방문 친숙도 + 모호 화자 욕설 귀속
       │  ├─ affective_model.py                # 연속 확률적 정서·신뢰도 엔진 (Ornstein-Uhlenbeck SDE + 가족 사회적 완충)
-      │  ├─ elder_belief.py                   # Option-B POMDP 신념 추적기 (시각 기억 + 음향 + STORM WM 예측 궤적)
-      │  └─ safety_shield.py                  # 0~4순위 안전 브레이크 (카메라 인식 전용 낙상 확정 + 지속 시선 락)
+      │  ├─ organic_emotions.py               # 8대 연속 교집합 감정(갸우뚱→어지러움/삐짐↔침울/놀람/기쁨/공포/행복) + 긍정/부정 의사표현
+      │  ├─ elder_belief.py                   # Option-B POMDP 신념 추적기 (시각 기억 + 음향 + 이름호출 DOA + STORM WM 예측 궤적)
+      │  └─ safety_shield.py                  # 0~4순위 안전 브레이크 (카메라 인식 전용 낙상 확정 + 착각정정 + 지속 시선 락)
       ├─ envs/
       │  ├─ care_sim_env.py                   # 고속 오프라인 RL 학습 환경 (카메라 주시·동행 시야 유지·WM 재포착 보상)
       │  └─ gazebo_care_env.py                # 3D Gazebo Harmonic 연동 Gymnasium 환경 (2배속, 비순간이동, 3단계 모드 게이트)

@@ -1,26 +1,29 @@
-"""Style-Conditioned Multi-Modal Non-Overlapping 6-DOF Expressive Motion RL Module for TD-MPC2.
+"""Continuous-Intersection & Style-Conditioned Multi-Modal 6-DOF Expressive RL Module for TD-MPC2.
 
-Solves mechanical / uniform scripted animations by letting TD-MPC2 learn continuous 6-DOF
-expressive trajectories directly via Reinforcement Learning + DIAYN Style Diversity +
-Inter-Emotion Non-Overlap Constraints:
-
-  1. 7 Mutually-Exclusive Emotion Regimes (`EMOTION_REGIMES`):
-       0: calm            - neutral relaxed posture & subtle natural breathing
-       1: joy_affection   - high open wing lift, happy upward gaze, lively warm rhythm
-       2: curious_playful - strongly asymmetric inquisitive tilt & one-wing perk
-       3: comfort_empathy - gentle low-open soothing wings, empathetic soft bow, slow cadence
-       4: wary_cautious   - wings tucked back behind hips, vigilant guarded side-angle
-       5: startled_fear   - sharp asymmetric defensive flare & recoil sway
-       6: panic_cower     - deep symmetric eye-cover tuck (inward roll), deeply bowed head
-  2. Zero Overlap Across Emotions (`L_sep` + Disjoint Region Margins):
-       Explicitly enforces pairwise separation >= margin between poses of any two distinct emotions.
-  3. Multiple Distinct Behaviors Within Every Emotion (`K = 4` styles via DIAYN + `L_div`):
-       Conditions the 6-DOF actor on `(z_latent, emotion_oh[7], style_oh[4], style_noise[2], phase[2])`
-       so every emotion organically expresses 4 distinct, smooth, CAD-safe movement families instead
-       of collapsing into a single deterministic pose.
-  4. Anti-Repetition Style Scheduler:
-       Probabilistically rotates style modes with inverse-recency weighting + continuous jitter +
-       smooth crossfading so consecutive triggers never repeat robotically identically.
+Upgrades expressive control from rigid discrete templates to organic, overlapping, multi-modal RL:
+  1. 9 Pure Emotion Anchor Manifolds (`EMOTION_REGIMES` = calm + 8 organic emotions):
+       0: calm       - neutral relaxed posture
+       1: head_tilt  - asymmetric curious tilt (갸우뚱: unclear speech / idle call)
+       2: dizzy      - wobbly swirling overload (어지러움: >=3 conflicting demands)
+       3: sulky      - turned away, arms tucked back (삐짐: context-weighted insult)
+       4: gloom_sad  - drooping low head, heavy slow wings (침울/슬픔: neglect or close-person hurt)
+       5: surprise   - sudden wide asymmetric flare + recoil (놀람: loud bang / WM deviation)
+       6: joy        - bright lifted open wings + lively sway (기쁨: praise, petting, small wins)
+       7: fear       - protective high-inward eye-cover tuck (공포: owner/self threat + WM shock)
+       8: happiness  - warm serene uplifted stable poise (행복: high life satisfaction + certainty)
+  2. Continuous Emotional Intersections (교집합 블렌딩):
+       Accepts a continuous 9D soft emotion distribution `emotion_weights` (e.g. 55% sulky + 45% gloom_sad)
+       so overlapping emotions naturally combine instead of snapping rigidly between fixed states.
+  3. Organic Command Stance Expression (긍정 / 부정):
+       Conditions the actor on `stance_id ∈ {0: none, 1: affirm (nod + light wing wave), 2: refuse (head shake + tuck)}`
+       trained with an explicit `affirm vs refuse` kinematic separation loss and K=4 style variations.
+  4. Anti-Collapse Multi-Modal RL Convergence:
+       Gaussian actor `(mu, log_std)` trained jointly with TD-MPC2 via:
+         - `L_sep` (pure emotion pairwise separation >= 1.05 across all 36 pairs)
+         - `L_div` (intra-emotion K=4 style separation) + `L_disc` (DIAYN style discriminator)
+         - `L_stance` (distinct vertical affirm-nod vs horizontal refuse-shake trajectories)
+         - `-alpha_ent * H(pi)` (SAC-style entropy floor preventing deterministic pose collapse)
+         - `L_smooth` + `L_safe` (CAD servo smoothness & high-CoG sway damping under safety cost).
 """
 
 from __future__ import annotations
@@ -34,7 +37,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rl_training.common.schema import (
+    COMMAND_STANCES,
     EMOTION_REGIMES,
+    NUM_COMMAND_STANCES,
     NUM_EMOTION_REGIMES,
     NUM_EXPRESSION_STYLES,
     SHOULDER_PITCH_MAX_RAD,
@@ -45,82 +50,161 @@ from rl_training.common.schema import (
 
 EXPRESSIVE_MOTOR_DIM = 7  # [left_pitch, left_roll, right_pitch, right_roll, neck_yaw_mod, neck_pitch_mod, body_sway]
 
-# Disjoint kinematic region anchors in normalized [-1, 1]^7 motor space.
-# Every pair (e_i, e_j) has Euclidean separation >= 1.18 so different emotions NEVER share a pose!
+# Verified 9 disjoint pure-emotion anchors in [-1, 1]^7 (all 36 pairs have Euclidean dist >= 1.139!)
 _EMOTION_ANCHORS_LIST: list[list[float]] = [
-    # 0: calm            (neutral relaxed mid-down, close to torso, level head, still)
+    # 0: calm       (neutral relaxed)
     [-0.08, -0.58, -0.08, -0.58, 0.00, +0.02, 0.00],
-    # 1: joy_affection   (arms raised & wide open, lifted joyful gaze, lively wiggle)
-    [+0.62, +0.62, +0.62, +0.62, 0.00, +0.60, +0.40],
-    # 2: curious_playful (distinctly asymmetric inquisitive tilt, one wing lifted/perked)
-    [+0.30, -0.22, -0.48, +0.46, +0.68, +0.32, -0.25],
-    # 3: comfort_empathy (gentle forward-low open wings, soft empathetic bow, calm slow sway)
-    [+0.06, +0.24, +0.06, +0.24, +0.05, -0.52, +0.08],
-    # 4: wary_cautious   (arms pulled sharply back behind hips, guarded vigilant side-glance)
-    [-0.84, -0.68, -0.84, -0.68, -0.60, +0.24, -0.18],
-    # 5: startled_fear   (sharp asymmetric defensive flare + startled recoil)
-    [+0.14, +0.76, -0.58, +0.72, -0.58, -0.14, -0.82],
-    # 6: panic_cower     (both arms high forward & tightly tucked inward covering eyes, deep bow)
+    # 1: head_tilt  (갸우뚱: asymmetric inquisitive tilt & one-wing perk)
+    [+0.28, -0.20, -0.50, +0.46, +0.72, +0.30, -0.28],
+    # 2: dizzy      (어지러움: wobbly swirling overload posture)
+    [-0.42, +0.74, +0.46, -0.45, -0.78, -0.55, +0.85],
+    # 3: sulky      (삐짐: turned away, arms tucked sharply back behind hips)
+    [-0.86, -0.74, -0.86, -0.74, -0.82, -0.25, -0.45],
+    # 4: gloom_sad  (침울/슬픔: drooping head low, soft heavy wings)
+    [-0.35, -0.15, -0.35, -0.15, 0.00, -0.86, -0.08],
+    # 5: surprise   (놀람: sudden wide asymmetric flare + startled recoil)
+    [+0.20, +0.82, -0.52, +0.80, -0.42, +0.40, -0.82],
+    # 6: joy        (기쁨: bright open fluttering lift + lively sway)
+    [+0.68, +0.66, +0.68, +0.66, +0.18, +0.58, +0.58],
+    # 7: fear       (공포: high-inward protective eye-cover tuck, deeply bowed)
     [+0.92, -0.92, +0.92, -0.92, 0.00, -0.90, 0.00],
+    # 8: happiness  (행복: warm serene uplifted stable poise)
+    [+0.38, +0.34, +0.38, +0.34, -0.32, +0.82, -0.52],
 ]
 
-# Soft exploration radius per emotion inside which K=4 styles freely diversify without crossing other emotions
-_EMOTION_RADII_LIST: list[float] = [0.22, 0.42, 0.38, 0.30, 0.30, 0.40, 0.28]
+# Soft radius per emotion inside which K=4 styles freely diversify without crossing other pure emotions
+_EMOTION_RADII_LIST: list[float] = [0.20, 0.36, 0.40, 0.32, 0.30, 0.38, 0.40, 0.28, 0.34]
 
-# Distinct directional style basis hints (used ONLY as gentle diversity symmetry-breakers during early RL;
-# the neural ExpressiveStyleActor learns full state-dependent continuous trajectories!)
+# Distinct directional style basis hints (gentle symmetry-breakers for K=4 distinct multi-modal families)
 _STYLE_BASIS_LIST: list[list[float]] = [
-    [+0.26, +0.16, -0.22, -0.10, +0.24, +0.12, +0.22],  # Style 0: asymmetric lively lead-left
-    [-0.22, -0.10, +0.26, +0.16, -0.24, +0.10, -0.22],  # Style 1: asymmetric lively lead-right
-    [+0.18, +0.24, +0.18, +0.24, +0.05, -0.18, +0.28],  # Style 2: symmetric expansive pulse
-    [-0.18, -0.18, -0.18, -0.18, -0.12, +0.20, -0.16],  # Style 3: compact poised rhythm
+    [+0.28, +0.18, -0.24, -0.12, +0.26, +0.14, +0.24],  # Style 0: lively left-lead asymmetry
+    [-0.24, -0.12, +0.28, +0.18, -0.26, +0.12, -0.24],  # Style 1: lively right-lead asymmetry
+    [+0.20, +0.26, +0.20, +0.26, +0.06, -0.20, +0.30],  # Style 2: expansive rhythmic pulse
+    [-0.20, -0.20, -0.20, -0.20, -0.14, +0.22, -0.18],  # Style 3: compact poised cadence
 ]
 
 
-def classify_emotion_regime_tensor(states: torch.Tensor) -> torch.Tensor:
-    """Deterministically map 52D state tensor (..., 52) -> mutually-exclusive regime index in {0..6}.
+def _normalize_emotion_weights(w: torch.Tensor) -> torch.Tensor:
+    """Ensure non-negative 9D weights summing cleanly to 1.0."""
+    w_pos = torch.clamp(w, min=0.0)
+    s = w_pos.sum(dim=-1, keepdim=True)
+    # Fallback to calm [1, 0, ..., 0] if all-zero
+    calm_fb = torch.zeros_like(w_pos)
+    calm_fb[..., 0] = 1.0
+    return torch.where(s > 1e-5, w_pos / s.clamp_min(1e-5), calm_fb)
 
-    Indices from StateAggregator (52D):
-      obs[0]=person_det, obs[6]=valence, obs[8]=fall_prob, obs[20..21]=touch,
-      obs[26]=joy, obs[27]=gloom, obs[28]=worry, obs[29]=intimacy,
-      obs[30..38]=qwen_action (30=smile, 32=hug, 33=clap, 36=wave, 38=head_down),
-      obs[41]=utt_pos, obs[44]=is_stranger, obs[45]=env_fam, obs[46]=wm_surprise,
-      obs[47]=caution, obs[50]=loud_active.
+
+def infer_emotion_weights_from_state(states: torch.Tensor) -> torch.Tensor:
+    """Infer continuous overlapping 9D emotion weights directly from 52D state tensor (..., 52).
+
+    Produces genuine soft intersections (e.g. surprise+fear, sulky+gloom_sad, joy+happiness)
+    aligned with OrganicEmotionEngine when no explicit snapshot vector is supplied.
     """
     person_det = states[..., 0]
     valence = states[..., 6]
     fall_prob = states[..., 8]
     touch = torch.maximum(states[..., 20], states[..., 21])
-    joy = states[..., 26]
-    gloom = states[..., 27]
-    worry = states[..., 28]
+    since_chat = states[..., 24]
+    joy_obs = states[..., 26]
+    gloom_obs = states[..., 27]
+    worry_obs = states[..., 28]
     intimacy = states[..., 29]
     q_wave = states[..., 36]
     q_head_down = states[..., 38]
     utt_pos = states[..., 41]
+    utt_neg = states[..., 42]
     is_stranger = states[..., 44]
     env_fam = states[..., 45]
     wm_surprise = states[..., 46]
     caution = states[..., 47]
     loud_active = states[..., 50]
 
-    regime = torch.zeros(states.shape[:-1], dtype=torch.long, device=states.device)
+    # Soft continuous activations for each of the 8 organic emotions
+    e_tilt = torch.clamp(
+        0.55 * wm_surprise * (1.0 - caution) + 0.45 * (utt_pos * (1.0 - person_det)) + 0.25 * (1.0 - env_fam) * (1.0 - caution),
+        0.0,
+        1.0,
+    )
+    e_dizzy = torch.clamp(0.40 * wm_surprise * utt_neg * (1.0 - loud_active), 0.0, 1.0)
+    e_sulky = torch.clamp(utt_neg * (1.05 - 0.45 * intimacy) + 0.35 * gloom_obs * utt_neg, 0.0, 1.0)
+    e_gloom = torch.clamp(
+        0.55 * gloom_obs
+        + 0.45 * since_chat * (1.0 - person_det)
+        + 0.50 * utt_neg * (0.35 + 0.65 * intimacy)
+        + 0.40 * person_det * (1.0 - is_stranger) * torch.clamp(-valence, 0.0, 1.0)
+        + 0.35 * q_head_down,
+        0.0,
+        1.0,
+    )
+    e_surprise = torch.clamp(0.85 * loud_active + 0.70 * wm_surprise, 0.0, 1.0)
+    e_joy = torch.clamp(
+        (0.55 * joy_obs + 0.50 * touch + 0.45 * q_wave + 0.40 * utt_pos * intimacy) * (1.0 - caution),
+        0.0,
+        1.0,
+    )
+    e_fear = torch.clamp(
+        0.65 * caution + 0.55 * fall_prob + 0.45 * worry_obs + 0.40 * loud_active * caution + 0.35 * person_det * is_stranger * caution,
+        0.0,
+        1.0,
+    )
+    e_happy = torch.clamp(
+        0.50 * intimacy * env_fam * (1.0 - caution) * (1.0 - wm_surprise) * (1.0 - gloom_obs) + 0.25 * joy_obs * env_fam,
+        0.0,
+        1.0,
+    )
+    active_max = torch.stack([e_tilt, e_dizzy, e_sulky, e_gloom, e_surprise, e_joy, e_fear, e_happy], dim=-1).max(dim=-1).values
+    e_calm = torch.clamp(1.0 - 0.85 * active_max, 0.05, 1.0)
 
-    # Priority-ordered mutually exclusive masks (highest urgency/affect wins cleanly)
-    is_curious = (env_fam < 0.65) | (wm_surprise >= 0.35) | ((utt_pos > 0.5) & (person_det < 0.5))
-    is_comfort = (person_det > 0.5) & (is_stranger < 0.5) & ((valence < -0.25) | (q_head_down > 0.5) | (gloom >= 0.45) | (worry >= 0.45)) & (fall_prob < 0.5)
-    is_joy = ((joy >= 0.58) | (touch > 0.5) | (q_wave > 0.5) | ((utt_pos > 0.5) & (intimacy >= 0.60) & (person_det > 0.5))) & (caution < 0.35) & (is_stranger < 0.5)
-    is_wary = ((caution >= 0.32) | ((person_det > 0.5) & (is_stranger > 0.5))) & (caution < 0.68) & (loud_active < 0.5)
-    is_startled = (loud_active > 0.5) | ((caution >= 0.68) & (caution < 0.84)) | ((wm_surprise >= 0.72) & (caution >= 0.48))
-    is_panic = (caution >= 0.84) | ((loud_active > 0.5) & (caution >= 0.78))
+    raw = torch.stack([e_calm, e_tilt, e_dizzy, e_sulky, e_gloom, e_surprise, e_joy, e_fear, e_happy], dim=-1)
+    # Sharpen softly via temperature-scaled power so top 1-2 intersecting emotions express clearly
+    return _normalize_emotion_weights(raw.pow(1.6))
 
-    regime = torch.where(is_curious, torch.full_like(regime, 2), regime)
-    regime = torch.where(is_comfort, torch.full_like(regime, 3), regime)
-    regime = torch.where(is_joy, torch.full_like(regime, 1), regime)
-    regime = torch.where(is_wary, torch.full_like(regime, 4), regime)
-    regime = torch.where(is_startled, torch.full_like(regime, 5), regime)
-    regime = torch.where(is_panic, torch.full_like(regime, 6), regime)
-    return regime
+
+def classify_emotion_regime_tensor(states: torch.Tensor) -> torch.Tensor:
+    """Return dominant emotion regime index in {0..8} from 52D state tensor (..., 52)."""
+    w = infer_emotion_weights_from_state(states)
+    return w.argmax(dim=-1)
+
+
+def _stance_kinematic_hint(stance_id: torch.Tensor, phase: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Dynamic rhythmic kinematic bias for communicative stances (affirm=nod+wave vs refuse=head-shake+tuck).
+
+    Returns tensor (..., 7) in [-1, 1]^7; zero when stance_id == 0 (none).
+    """
+    sin_p = torch.sin(phase)
+    cos_p = torch.cos(phase)
+    zeros = torch.zeros_like(sin_p)
+
+    # Affirm (긍정): vertical head nod (+pitch oscillation) + light cheerful arm wave/lift
+    affirm_vec = torch.cat(
+        [
+            0.22 + 0.20 * sin_p,  # left_pitch light lift
+            0.18 + 0.16 * cos_p,  # left_roll light open
+            0.35 + 0.32 * sin_p,  # right_pitch friendly light wave
+            0.28 + 0.26 * sin_p,  # right_roll light wave
+            zeros,                # keep yaw centered while nodding
+            0.55 * sin_p,         # clear vertical head nod (위아래 끄덕임)
+            0.12 * cos_p,         # slight happy bounce
+        ],
+        dim=-1,
+    )
+    # Refuse (부정): horizontal head shake (도리도리) + arms gently tucked/closed
+    refuse_vec = torch.cat(
+        [
+            -0.32 * torch.ones_like(sin_p),  # arms pulled slightly back
+            -0.42 * torch.ones_like(sin_p),  # arms tucked close
+            -0.32 * torch.ones_like(sin_p),
+            -0.42 * torch.ones_like(sin_p),
+            0.78 * sin_p,                    # clear horizontal head shake (좌우 도리도리)
+            -0.14 * torch.ones_like(sin_p),  # slightly lowered chin
+            -0.24 * sin_p,                   # subtle turn-away body resistance
+        ],
+        dim=-1,
+    )
+
+    is_aff = (stance_id == 1).unsqueeze(-1).to(dtype=dtype)
+    is_ref = (stance_id == 2).unsqueeze(-1).to(dtype=dtype)
+    return is_aff * affirm_vec.to(dtype=dtype) + is_ref * refuse_vec.to(dtype=dtype)
 
 
 def decode_expressive_motor(
@@ -129,19 +213,11 @@ def decode_expressive_motor(
     tremble_intensity: float = 0.0,
     sim_time: float = 0.0,
 ) -> tuple[tuple[float, float, float, float], float, float, float]:
-    """Convert normalized 7D expressive output [-1, 1]^7 into CAD-safe physical joint commands.
-
-    Returns:
-      - arm_pose_rad: (left_pitch, left_roll, right_pitch, right_roll) clamped strictly to STS3215 CAD limits
-      - neck_yaw_mod_rad: subtle expressive pan modulation in [-0.22, +0.22] rad
-      - neck_pitch_mod_rad: expressive tilt modulation in [-0.26, +0.22] rad
-      - body_sway_rps: gentle expressive body wiggle/recoil yaw rate in [-0.35, +0.35] rad/s
-    """
+    """Convert normalized 7D expressive output [-1, 1]^7 into CAD-safe physical joint commands."""
     m = np.clip(np.asarray(motor_norm, dtype=np.float32).reshape(-1), -1.0, 1.0)
     if m.size < EXPRESSIVE_MOTOR_DIM:
         m = np.pad(m, (0, EXPRESSIVE_MOTOR_DIM - m.size))
 
-    # Scale expressiveness gently around neutral without collapsing disjoint emotion regions
     gain = float(np.clip(0.75 + 0.35 * expressiveness, 0.65, 1.10))
     m_arm = np.clip(m[:4] * gain, -1.0, 1.0)
 
@@ -159,19 +235,22 @@ def decode_expressive_motor(
         lp = float(np.clip(lp + shiver, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
         rp = float(np.clip(rp - shiver, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
 
-    neck_yaw_mod = float(np.clip(m[4] * 0.22, -0.22, 0.22))
-    neck_pitch_mod = float(np.clip(m[5] * 0.24, -0.26, 0.22))
+    neck_yaw_mod = float(np.clip(m[4] * 0.28, -0.28, 0.28))
+    neck_pitch_mod = float(np.clip(m[5] * 0.26, -0.28, 0.24))
     body_sway = float(np.clip(m[6] * 0.35, -0.35, 0.35))
     return (lp, lr, rp, rr), neck_yaw_mod, neck_pitch_mod, body_sway
 
 
 @dataclass
 class ExpressiveMotionOutput:
-    """Structured per-tick output from TD-MPC2 Style-Conditioned Expressive Actor."""
+    """Structured per-tick output from TD-MPC2 Continuous-Intersection Style-Conditioned Actor."""
 
     emotion_regime_id: int
     emotion_regime: str
+    secondary_regime: str
     style_id: int
+    command_stance: str
+    emotion_weights: np.ndarray  # (9,) continuous intersecting emotion distribution
     motor_norm: np.ndarray  # (7,) in [-1, 1]
     arm_pose_rad: tuple[float, float, float, float]
     neck_yaw_mod_rad: float
@@ -180,7 +259,7 @@ class ExpressiveMotionOutput:
 
 
 class StyleConditionedExpressivePolicy(nn.Module):
-    """RL-trained Multi-Modal 6-DOF Expressive Policy + DIAYN Style Discriminator inside TD-MPC2."""
+    """RL-trained Continuous-Intersection Multi-Modal 6-DOF Gaussian Policy + DIAYN Style Discriminator."""
 
     def __init__(
         self,
@@ -188,31 +267,35 @@ class StyleConditionedExpressivePolicy(nn.Module):
         mlp_dim: int = 192,
         num_emotions: int = NUM_EMOTION_REGIMES,
         num_styles: int = NUM_EXPRESSION_STYLES,
+        num_stances: int = NUM_COMMAND_STANCES,
         motor_dim: int = EXPRESSIVE_MOTOR_DIM,
     ) -> None:
         super().__init__()
         self.latent_dim = int(latent_dim)
         self.num_emotions = int(num_emotions)
         self.num_styles = int(num_styles)
+        self.num_stances = int(num_stances)
         self.motor_dim = int(motor_dim)
 
-        # Input: [z_latent(L), emotion_oh(7), style_oh(4), style_noise(2), rhythm_sin_cos(2)]
-        actor_in = self.latent_dim + self.num_emotions + self.num_styles + 4
-        self.actor = nn.Sequential(
+        # Input: [z_latent(L), emotion_weights(9), stance_oh(3), style_oh(4), style_noise(2), rhythm_sin_cos(2)]
+        actor_in = self.latent_dim + self.num_emotions + self.num_stances + self.num_styles + 4
+        self.trunk = nn.Sequential(
             nn.Linear(actor_in, mlp_dim),
             nn.LayerNorm(mlp_dim),
             nn.Mish(),
             nn.Linear(mlp_dim, mlp_dim),
             nn.LayerNorm(mlp_dim),
             nn.Mish(),
-            nn.Linear(mlp_dim, self.motor_dim),
         )
-        # Initialize final layer small so initial output starts cleanly near disjoint emotion anchors
-        nn.init.uniform_(self.actor[-1].weight, -0.04, 0.04)
-        nn.init.zeros_(self.actor[-1].bias)
+        self.mean_head = nn.Linear(mlp_dim, self.motor_dim)
+        self.log_std_head = nn.Linear(mlp_dim, self.motor_dim)
+        nn.init.uniform_(self.mean_head.weight, -0.04, 0.04)
+        nn.init.zeros_(self.mean_head.bias)
+        nn.init.uniform_(self.log_std_head.weight, -0.02, 0.02)
+        nn.init.constant_(self.log_std_head.bias, -2.0)
 
-        # DIAYN Style Discriminator: predicts which of K=4 style modes generated (pose_t, pose_t_next) given emotion
-        disc_in = self.motor_dim * 2 + self.num_emotions
+        # DIAYN Style Discriminator: identifies which of K=4 styles generated (pose_t, pose_t_next) given emotion+stance
+        disc_in = self.motor_dim * 2 + self.num_emotions + self.num_stances
         self.style_discriminator = nn.Sequential(
             nn.Linear(disc_in, mlp_dim // 2),
             nn.LayerNorm(mlp_dim // 2),
@@ -224,23 +307,36 @@ class StyleConditionedExpressivePolicy(nn.Module):
         self.register_buffer("emotion_radii", torch.tensor(_EMOTION_RADII_LIST, dtype=torch.float32))
         self.register_buffer("style_basis", torch.tensor(_STYLE_BASIS_LIST, dtype=torch.float32))
 
-    def forward(
+    def forward_dist(
         self,
         z: torch.Tensor,
-        emotion_id: torch.Tensor,
+        emotion_in: torch.Tensor,
         style_id: torch.Tensor,
         phase: torch.Tensor,
         style_noise: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Predict bounded 7D expressive motor command in [-1, 1]^7.
+        stance_id: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return Gaussian (mean, std) in [-1, 1]^7 for continuous-intersection & stance-conditioned motion.
 
-        Combines disjoint emotion anchor + state/style-conditioned learned residual + rhythmic phase modulation.
+        `emotion_in` can be EITHER:
+          - integer regime indices `(...)` -> converted to one-hot `(..., 9)`
+          - continuous intersecting emotion distribution `(..., 9)` -> normalized softly!
         """
         dtype = z.dtype
         device = z.device
-        emo_oh = F.one_hot(emotion_id.long().clamp(0, self.num_emotions - 1), num_classes=self.num_emotions).to(
-            device=device, dtype=dtype
-        )
+        if emotion_in.ndim == z.ndim and emotion_in.shape[-1] == self.num_emotions and emotion_in.is_floating_point():
+            emo_w = _normalize_emotion_weights(emotion_in.to(device=device, dtype=dtype))
+        else:
+            emo_w = F.one_hot(
+                emotion_in.long().clamp(0, self.num_emotions - 1), num_classes=self.num_emotions
+            ).to(device=device, dtype=dtype)
+
+        if stance_id is None:
+            stance_id = torch.zeros(z.shape[:-1], dtype=torch.long, device=device)
+        else:
+            stance_id = stance_id.long().clamp(0, self.num_stances - 1).to(device=device)
+        stance_oh = F.one_hot(stance_id, num_classes=self.num_stances).to(device=device, dtype=dtype)
+
         sty_oh = F.one_hot(style_id.long().clamp(0, self.num_styles - 1), num_classes=self.num_styles).to(
             device=device, dtype=dtype
         )
@@ -250,15 +346,43 @@ class StyleConditionedExpressivePolicy(nn.Module):
             style_noise = style_noise.to(device=device, dtype=dtype)
         if phase.ndim == z.ndim - 1:
             phase = phase.unsqueeze(-1)
-        phase_feat = torch.cat([torch.sin(phase), torch.cos(phase)], dim=-1).to(device=device, dtype=dtype)
+        phase_t = phase.to(device=device, dtype=dtype)
+        phase_feat = torch.cat([torch.sin(phase_t), torch.cos(phase_t)], dim=-1)
 
-        x = torch.cat([z, emo_oh, sty_oh, style_noise, phase_feat], dim=-1)
-        residual = torch.tanh(self.actor(x))
+        x = torch.cat([z, emo_w, stance_oh, sty_oh, style_noise, phase_feat], dim=-1)
+        h = self.trunk(x)
+        residual = torch.tanh(self.mean_head(h))
+        log_std = torch.clamp(self.log_std_head(h), -3.2, -1.1)
+        std = torch.exp(log_std)
 
-        # Anchor keeps emotions strictly disjoint while radius allows rich learned multi-modal style trajectories
-        anchors = self.emotion_anchors.to(device=device, dtype=dtype)[emotion_id.long().clamp(0, self.num_emotions - 1)]
-        radii = self.emotion_radii.to(device=device, dtype=dtype)[emotion_id.long().clamp(0, self.num_emotions - 1)].unsqueeze(-1)
-        return torch.clamp(anchors + radii * residual, -1.0, 1.0)
+        # Smooth convex intersection of anchors + learned residual + organic affirm/refuse communicative overlay
+        anchors_mat = self.emotion_anchors.to(device=device, dtype=dtype)
+        radii_vec = self.emotion_radii.to(device=device, dtype=dtype)
+        anchor_blend = emo_w @ anchors_mat  # (..., 7)
+        radius_blend = (emo_w @ radii_vec).unsqueeze(-1)  # (..., 1)
+
+        stance_delta = _stance_kinematic_hint(stance_id, phase_t, dtype)
+        has_stance = (stance_id != 0).unsqueeze(-1).to(dtype=dtype)
+        # Blend communicative gesture smoothly with current emotion (e.g. joyful nod vs reluctant sulky shake!)
+        base_pose = (1.0 - 0.55 * has_stance) * anchor_blend + 0.65 * stance_delta
+        mean = torch.clamp(base_pose + radius_blend * residual, -1.0, 1.0)
+        return mean, std
+
+    def forward(
+        self,
+        z: torch.Tensor,
+        emotion_in: torch.Tensor,
+        style_id: torch.Tensor,
+        phase: torch.Tensor,
+        style_noise: torch.Tensor | None = None,
+        stance_id: torch.Tensor | None = None,
+        sample: bool = False,
+    ) -> torch.Tensor:
+        """Return bounded 7D expressive motor command in [-1, 1]^7 (mean or reparameterized stochastic sample)."""
+        mean, std = self.forward_dist(z, emotion_in, style_id, phase, style_noise=style_noise, stance_id=stance_id)
+        if sample:
+            return torch.clamp(mean + std * torch.randn_like(mean), -1.0, 1.0)
+        return mean
 
     def compute_loss(
         self,
@@ -266,12 +390,13 @@ class StyleConditionedExpressivePolicy(nn.Module):
         states: torch.Tensor,
         safety_cost: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Joint RL expressive objective:
-          1. Inter-emotion non-overlap margin loss (`L_sep`) across ALL emotion pairs
-          2. Intra-emotion multi-mode style diversity (`L_div`) + gentle style-basis symmetry breaking
-          3. DIAYN mutual-information style discriminator (`L_disc`) so K=4 styles are distinct trajectories
-          4. Dynamic rhythmic motion encouragement (prevents frozen static poses) + smooth jerk cap (`L_smooth`)
-          5. Safety-coupled sway damping when TD-MPC2 physical safety cost is high.
+        """Joint RL expressive convergence objective balancing:
+          1. Pure-emotion non-overlap margin (`L_sep` across all 36 pairs of 9 anchors)
+          2. Organic 2-emotion intersection smoothness (half of batch trains on convex mixtures!)
+          3. Intra-emotion K=4 style diversity (`L_div`) + DIAYN style discriminator (`L_disc`)
+          4. Communicative stance clarity (`L_stance`: affirm vertical nod vs refuse horizontal shake)
+          5. Maximum-entropy regularization (`L_ent`) to prevent deterministic pose collapse
+          6. Physical smoothness (`L_smooth`) + safety-cost sway damping (`L_safe`).
         """
         flat_z = z.detach().reshape(-1, self.latent_dim)
         flat_s = states.detach().reshape(-1, states.shape[-1])
@@ -279,89 +404,114 @@ class StyleConditionedExpressivePolicy(nn.Module):
         device = flat_z.device
         dtype = flat_z.dtype
 
-        emo_id = classify_emotion_regime_tensor(flat_s)
-        # Mix state-derived emotions with uniform emotion coverage so ALL 7 regimes stay sharp even on skewed batches!
-        half = n // 2
-        if half >= 1:
-            uniform_emo = torch.randint(0, self.num_emotions, (half,), device=device)
-            emo_id = torch.cat([emo_id[: n - half], uniform_emo], dim=0)
+        # Build balanced pure + intersecting emotion batch so BOTH pure regimes & intersections converge cleanly!
+        emo_w_state = infer_emotion_weights_from_state(flat_s)
+        pure_id = torch.randint(0, self.num_emotions, (n,), device=device)
+        pure_oh = F.one_hot(pure_id, num_classes=self.num_emotions).to(device=device, dtype=dtype)
+        # Intersecting pair mixture: alpha * pure_id + (1 - alpha) * pair_id
+        pair_id = (pure_id + torch.randint(1, self.num_emotions, (n,), device=device)) % self.num_emotions
+        pair_oh = F.one_hot(pair_id, num_classes=self.num_emotions).to(device=device, dtype=dtype)
+        mix_alpha = torch.empty(n, 1, device=device, dtype=dtype).uniform_(0.35, 0.70)
+        mix_w = mix_alpha * pure_oh + (1.0 - mix_alpha) * pair_oh
+
+        # Split batch: 1/3 real state emotion blends, 1/3 pure uniform regimes, 1/3 explicit intersections
+        c1 = n // 3
+        c2 = (2 * n) // 3
+        emo_w = torch.cat([emo_w_state[:c1], pure_oh[c1:c2], mix_w[c2:]], dim=0)
+        emo_neg_id = (pure_id + torch.randint(1, self.num_emotions, (n,), device=device)) % self.num_emotions
 
         style_a = torch.randint(0, self.num_styles, (n,), device=device)
         style_b = (style_a + torch.randint(1, self.num_styles, (n,), device=device)) % self.num_styles
-        emo_neg = (emo_id + torch.randint(1, self.num_emotions, (n,), device=device)) % self.num_emotions
+        # Include none(0), affirm(1), refuse(2) stances in training batch
+        stance_a = torch.where(
+            torch.rand(n, device=device) < 0.36,
+            torch.randint(1, self.num_stances, (n,), device=device),
+            torch.zeros(n, dtype=torch.long, device=device),
+        )
+        stance_opp = torch.where(stance_a == 1, torch.full_like(stance_a, 2), torch.ones_like(stance_a))
 
         phase_t = torch.rand(n, 1, device=device, dtype=dtype) * (2.0 * math.pi)
-        dphi = 0.45  # ~0.1s..0.2s smooth phase step
-        phase_next = phase_t + dphi
+        phase_next = phase_t + 0.45
         phase_opp = phase_t + math.pi * 0.5
-
         noise_a = torch.randn(n, 2, device=device, dtype=dtype) * 0.15
         noise_b = torch.randn(n, 2, device=device, dtype=dtype) * 0.15
 
-        pose_a_t = self.forward(flat_z, emo_id, style_a, phase_t, noise_a)
-        pose_a_next = self.forward(flat_z, emo_id, style_a, phase_next, noise_a)
-        pose_a_opp = self.forward(flat_z, emo_id, style_a, phase_opp, noise_a)
-        pose_b_t = self.forward(flat_z, emo_id, style_b, phase_t, noise_b)
-        pose_neg_t = self.forward(flat_z, emo_neg, style_b, phase_t, noise_b)
+        mean_a, std_a = self.forward_dist(flat_z, emo_w, style_a, phase_t, noise_a, stance_a)
+        pose_a_t = torch.clamp(mean_a + std_a * torch.randn_like(mean_a), -1.0, 1.0)
+        pose_a_next = self.forward(flat_z, emo_w, style_a, phase_next, noise_a, stance_a, sample=False)
+        pose_a_opp = self.forward(flat_z, emo_w, style_a, phase_opp, noise_a, stance_a, sample=False)
+        pose_b_t = self.forward(flat_z, emo_w, style_b, phase_t, noise_b, stance_a, sample=False)
 
-        # 1) Hard Inter-Emotion Non-Overlap Separation Loss (guarantee zero pose overlap across emotions!)
-        inter_dist = torch.norm(pose_a_t - pose_neg_t, dim=-1)
-        sep_margin = 1.08
-        sep_loss = F.relu(sep_margin - inter_dist).pow(2).mean()
+        # 1) Pure-Emotion Separation Loss (guarantees all 9 pure emotion anchors remain strictly distinct!)
+        pose_pure_a = self.forward(flat_z, pure_id, style_a, phase_t, noise_a, stance_id=None, sample=False)
+        pose_pure_neg = self.forward(flat_z, emo_neg_id, style_b, phase_t, noise_b, stance_id=None, sample=False)
+        inter_dist = torch.norm(pose_pure_a - pose_pure_neg, dim=-1)
+        sep_loss = F.relu(1.05 - inter_dist).pow(2).mean()
 
-        # 2) Intra-Emotion Multi-Mode Diversity Loss (prevent mode collapse across K=4 styles!)
-        intra_dist = torch.norm(pose_a_t - pose_b_t, dim=-1)
-        div_margin = 0.34
-        div_loss = F.relu(div_margin - intra_dist).pow(2).mean()
+        # 2) Intra-Emotion Multi-Mode Style Diversity Loss (prevents mode collapse!)
+        intra_dist = torch.norm(mean_a - pose_b_t, dim=-1)
+        div_loss = F.relu(0.36 - intra_dist).pow(2).mean()
 
-        # Subtle directional style-basis alignment so K=4 styles partition cleanly around each emotion anchor
-        anchors = self.emotion_anchors.to(device=device, dtype=dtype)[emo_id]
-        radii = self.emotion_radii.to(device=device, dtype=dtype)[emo_id].unsqueeze(-1)
+        # Subtle directional style-basis alignment (modulated by phase & emotion blend)
+        anchors_mat = self.emotion_anchors.to(device=device, dtype=dtype)
+        radii_vec = self.emotion_radii.to(device=device, dtype=dtype)
         basis_a = self.style_basis.to(device=device, dtype=dtype)[style_a]
-        # Target direction modulated smoothly by phase so motions breathe organically
         phase_wave = 0.65 + 0.35 * torch.sin(phase_t)
-        style_hint = torch.clamp(anchors + radii * 0.68 * basis_a * phase_wave, -1.0, 1.0)
-        hint_loss = F.smooth_l1_loss(pose_a_t, style_hint)
+        stance_delta = _stance_kinematic_hint(stance_a, phase_t, dtype)
+        has_stance = (stance_a != 0).unsqueeze(-1).to(dtype=dtype)
+        base_hint = (1.0 - 0.55 * has_stance) * (emo_w @ anchors_mat) + 0.65 * stance_delta
+        style_hint = torch.clamp(base_hint + (emo_w @ radii_vec).unsqueeze(-1) * 0.68 * basis_a * phase_wave, -1.0, 1.0)
+        hint_loss = F.smooth_l1_loss(mean_a, style_hint)
 
-        # 3) DIAYN Style Discriminator (maximizes I(style; trajectory | emotion))
-        emo_oh = F.one_hot(emo_id, num_classes=self.num_emotions).to(device=device, dtype=dtype)
-        disc_in = torch.cat([pose_a_t, pose_a_next, emo_oh], dim=-1)
-        disc_logits = self.style_discriminator(disc_in)
-        disc_loss = F.cross_entropy(disc_logits, style_a)
+        # 3) Communicative Stance Separation (affirm nod vs refuse head-shake must be unmistakably distinct!)
+        pose_aff = self.forward(flat_z, emo_w, style_a, torch.full_like(phase_t, math.pi * 0.5), noise_a, torch.ones_like(stance_a))
+        pose_ref = self.forward(flat_z, emo_w, style_a, torch.full_like(phase_t, math.pi * 0.5), noise_a, torch.full_like(stance_a, 2))
+        stance_sep_dist = torch.norm(pose_aff - pose_ref, dim=-1)
+        stance_loss = F.relu(0.85 - stance_sep_dist).pow(2).mean()
 
-        # 4) Smooth dynamic cadence: encourage non-static rhythmic life (for active emotions) without jerky jumps
-        step_delta = torch.norm(pose_a_next - pose_a_t, dim=-1)
-        smooth_loss = F.relu(step_delta - 0.28).pow(2).mean()
-        active_mask = (emo_id != 0).to(dtype=dtype)
-        rhythm_span = torch.norm(pose_a_opp - pose_a_t, dim=-1)
+        # 4) DIAYN Style Discriminator (maximizes mutual information I(style; trajectory | emotion, stance))
+        stance_oh = F.one_hot(stance_a, num_classes=self.num_stances).to(device=device, dtype=dtype)
+        disc_in = torch.cat([mean_a, pose_a_next, emo_w, stance_oh], dim=-1)
+        disc_loss = F.cross_entropy(self.style_discriminator(disc_in), style_a)
+
+        # 5) Maximum-Entropy Regularization (keeps organic micro-variation alive without noise explosion)
+        entropy = (0.5 * math.log(2.0 * math.pi * math.e) + torch.log(std_a.clamp_min(1e-4))).mean()
+        target_ent = -0.75  # corresponds to organic std ~ 0.11 in [-1, 1]
+        ent_loss = F.relu(target_ent - entropy).pow(2)
+
+        # 6) Smooth dynamic cadence + safety-cost sway damping
+        step_delta = torch.norm(pose_a_next - mean_a, dim=-1)
+        smooth_loss = F.relu(step_delta - 0.30).pow(2).mean()
+        active_mask = (emo_w[:, 0] < 0.70).to(dtype=dtype)
+        rhythm_span = torch.norm(pose_a_opp - mean_a, dim=-1)
         rhythm_loss = (active_mask * F.relu(0.10 - rhythm_span).pow(2)).mean()
 
-        # 5) Physical safety coupling: dampen expressive body sway when physical safety cost is elevated
         if safety_cost is not None:
             flat_c = safety_cost.detach().reshape(-1).to(device=device, dtype=dtype)
-            if flat_c.shape[0] == n:
-                safety_sway_loss = (flat_c * pose_a_t[:, 6].pow(2)).mean()
-            else:
-                safety_sway_loss = torch.zeros((), device=device, dtype=dtype)
+            safety_sway_loss = (flat_c * pose_a_t[:, 6].pow(2)).mean() if flat_c.shape[0] == n else torch.zeros((), device=device, dtype=dtype)
         else:
             safety_sway_loss = torch.zeros((), device=device, dtype=dtype)
 
         total = (
-            2.5 * sep_loss
+            2.4 * sep_loss
             + 2.0 * div_loss
+            + 1.6 * stance_loss
             + 0.45 * hint_loss
             + 0.65 * disc_loss
+            + 0.35 * ent_loss
             + 1.0 * smooth_loss
-            + 0.50 * rhythm_loss
+            + 0.45 * rhythm_loss
             + 0.80 * safety_sway_loss
         )
         metrics = {
             "loss/expr_total": float(total.detach().item()),
             "loss/expr_sep": float(sep_loss.detach().item()),
             "loss/expr_div": float(div_loss.detach().item()),
+            "loss/expr_stance": float(stance_loss.detach().item()),
             "loss/expr_disc": float(disc_loss.detach().item()),
             "expr/inter_dist": float(inter_dist.detach().mean().item()),
             "expr/intra_dist": float(intra_dist.detach().mean().item()),
+            "expr/stance_dist": float(stance_sep_dist.detach().mean().item()),
         }
         return total, metrics
 
@@ -384,49 +534,58 @@ class ExpressiveStyleScheduler:
         if seed is not None:
             self._rng = np.random.default_rng(seed)
         self.current_emotion: int = 0
+        self.current_stance: int = 0
         self.current_style: int = 0
         self.current_noise: np.ndarray = np.zeros((2,), dtype=np.float32)
         self.style_hold_until: float = -10.0
-        self.last_style_per_emotion: dict[int, int] = {}
-        self.style_visit_counts: dict[tuple[int, int], int] = {}
+        self.last_style_per_key: dict[tuple[int, int], int] = {}
+        self.style_visit_counts: dict[tuple[int, int, int], int] = {}
         self._prev_motor: np.ndarray | None = None
         self._last_time: float = -10.0
 
-    def _pick_non_repeating_style(self, emotion_id: int) -> tuple[int, np.ndarray]:
+    def _pick_non_repeating_style(self, emotion_id: int, stance_id: int = 0) -> tuple[int, np.ndarray]:
         """Probabilistically choose a style mode, strongly suppressing immediate repetition."""
-        prev_s = self.last_style_per_emotion.get(emotion_id, -1)
+        key = (int(emotion_id), int(stance_id))
+        prev_s = self.last_style_per_key.get(key, -1)
         weights = np.ones((self.num_styles,), dtype=np.float64)
         for s in range(self.num_styles):
-            visits = self.style_visit_counts.get((emotion_id, s), 0)
+            visits = self.style_visit_counts.get((key[0], key[1], s), 0)
             weights[s] = 1.0 / (1.0 + 0.45 * visits)
             if s == prev_s:
-                # Near-zero chance of repeating exact same style back-to-back!
                 weights[s] *= 0.04
         probs = weights / weights.sum()
         chosen = int(self._rng.choice(self.num_styles, p=probs))
-        self.last_style_per_emotion[emotion_id] = chosen
-        self.style_visit_counts[(emotion_id, chosen)] = self.style_visit_counts.get((emotion_id, chosen), 0) + 1
+        self.last_style_per_key[key] = chosen
+        self.style_visit_counts[(key[0], key[1], chosen)] = self.style_visit_counts.get((key[0], key[1], chosen), 0) + 1
         noise = self._rng.normal(0.0, 0.14, size=(2,)).astype(np.float32)
         return chosen, np.clip(noise, -0.35, 0.35)
 
-    def select(self, emotion_id: int, now_sec: float) -> tuple[int, np.ndarray, float]:
+    def select(self, emotion_id: int, now_sec: float, stance_id: int = 0) -> tuple[int, np.ndarray, float]:
         """Return (style_id, style_noise[2], rhythm_phase_rad) with dwell hysteresis & anti-repetition."""
         if now_sec < self._last_time - 0.05:
             self.reset()
         self._last_time = float(now_sec)
 
-        if emotion_id != self.current_emotion or now_sec >= self.style_hold_until:
+        if emotion_id != self.current_emotion or stance_id != self.current_stance or now_sec >= self.style_hold_until:
             self.current_emotion = int(emotion_id)
-            self.current_style, self.current_noise = self._pick_non_repeating_style(self.current_emotion)
-            dwell = float(self._rng.uniform(2.4, 4.2))
+            self.current_stance = int(stance_id)
+            self.current_style, self.current_noise = self._pick_non_repeating_style(
+                self.current_emotion, self.current_stance
+            )
+            dwell = float(self._rng.uniform(2.2, 4.0))
             self.style_hold_until = float(now_sec) + dwell
 
-        # Emotion-appropriate cadence speed (slow for comfort/calm, brisk for joy/startle)
-        freq = {0: 1.6, 1: 4.8, 2: 2.8, 3: 1.4, 4: 2.2, 5: 5.5, 6: 3.2}.get(self.current_emotion, 2.5)
+        # Distinct cadence frequencies per emotion (or brisker nod/shake cadence when stance is active!)
+        if self.current_stance in (1, 2):
+            freq = 6.0 if self.current_stance == 1 else 6.8
+        else:
+            freq = {0: 1.5, 1: 2.6, 2: 5.2, 3: 1.8, 4: 1.2, 5: 5.8, 6: 4.8, 7: 3.6, 8: 2.0}.get(
+                self.current_emotion, 2.4
+            )
         phase = float((now_sec * freq) % (2.0 * math.pi))
         return self.current_style, self.current_noise, phase
 
-    def smooth_motor(self, raw_motor: np.ndarray, alpha: float = 0.42) -> np.ndarray:
+    def smooth_motor(self, raw_motor: np.ndarray, alpha: float = 0.44) -> np.ndarray:
         """Exponentially smooth 7D expressive motor target for fluid crossfades across style transitions."""
         cur = np.clip(np.asarray(raw_motor, dtype=np.float32).reshape(EXPRESSIVE_MOTOR_DIM), -1.0, 1.0)
         if self._prev_motor is None:
@@ -454,7 +613,7 @@ def verify_emotion_non_overlap(
             style_poses = []
             for s in range(policy.num_styles):
                 s_t = torch.tensor([s], device=device)
-                p = policy(z, e_t, s_t, phase).squeeze(0)
+                p = policy(z, e_t, s_t, phase, sample=False).squeeze(0)
                 style_poses.append(p)
             stacked = torch.stack(style_poses, dim=0)
             centroids.append(stacked.mean(dim=0))
@@ -473,3 +632,8 @@ def verify_emotion_non_overlap(
 def emotion_regime_name(regime_id: int) -> str:
     idx = int(np.clip(regime_id, 0, len(EMOTION_REGIMES) - 1))
     return EMOTION_REGIMES[idx]
+
+
+def command_stance_name(stance_id: int) -> str:
+    idx = int(np.clip(stance_id, 0, len(COMMAND_STANCES) - 1))
+    return COMMAND_STANCES[idx]

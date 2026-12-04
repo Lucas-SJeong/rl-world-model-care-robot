@@ -22,6 +22,8 @@ from rl_training.common.schema import (
     RpiBasePacket,
     Stm32BodyPacket,
     appearance_cosine_similarity,
+    get_intimacy_floor,
+    infer_person_role,
     is_name_call,
 )
 
@@ -48,10 +50,12 @@ class StateAggregator:
         self.mic = MicInteractionPacket()
         self.emotion = EmotionInternalState()
         self._has_camera = False
-        self.person_memory: dict[str, dict[str, float]] = {}
+        self.person_memory: dict[str, dict[str, Any]] = {}
         self.appearance_memory: dict[str, np.ndarray] = {}
         self.spatial_visits: dict[tuple[int, int], float] = {}
         self.last_affective: Any = None
+        self.last_organic_emotion: Any = None
+        self.last_owner_interaction_sec: float = 0.0
 
     def reset(self, now_sec: float = 0.0, clear_memory: bool = True) -> None:
         """Reset all whiteboard slots to safe defaults."""
@@ -63,6 +67,8 @@ class StateAggregator:
         self.emotion = EmotionInternalState(stamp=now_sec)
         self._has_camera = False
         self.last_affective = None
+        self.last_organic_emotion = None
+        self.last_owner_interaction_sec = float(now_sec)
         if clear_memory:
             self.person_memory.clear()
             self.appearance_memory.clear()
@@ -140,21 +146,58 @@ class StateAggregator:
         self.emotion.env_familiarity = fam
         return fam
 
+    def set_person_role(self, person_id: str, role: str) -> None:
+        """Explicitly assign relationship role ('owner' | 'family' | 'visitor' | 'stranger') & enforce intimacy floor."""
+        if not person_id or person_id == "unknown":
+            return
+        self.get_person_memory(person_id, face_match_conf=1.0)
+        entry = self.person_memory[person_id]
+        entry["role"] = infer_person_role(person_id, explicit_role=role)
+        floor = get_intimacy_floor(str(entry["role"]))
+        entry["intimacy"] = float(np.clip(max(float(entry["intimacy"]), floor), floor, 1.0))
+
+    def get_person_role(self, person_id: str) -> str:
+        entry = self.person_memory.get(person_id)
+        if isinstance(entry, dict) and "role" in entry:
+            return str(entry["role"])
+        return infer_person_role(person_id)
+
+    def get_family_mean_intimacy(self) -> float:
+        """Mean intimacy across formed owner/family relationships (drives homeostatic happiness)."""
+        vals = [
+            float(e.get("intimacy", 0.5))
+            for pid, e in self.person_memory.items()
+            if infer_person_role(pid, e.get("role")) in ("owner", "family")
+        ]
+        if vals:
+            return float(np.mean(vals))
+        return float(np.clip(self.emotion.intimacy, 0.0, 1.0))
+
     def get_person_memory(self, person_id: str, face_match_conf: float = 1.0) -> tuple[float, float]:
-        """Return (intimacy, familiarity) for `person_id`; strangers stay low until learned."""
+        """Return (intimacy, familiarity) for `person_id`; enforces owner/family minimum intimacy floors."""
         if not person_id or person_id == "unknown" or face_match_conf < 0.45:
             return 0.15, 0.0
         entry = self.person_memory.get(person_id)
         if entry is None:
+            role = infer_person_role(person_id)
+            floor = get_intimacy_floor(role)
+            init_int = max(floor, 0.78 if role == "owner" else (0.62 if role == "family" else 0.55))
+            init_fam = 0.88 if role == "owner" else (0.76 if role == "family" else 0.70)
             entry = {
-                "intimacy": 0.55,
-                "familiarity": 0.70,
+                "role": role,
+                "intimacy": init_int,
+                "familiarity": init_fam,
                 "trust": 0.60,
                 "interaction_sec": 0.0,
                 "warm_events": 0.0,
                 "negative_events": 0.0,
             }
             self.person_memory[person_id] = entry
+        role = infer_person_role(person_id, entry.get("role"))
+        entry["role"] = role
+        floor = get_intimacy_floor(role)
+        if float(entry["intimacy"]) < floor:
+            entry["intimacy"] = floor
         return float(entry["intimacy"]), float(entry["familiarity"])
 
     def update_person_memory(
@@ -163,14 +206,37 @@ class StateAggregator:
         intimacy_delta: float = 0.0,
         familiarity_delta: float = 0.0,
     ) -> tuple[float, float]:
-        """Update and return per-person (intimacy, familiarity) memory."""
+        """Update and return per-person (intimacy, familiarity) memory while protecting owner/family floors."""
         if not person_id or person_id == "unknown":
             return 0.15, 0.0
         intimacy, familiarity = self.get_person_memory(person_id)
         entry = self.person_memory[person_id]
-        entry["intimacy"] = float(np.clip(intimacy + intimacy_delta, 0.0, 1.0))
+        floor = get_intimacy_floor(self.get_person_role(person_id))
+        entry["intimacy"] = float(np.clip(intimacy + intimacy_delta, floor, 1.0))
         entry["familiarity"] = float(np.clip(familiarity + familiarity_delta, 0.0, 1.0))
-        return entry["intimacy"], entry["familiarity"]
+        return float(entry["intimacy"]), float(entry["familiarity"])
+
+    def attribute_ambiguous_abuse_target(
+        self,
+        candidate_pids: list[str],
+        doa_matched_pid: str | None = None,
+    ) -> str:
+        """Choose which perceived person receives an intimacy-drop event on verbal abuse.
+
+        If acoustic DOA vector cleanly identified `doa_matched_pid`, attribute to them;
+        otherwise (ambiguous speaker even with sound vector), attribute to the perceived
+        person with the LOWER intimacy!
+        """
+        if doa_matched_pid and doa_matched_pid in candidate_pids:
+            return doa_matched_pid
+        if not candidate_pids:
+            return self.camera.person_id or "unknown"
+        return min(
+            candidate_pids,
+            key=lambda pid: (
+                0.15 if pid == "unknown" else self.get_person_memory(pid, face_match_conf=1.0)[0]
+            ),
+        )
 
     def record_social_interaction(
         self,
@@ -204,6 +270,10 @@ class StateAggregator:
         entry.setdefault("interaction_sec", 0.0)
         entry.setdefault("warm_events", 0.0)
         entry.setdefault("negative_events", 0.0)
+        role = self.get_person_role(person_id)
+        intimacy_floor = get_intimacy_floor(role)
+        if role in ("owner", "family") and kind in ("petting", "warm_talk", "plain_chat"):
+            self.last_owner_interaction_sec = max(self.last_owner_interaction_sec, float(self.emotion.stamp))
 
         caution_impulse = 0.0
         if kind == "plain_chat":
@@ -234,19 +304,20 @@ class StateAggregator:
             caution_impulse = -0.09 * scale
         elif kind == "verbal_abuse":
             entry["negative_events"] += 1.0
-            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.14 * scale, 0.0, 1.0))
+            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.14 * scale, intimacy_floor, 1.0))
             entry["trust"] = float(np.clip(entry["trust"] - 0.18 * scale, 0.0, 1.0))
             entry["familiarity"] = float(np.clip(entry["familiarity"] - 0.03 * scale, 0.0, 1.0))
             caution_impulse = 0.26 * scale
         elif kind == "rude_approach":
             entry["negative_events"] += 1.0
-            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.10 * scale, 0.0, 1.0))
+            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.10 * scale, intimacy_floor, 1.0))
             entry["trust"] = float(np.clip(entry["trust"] - 0.14 * scale, 0.0, 1.0))
             caution_impulse = 0.22 * scale
         elif kind == "mild_refusal":
-            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.015 * scale, 0.0, 1.0))
+            entry["intimacy"] = float(np.clip(entry["intimacy"] - 0.015 * scale, intimacy_floor, 1.0))
             caution_impulse = 0.04 * scale
 
+        entry["intimacy"] = float(np.clip(entry["intimacy"], intimacy_floor, 1.0))
         return float(entry["intimacy"]), float(entry["familiarity"]), float(caution_impulse)
 
     def update_wm_surprise(self, raw_surprise: float, alpha: float = 0.30) -> float:

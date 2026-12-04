@@ -18,6 +18,7 @@ import copy
 from dataclasses import dataclass, fields
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -28,8 +29,10 @@ from rl_training.world_model.expressive_motion import (
     ExpressiveStyleScheduler,
     StyleConditionedExpressivePolicy,
     classify_emotion_regime_tensor,
+    command_stance_name,
     decode_expressive_motor,
     emotion_regime_name,
+    infer_emotion_weights_from_state,
 )
 from rl_training.world_model.storm import symexp, symlog, twohot_ce_loss, twohot_decode
 
@@ -245,20 +248,52 @@ class TDMPC2WorldModel(nn.Module):
         now_sec: float,
         expressiveness: float = 0.75,
         tremble_intensity: float = 0.0,
+        emotion_weights: torch.Tensor | Any | None = None,
+        stance_id: int = 0,
+        stochastic: bool = True,
     ) -> ExpressiveMotionOutput:
-        """Evaluate TD-MPC2's RL-trained non-overlapping multi-modal 6-DOF expressive policy."""
+        """Evaluate TD-MPC2's continuous-intersection & stance-conditioned multi-modal 6-DOF policy."""
         if state.ndim == 1:
             state = state.unsqueeze(0)
         if intent is not None and intent.ndim == 1:
             intent = intent.unsqueeze(0)
         z = self.encode(state, intent)
-        emo_id_t = classify_emotion_regime_tensor(state)
-        emo_id = int(emo_id_t[0].item())
-        style_id, style_noise_np, phase_rad = scheduler.select(emo_id, now_sec)
+
+        if emotion_weights is not None:
+            emo_w = (
+                emotion_weights.to(device=state.device, dtype=state.dtype)
+                if isinstance(emotion_weights, torch.Tensor)
+                else torch.as_tensor(emotion_weights, device=state.device, dtype=state.dtype)
+            )
+            if emo_w.ndim == 1:
+                emo_w = emo_w.unsqueeze(0)
+        else:
+            emo_w = infer_emotion_weights_from_state(state)
+
+        # Determine dominant & overlapping secondary emotion from continuous weights
+        w_np = emo_w[0].detach().cpu().numpy().astype(np.float32)
+        active_slice = w_np[1:]
+        order = active_slice.argsort()[::-1]
+        top_idx = int(order[0])
+        sec_idx = int(order[1])
+        dom_id = (top_idx + 1) if float(active_slice[top_idx]) >= 0.20 else 0
+        sec_name = emotion_regime_name(sec_idx + 1) if float(active_slice[sec_idx]) >= 0.20 else "none"
+
+        st_id = int(stance_id)
+        style_id, style_noise_np, phase_rad = scheduler.select(dom_id, now_sec, stance_id=st_id)
         style_t = torch.tensor([style_id], device=state.device, dtype=torch.long)
+        stance_t = torch.tensor([st_id], device=state.device, dtype=torch.long)
         phase_t = torch.tensor([[phase_rad]], device=state.device, dtype=state.dtype)
         noise_t = torch.tensor(style_noise_np, device=state.device, dtype=state.dtype).unsqueeze(0)
-        raw_motor = self.expressive_policy(z, emo_id_t, style_t, phase_t, noise_t).squeeze(0).cpu().numpy()
+
+        raw_motor = (
+            self.expressive_policy(
+                z, emo_w, style_t, phase_t, style_noise=noise_t, stance_id=stance_t, sample=stochastic
+            )
+            .squeeze(0)
+            .cpu()
+            .numpy()
+        )
         smooth_m = scheduler.smooth_motor(raw_motor)
         arm_pose, neck_yaw_mod, neck_pitch_mod, body_sway = decode_expressive_motor(
             smooth_m,
@@ -267,9 +302,12 @@ class TDMPC2WorldModel(nn.Module):
             sim_time=now_sec,
         )
         return ExpressiveMotionOutput(
-            emotion_regime_id=emo_id,
-            emotion_regime=emotion_regime_name(emo_id),
+            emotion_regime_id=dom_id,
+            emotion_regime=emotion_regime_name(dom_id),
+            secondary_regime=sec_name,
             style_id=style_id,
+            command_stance=command_stance_name(st_id),
+            emotion_weights=w_np,
             motor_norm=smooth_m,
             arm_pose_rad=arm_pose,
             neck_yaw_mod_rad=neck_yaw_mod,

@@ -479,3 +479,52 @@ def test_reid_lookalike_mismatch_name_call_and_multimodal_expressive_tdmpc2() ->
         _, _, _, _, inf = env.step(np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32))
     assert inf["name_call_active"] and inf["emotion_regime"] == ex.emotion_regime
     env.close()
+
+
+def test_organic_emotions_intimacy_floors_command_stance_and_owner_call_resume() -> None:
+    """Verify portable 8-emotion intersections, owner/family intimacy floors, ambiguous abuse attribution, and owner call -> eps-delta resume."""
+    from rl_training.common.organic_emotions import OrganicEmotionEngine
+    from rl_training.common.schema import INTIMACY_FLOOR_FAMILY, INTIMACY_FLOOR_OWNER, TOTAL_ACTION_DIM
+    from rl_training.common.state_aggregator import StateAggregator
+    from rl_training.envs.gazebo_care_env import GazeboCareEnv, MockGazeboBackend
+
+    agg = StateAggregator()
+    agg.set_person_role("elder_01", "owner")
+    agg.set_person_role("family_01", "family")
+    agg.set_person_role("visitor_01", "visitor")
+    for _ in range(20):
+        agg.record_social_interaction("elder_01", "verbal_abuse", intensity=1.4)
+        agg.record_social_interaction("family_01", "verbal_abuse", intensity=1.4)
+        agg.record_social_interaction("visitor_01", "verbal_abuse", intensity=1.4)
+    assert agg.get_person_memory("elder_01")[0] >= INTIMACY_FLOOR_OWNER - 1e-6
+    assert INTIMACY_FLOOR_FAMILY - 1e-6 <= agg.get_person_memory("family_01")[0] < agg.get_person_memory("elder_01")[0]
+    assert agg.get_person_memory("visitor_01")[0] < INTIMACY_FLOOR_FAMILY
+    assert agg.attribute_ambiguous_abuse_target(["elder_01", "visitor_01"], doa_matched_pid=None) == "visitor_01"
+
+    eng = OrganicEmotionEngine(seed=1)
+    st_ov = eng.evaluate_command_stance(now_sec=1.0, speaker_intimacy=0.85, condition_count=4, stochastic=False)
+    assert st_ov == "refuse" and eng.emo[eng.IDX_DIZZY] >= 0.50
+
+    mock = MockGazeboBackend(initial_min_lidar=2.5, robot_model_name="waffle")
+    env = GazeboCareEnv(
+        backend=mock, max_steps=140, fall_episode_prob=0.0, step_dt=0.01,
+        world_profile="unseen_studio", world_file=LIDAR_PKG_DIR / "worlds" / "unseen_studio.world",
+    )
+    env.reset(seed=5, options={"persona": "normal_chat", "scenario": "novel_with_family"})
+    env.activity_phase = "explore"
+    mock.set_entity_pose("waffle", -2.7, -2.5, 0.02, 0.0, 0.0, 0.0)
+    env.elder_x, env.elder_y, env.elder_yaw = -1.6, -2.5, math.pi
+    env._elder_walk_wps = []
+    env.trigger_name_call(text="모비야!", bearing_rad=0.0)
+    env._sync_sensors()
+    _, _, _, _, inf1 = env.step(np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32))
+    assert inf1["activity_phase"] == "owner_call_interact"
+    assert inf1["gaze_behavior"] in ("face_lock", "body_lock")
+    resumed = False
+    for _ in range(72):
+        _, _, _, _, inf_l = env.step(np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32))
+        if inf_l["owner_call_resumed_explore"]:
+            resumed = True
+            break
+    assert resumed
+    env.close()

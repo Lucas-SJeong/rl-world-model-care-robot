@@ -46,17 +46,26 @@ APPEARANCE_DIM = 8  # Lightweight normalized appearance signature (outfit color/
 NUM_INTENTS = 6  # WAIT, APPROACH, OBSERVE, GREET, CHECK_FALL, SEEK_COVER_OR_COWER
 CONT_ACTION_DIM = 5  # dist_offset, neck_yaw, neck_pitch, expressiveness, motion_speed_scale
 TOTAL_ACTION_DIM = NUM_INTENTS + CONT_ACTION_DIM  # 11
-NUM_EMOTION_REGIMES = 7  # Mutually-exclusive expressive regimes (zero pose overlap across regimes)
-NUM_EXPRESSION_STYLES = 4  # Distinct RL-learned multi-modal style behaviors per emotion regime
+NUM_EMOTION_REGIMES = 9  # calm + 8 organic emotions (continuous intersections supported!)
+NUM_EXPRESSION_STYLES = 4  # Distinct RL-learned multi-modal style behaviors per emotion/stance
+NUM_COMMAND_STANCES = 3  # 0=none, 1=affirm (긍정), 2=refuse (부정)
 EMOTION_REGIMES = (
     "calm",
-    "joy_affection",
-    "curious_playful",
-    "comfort_empathy",
-    "wary_cautious",
-    "startled_fear",
-    "panic_cower",
+    "head_tilt",
+    "dizzy",
+    "sulky",
+    "gloom_sad",
+    "surprise",
+    "joy",
+    "fear",
+    "happiness",
 )
+COMMAND_STANCES = ("none", "affirm", "refuse")
+
+# Role-based minimum intimacy floors (owner & family never drop below their protective floor)
+INTIMACY_FLOOR_OWNER = 0.45
+INTIMACY_FLOOR_FAMILY = 0.28
+INTIMACY_FLOOR_OTHER = 0.00
 
 # Real Mobi CAD & Notion confirmed hardware specs (origin/feat/cad-assembly + 시스템 구성 확정본)
 NECK_HALF_RANGE_RAD = 1.5707963267948966  # +/- 90 deg pan servo cable-safe range
@@ -250,6 +259,8 @@ class RobotCommand:
     # Style-conditioned multi-modal expressive 6-DOF motion fields (TD-MPC2 expressive actor)
     emotion_regime: str = "calm"
     expression_style_id: int = 0
+    command_stance: str = "none"  # "none" | "affirm" | "refuse"
+    emotion_blend: tuple[float, ...] | None = None  # Continuous 8D/9D intersecting emotion intensities
     arm_pose_rad: tuple[float, float, float, float] | None = None
     body_sway_rps: float = 0.0
 
@@ -395,6 +406,97 @@ def is_name_call(text: str) -> bool:
         return False
     call_kw = ("모비야", "모비", "이리와", "이리 와", "여기 와", "여기와", "mobi")
     return any(k in cleaned for k in call_kw)
+
+
+def infer_person_role(person_id: str, explicit_role: str | None = None) -> str:
+    """Infer relationship role ('owner' | 'family' | 'visitor' | 'stranger') for intimacy floor rules."""
+    if explicit_role in ("owner", "family", "visitor", "stranger"):
+        return explicit_role
+    pid = (person_id or "").strip().lower()
+    if pid in ("elder_01", "owner", "owner_01", "master"):
+        return "owner"
+    if pid.startswith("family") or pid in ("mom", "dad", "son", "daughter", "spouse"):
+        return "family"
+    if not pid or pid == "unknown" or pid.startswith("stranger"):
+        return "stranger"
+    return "visitor"
+
+
+def get_intimacy_floor(role: str) -> float:
+    """Return protected minimum intimacy floor: owner > family > other (0.0)."""
+    if role == "owner":
+        return INTIMACY_FLOOR_OWNER
+    if role == "family":
+        return INTIMACY_FLOOR_FAMILY
+    return INTIMACY_FLOOR_OTHER
+
+
+def analyze_command_utterance(text: str) -> dict[str, Any]:
+    """Analyze a Korean/English utterance for command requests, clarity, and multi-condition overload.
+
+    Returns dict:
+      - is_call: bool ("모비야" name call)
+      - is_command: bool (explicit actionable request like "따라와", "앉아", "노래해", "가져와")
+      - condition_count: int (estimated number of simultaneous/chained requirements; >=3 -> dizzy overload!)
+      - unclear: bool (gibberish / ambiguous / uninterpretable meaning -> head_tilt)
+      - is_unsafe_request: bool (harmful / impossible demand -> organic refuse)
+    """
+    raw = (text or "").strip()
+    cleaned = raw.lower()
+    if not cleaned:
+        return {"is_call": False, "is_command": False, "condition_count": 0, "unclear": False, "is_unsafe_request": False}
+
+    called = is_name_call(cleaned)
+    cmd_kw = (
+        "따라와",
+        "따라 와",
+        "이리와",
+        "이리 와",
+        "가자",
+        "찾아",
+        "보여줘",
+        "춤춰",
+        "노래",
+        "앉아",
+        "돌아",
+        "기다려",
+        "멈춰",
+        "가져와",
+        "불 켜",
+        "불 꺼",
+        "해줘",
+        "해 줘",
+        "부탁",
+        "follow",
+        "come",
+        "stop",
+    )
+    unsafe_kw = ("부딪혀", "떨어져", "뛰어내려", "때려", "망가뜨려", "불 질러", "위험하게")
+    # Count chained connectors / multiple distinct verbs/clauses for cognitive overload detection
+    clause_seps = ("그리고", "하고", "면서", "다음에", "동시에", "또", ",", "and", "then")
+    sep_hits = sum(cleaned.count(s) for s in clause_seps)
+    cmd_hits = sum(1 for k in cmd_kw if k in cleaned)
+    condition_count = max(cmd_hits, (1 + sep_hits) if (cmd_hits > 0 and sep_hits > 0) else 0)
+    if len(cleaned) >= 48 and sep_hits >= 2:
+        condition_count = max(condition_count, 3)
+
+    is_cmd = cmd_hits > 0
+    is_unsafe = any(k in cleaned for k in unsafe_kw)
+
+    # Detect uninterpretable / garbled / cryptic utterances (exclude normal known greetings/abuse/warm/commands)
+    sentiment, kind = classify_social_feedback(cleaned)
+    known_meaning = called or is_cmd or is_unsafe or kind in ("verbal_abuse", "mild_refusal", "warm_talk") or sentiment != 0.0
+    unclear_kw = ("??", "어...", "음...", "뭐였지", "어쩌고", "저쩌고", "블라", "asdf", "ㅁㄴㅇㄹ", "흐음")
+    unclear = (not known_meaning) and (
+        any(k in cleaned for k in unclear_kw) or len(cleaned) <= 2 or (kind == "plain_chat" and "?" in cleaned and len(cleaned) > 12)
+    )
+    return {
+        "is_call": called,
+        "is_command": is_cmd,
+        "condition_count": int(condition_count),
+        "unclear": bool(unclear),
+        "is_unsafe_request": bool(is_unsafe),
+    }
 
 
 def default_appearance_signature(person_id: str, variant: int = 0) -> tuple[float, ...]:

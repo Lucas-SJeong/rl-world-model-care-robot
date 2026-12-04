@@ -41,6 +41,7 @@ from rl_training.common.people_tracker import (
     PerceptionSummary,
     ScenePersonTruth,
 )
+from rl_training.common.organic_emotions import OrganicEmotionEngine
 from rl_training.common.safety_shield import SafetyShield
 from rl_training.common.schema import (
     DEPTH_GRID_SIZE,
@@ -66,6 +67,7 @@ from rl_training.common.schema import (
     MicInteractionPacket,
     RpiBasePacket,
     Stm32BodyPacket,
+    analyze_command_utterance,
     classify_social_feedback,
     compute_penguin_arm_pose,
     decode_raw_action,
@@ -1004,6 +1006,129 @@ class GazeboCareEnv(gym.Env):
         self._pending_expressive_motion: Any = None
         self._last_expressive_regime: str = "calm"
         self._last_expressive_style: int = 0
+        self.organic_emotions = OrganicEmotionEngine()
+        self._owner_call_stage: str = "none"  # "none" | "seeking" | "interacting"
+        self._owner_call_arrived_sec: float = -100.0
+        self._owner_call_idle_sec: float = 0.0
+        self._owner_call_followup_received: bool = False
+        self._owner_call_resumed_explore: bool = False
+        self._last_command_stance: str = "none"
+
+    def get_organic_emotion_context(self) -> tuple[np.ndarray, int]:
+        """Return (continuous 9D intersecting emotion vector, command_stance_id) for TD-MPC2 expressive actor."""
+        snap = self.organic_emotions.last_snapshot
+        return snap.emotion_vector.copy(), int(snap.command_stance_id)
+
+    def receive_utterance(
+        self,
+        text: str,
+        speaker_pid: str | None = None,
+        doa_bearing_rad: float | None = None,
+    ) -> dict[str, Any]:
+        """Process an incoming utterance organically:
+          - Name call ('모비야!') -> enter owner_call_seek
+          - Verbal abuse -> ambiguous-speaker attribution to LOWER intimacy person if DOA cannot disambiguate,
+            respecting owner/family intimacy floors, shifting sulky <-> gloom_sad by speaker intimacy!
+          - Praise / warm talk -> organic joy + life satisfaction boost
+          - Commands -> organic affirm/refuse stance; >=3 simultaneous demands -> dizzy overload;
+            unclear meaning -> head_tilt!
+        """
+        telem = self.backend.get_telemetry()
+        cmd_info = analyze_command_utterance(text)
+        _sentiment, social_kind = classify_social_feedback(text)
+
+        perceived_pids = [tr.resolved_person_id for tr in self.people_tracker.tracks.values()]
+        if not perceived_pids and self.last_person_visible:
+            perceived_pids = [self.aggregator.camera.person_id or "unknown"]
+
+        doa_pid: str | None = None
+        if doa_bearing_rad is not None:
+            found = self.people_tracker.find_known_person_along_bearing(
+                telem.robot_x, telem.robot_y, telem.robot_yaw + float(doa_bearing_rad), max_angle_err_rad=0.40
+            )
+            if found is not None:
+                others_in_cone = [
+                    tr.resolved_person_id
+                    for tr in self.people_tracker.tracks.values()
+                    if tr.resolved_person_id != found[0]
+                    and abs(
+                        self._wrap_angle(
+                            math.atan2(tr.y - telem.robot_y, tr.x - telem.robot_x)
+                            - (telem.robot_yaw + float(doa_bearing_rad))
+                        )
+                    )
+                    <= 0.45
+                ]
+                if not others_in_cone:
+                    doa_pid = found[0]
+
+        if speaker_pid is not None:
+            target_pid = speaker_pid
+        elif social_kind == "verbal_abuse":
+            target_pid = self.aggregator.attribute_ambiguous_abuse_target(perceived_pids, doa_matched_pid=doa_pid)
+        else:
+            target_pid = doa_pid or (perceived_pids[0] if perceived_pids else (self.aggregator.camera.person_id or "unknown"))
+
+        sp_intimacy = (
+            0.15
+            if target_pid == "unknown"
+            else self.aggregator.get_person_memory(target_pid, face_match_conf=1.0)[0]
+        )
+
+        if self._owner_call_stage == "interacting":
+            self._owner_call_followup_received = True
+            self._owner_call_idle_sec = 0.0
+            self.speak_timer = max(self.speak_timer, 1.5)
+
+        stance = "none"
+        if cmd_info["is_call"] and not cmd_info["is_command"] and social_kind != "verbal_abuse":
+            self.trigger_name_call(text=text, bearing_rad=doa_bearing_rad, caller_hint_id=target_pid)
+        if social_kind == "verbal_abuse":
+            new_int, new_fam, imp = self.aggregator.record_social_interaction(target_pid, "verbal_abuse", dt=self.DT)
+            if target_pid == (self.aggregator.camera.person_id or ""):
+                self.intimacy, self.person_familiarity = new_int, new_fam
+            self._pending_caution_impulse += imp
+            self._last_social_event = "verbal_abuse"
+            self.organic_emotions.record_verbal_abuse(
+                speaker_intimacy=sp_intimacy,
+                env_familiarity=self.env_familiarity,
+                crowd_size=max(1, len(perceived_pids)),
+            )
+            self.aggregator.mic.utterance_sentiment = -1.0
+            self.aggregator.mic.utterance_stamp = self.sim_time
+            self.aggregator.mic.last_utterance_text = text
+        elif social_kind == "warm_talk" and not cmd_info["is_command"]:
+            new_int, new_fam, imp = self.aggregator.record_social_interaction(target_pid, "warm_talk", dt=self.DT)
+            if target_pid != "unknown":
+                self.intimacy, self.person_familiarity = new_int, new_fam
+            self._pending_caution_impulse += imp
+            self._last_social_event = "warm_talk"
+            self.organic_emotions.record_praise_or_pet(1.0)
+            self.aggregator.mic.utterance_sentiment = 1.0
+            self.aggregator.mic.utterance_stamp = self.sim_time
+            self.aggregator.mic.last_utterance_text = text
+        elif cmd_info["is_command"] or cmd_info["unclear"] or cmd_info["is_unsafe_request"] or cmd_info["condition_count"] >= 3:
+            stance = self.organic_emotions.evaluate_command_stance(
+                now_sec=self.sim_time,
+                speaker_intimacy=sp_intimacy,
+                condition_count=int(cmd_info["condition_count"]),
+                is_unsafe=bool(cmd_info["is_unsafe_request"]),
+                unclear=bool(cmd_info["unclear"]),
+                stochastic=True,
+            )
+            self._last_command_stance = stance
+            if stance == "affirm":
+                self.organic_emotions.record_small_win(0.6)
+            self.aggregator.mic.last_utterance_text = text
+            self.aggregator.mic.utterance_stamp = self.sim_time
+
+        self.aggregator.last_organic_emotion = self.organic_emotions.last_snapshot
+        return {
+            "attributed_pid": target_pid,
+            "social_kind": social_kind,
+            "command_stance": stance,
+            "command_info": cmd_info,
+        }
 
     def set_expressive_motion(self, expr_out: Any) -> None:
         """Accept latest TD-MPC2 Style-Conditioned 6-DOF expressive motion output for next tick."""
@@ -1047,8 +1172,15 @@ class GazeboCareEnv(gym.Env):
         if self.is_plan_home:
             self._plan_doorway_path(telem.robot_x, telem.robot_y, bx, by, for_fall=False)
             self._last_replan_step = self.step_count
-            if self.activity_phase == "explore":
-                self.activity_phase = "return_to_owner"
+        if not self.is_stranger_episode:
+            self._owner_call_stage = "seeking"
+            self._owner_call_idle_sec = 0.0
+            self._owner_call_followup_received = False
+            self._owner_call_resumed_explore = False
+            self.activity_phase = "owner_call_seek"
+            self._phase_elapsed_sec = 0.0
+            self.aggregator.last_owner_interaction_sec = self.sim_time
+            self.organic_emotions.record_praise_or_pet(0.45)
         return bx, by
 
     def update_world_model_prediction(
@@ -1831,6 +1963,18 @@ class GazeboCareEnv(gym.Env):
         self._pending_expressive_motion = None
         self._last_expressive_regime = "calm"
         self._last_expressive_style = 0
+        self.organic_emotions.reset(
+            init_happiness=0.20 if (is_novel_room or self.is_stranger_episode) else 0.58,
+            init_joy=0.25 if (is_novel_room or self.is_stranger_episode) else 0.42,
+            init_fear=0.45 if (is_novel_room or self.is_stranger_episode) else 0.05,
+            seed=int(self.np_random.integers(0, 2**31 - 1)),
+        )
+        self._owner_call_stage = "none"
+        self._owner_call_arrived_sec = -100.0
+        self._owner_call_idle_sec = 0.0
+        self._owner_call_followup_received = False
+        self._owner_call_resumed_explore = False
+        self._last_command_stance = "none"
 
         self.elder_fall_hold = 0.0
         self.fall_verified = False
@@ -1859,6 +2003,7 @@ class GazeboCareEnv(gym.Env):
             self.aggregator.register_person_appearance(self.lookalike_of_pid, ref_sig)
         if "elder_01" not in self.aggregator.person_memory:
             self.aggregator.person_memory["elder_01"] = {
+                "role": "owner",
                 "intimacy": 0.78,
                 "familiarity": 0.88,
                 "trust": 0.85,
@@ -1866,8 +2011,19 @@ class GazeboCareEnv(gym.Env):
                 "warm_events": 4.0,
                 "negative_events": 0.0,
             }
+        if "family_01" not in self.aggregator.person_memory:
+            self.aggregator.person_memory["family_01"] = {
+                "role": "family",
+                "intimacy": 0.65,
+                "familiarity": 0.78,
+                "trust": 0.75,
+                "interaction_sec": 15.0,
+                "warm_events": 2.0,
+                "negative_events": 0.0,
+            }
         if "visitor_01" not in self.aggregator.person_memory:
             self.aggregator.person_memory["visitor_01"] = {
+                "role": "visitor",
                 "intimacy": 0.24,
                 "familiarity": 0.25,
                 "trust": 0.30,
@@ -1948,6 +2104,62 @@ class GazeboCareEnv(gym.Env):
 
         owner_seen = self.last_person_visible and (not self.is_stranger_episode)
         owner_dist = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
+
+        if self.activity_phase == "owner_call_seek":
+            if owner_seen and owner_dist <= 1.60:
+                self.activity_phase = "owner_call_interact"
+                self._owner_call_stage = "interacting"
+                self._owner_call_arrived_sec = self.sim_time
+                self._owner_call_idle_sec = 0.0
+                self._phase_elapsed_sec = 0.0
+                self._wander_goal = None
+                self.aggregator.last_owner_interaction_sec = self.sim_time
+                self.organic_emotions.record_small_win(0.85)
+                self._last_patrol_mode = "owner_call_interact"
+            elif self._phase_elapsed_sec >= 24.0:
+                self._owner_call_stage = "none"
+                self.aggregator.clear_name_call()
+                self.belief.clear_name_call()
+                self.activity_phase = "explore"
+                self._owner_call_resumed_explore = True
+                self._phase_elapsed_sec = 0.0
+                self._phase_dwell_target_sec = float(self.np_random.uniform(15.0, 26.0))
+                self._wander_goal = None
+                self._last_patrol_mode = "epsilon_explore"
+            return
+        if self.activity_phase == "owner_call_interact":
+            if self.speak_timer > 0.0:
+                self._owner_call_idle_sec = 0.0
+                self.aggregator.last_owner_interaction_sec = self.sim_time
+            else:
+                self._owner_call_idle_sec += self.DT
+                # Called Mobi without giving any follow-up request -> organic head_tilt (갸우뚱)!
+                if (
+                    (not self._owner_call_followup_received)
+                    and 4.45 <= self._owner_call_idle_sec <= 4.60
+                ):
+                    self.organic_emotions.record_unclear_or_idle_call(overload_conditions=0)
+
+            done_threshold = 3.0 if self._owner_call_followup_received else 6.2
+            if self._owner_call_idle_sec >= done_threshold:
+                self._owner_call_stage = "none"
+                self.aggregator.clear_name_call()
+                self.belief.clear_name_call()
+                self._phase_elapsed_sec = 0.0
+                self._wander_goal = None
+                # Resume existing epsilon-delta exploration algorithm!
+                eps = max(0.55, float(self.affective.last_snapshot.explore_epsilon))
+                if float(self.np_random.random()) < eps:
+                    self.activity_phase = "explore"
+                    self._phase_dwell_target_sec = float(self.np_random.uniform(15.0, 26.0))
+                    self._last_patrol_mode = "epsilon_explore"
+                    self._owner_call_resumed_explore = True
+                else:
+                    self.activity_phase = "companion"
+                    self._phase_dwell_target_sec = float(self.np_random.uniform(18.0, 32.0))
+                    self._last_patrol_mode = "family_vicinity"
+                    self._owner_call_resumed_explore = True
+            return
 
         if self.activity_phase == "return_to_owner":
             # Strictly require visual camera recognition of the owner before switching to companion!
@@ -2081,6 +2293,43 @@ class GazeboCareEnv(gym.Env):
         self.aggregator.emotion.env_familiarity = self.env_familiarity
         self.aggregator.emotion.wm_surprise = self.wm_surprise
         self.aggregator.emotion.person_familiarity = self.person_familiarity
+
+        owner_threat = 1.0 if self.elder_falling else (0.55 if (self.is_stranger_episode and self.num_people >= 3) else 0.0)
+        self_threat = float(
+            np.clip(
+                max(
+                    1.0 if telem.min_lidar_dist_m < 0.34 else 0.0,
+                    0.85 if (self.is_stranger_episode and self.num_people >= 2 and self.caution >= 0.65) else 0.0,
+                    0.75 if (loud_active and self.caution >= 0.55) else 0.0,
+                ),
+                0.0,
+                1.0,
+            )
+        )
+        org_snap = self.organic_emotions.step(
+            now_sec=self.sim_time,
+            dt=self.DT,
+            wm_surprise=self.wm_surprise,
+            env_familiarity=self.env_familiarity,
+            caution=self.caution,
+            primary_intimacy=self.intimacy,
+            family_mean_intimacy=self.aggregator.get_family_mean_intimacy(),
+            since_owner_interaction_sec=max(0.0, self.sim_time - self.aggregator.last_owner_interaction_sec),
+            loud_sound_energy=loud_energy,
+            owner_threat=owner_threat,
+            self_threat=self_threat,
+            identity_mismatch=bool(self.aggregator.camera.identity_mismatch),
+            call_idle_sec=self._owner_call_idle_sec if (self._owner_call_stage == "interacting" and not self._owner_call_followup_received) else 0.0,
+            stochastic=True,
+        )
+        self.aggregator.last_organic_emotion = org_snap
+        self._last_command_stance = org_snap.command_stance
+        self.joy = float(np.clip(0.5 * self.joy + 0.5 * max(org_snap.joy, org_snap.happiness), 0.0, 1.0))
+        self.gloom = float(np.clip(0.5 * self.gloom + 0.5 * max(org_snap.gloom_sad, 0.75 * org_snap.sulky), 0.0, 1.0))
+        self.worry = float(np.clip(0.5 * self.worry + 0.5 * org_snap.fear, 0.0, 1.0))
+        self.aggregator.emotion.joy = self.joy
+        self.aggregator.emotion.gloom = self.gloom
+        self.aggregator.emotion.worry = self.worry
 
     def step(
         self, action: np.ndarray
@@ -2251,6 +2500,55 @@ class GazeboCareEnv(gym.Env):
             self.neck_pitch = fallen_pitch
             self.backend.send_neck_yaw(lock_yaw)
             self.backend.send_neck_pitch(fallen_pitch)
+        elif self.activity_phase in ("owner_call_seek", "owner_call_interact") and not self.is_stranger_episode and not cover_eyes_now:
+            # Mandatory gaze lock while seeking/approaching called owner AND throughout conversation:
+            # Aim at owner's FACE if reachable inside CAD tilt limits [-35,+30 deg], else lock onto owner's BODY!
+            self._companion_glance_until_sec = -10.0
+            owner_dist_now = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
+            owner_rel = self._wrap_angle(
+                math.atan2(self.elder_y - telem.robot_y, self.elder_x - telem.robot_x) - telem.robot_yaw
+            )
+            owner_clear_now = self._has_clear_sight(telem.robot_x, telem.robot_y, self.elder_x, self.elder_y)
+            if self.last_person_visible or (owner_clear_now and owner_dist_now <= 4.6):
+                target_yaw = float(np.clip(owner_rel, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+                self.neck_yaw = float(
+                    np.clip(
+                        self.neck_yaw + np.clip(target_yaw - self.neck_yaw, -0.28, 0.28),
+                        -NECK_YAW_LIMIT_RAD,
+                        NECK_YAW_LIMIT_RAD,
+                    )
+                )
+                face_pitch_raw = math.atan2(1.50 - PerceivedPeopleTracker.CAM_Z_M, max(0.35, owner_dist_now))
+                if NECK_PITCH_MIN_RAD <= face_pitch_raw <= NECK_PITCH_MAX_RAD:
+                    aim_p = face_pitch_raw
+                    self._last_gaze_behavior = "face_lock"
+                else:
+                    body_pitch_raw = math.atan2(0.95 - PerceivedPeopleTracker.CAM_Z_M, max(0.35, owner_dist_now))
+                    aim_p = float(np.clip(body_pitch_raw, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
+                    self._last_gaze_behavior = "body_lock"
+                self.neck_pitch = float(
+                    np.clip(
+                        self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.18, 0.18),
+                        NECK_PITCH_MIN_RAD,
+                        NECK_PITCH_MAX_RAD,
+                    )
+                )
+                self.backend.send_neck_yaw(self.neck_yaw)
+                self.backend.send_neck_pitch(self.neck_pitch)
+            elif belief.confidence >= 0.20:
+                self._last_gaze_behavior = "wm_track"
+                wm_rel = self._wrap_angle(
+                    math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
+                )
+                track_yaw = float(np.clip(wm_rel, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+                self.neck_yaw = float(
+                    np.clip(
+                        self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.26, 0.26),
+                        -NECK_YAW_LIMIT_RAD,
+                        NECK_YAW_LIMIT_RAD,
+                    )
+                )
+                self.backend.send_neck_yaw(self.neck_yaw)
         elif unverified_spotted and not cover_eyes_now and perc_pre is not None:
             self._companion_glance_until_sec = -10.0
             self._last_gaze_behavior = "face_check"
@@ -2415,7 +2713,7 @@ class GazeboCareEnv(gym.Env):
             and not cmd.hesitation_pause
             and cmd.motion_style != "cowering"
             and (
-                self.activity_phase in ("explore", "return_to_owner")
+                self.activity_phase in ("explore", "return_to_owner", "owner_call_seek", "owner_call_interact")
                 or (self.activity_phase == "companion" and not self.last_person_visible)
             )
         )
@@ -2584,6 +2882,32 @@ class GazeboCareEnv(gym.Env):
                     lin_x, ang_z = self._follow_waypoints_vel(
                         telem, max_v, max_w, max(0.55, cmd.target_dist_m - 0.10), (belief.x, belief.y)
                     )
+            elif self.activity_phase == "owner_call_seek":
+                self._belief_neck_sweep_ticks = 0
+                tx, ty = (
+                    (self.elder_x, self.elder_y)
+                    if (self.last_person_visible and not self.is_stranger_episode)
+                    else ((belief.x, belief.y) if belief.confidence >= 0.15 else (self.elder_x, self.elder_y))
+                )
+                if not self._waypoints or (self.step_count - self._last_replan_step) >= 16:
+                    self._plan_doorway_path(telem.robot_x, telem.robot_y, tx, ty, for_fall=False)
+                    self._last_replan_step = self.step_count
+                lin_x, ang_z = self._follow_waypoints_vel(telem, max(max_v, 0.22), max_w, 0.90, (tx, ty))
+                self._last_patrol_mode = "owner_call_seek"
+            elif self.activity_phase == "owner_call_interact":
+                self._belief_neck_sweep_ticks = 0
+                owner_rel = self._wrap_angle(
+                    math.atan2(self.elder_y - telem.robot_y, self.elder_x - telem.robot_x) - telem.robot_yaw
+                )
+                owner_dist_i = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
+                if owner_dist_i > 1.45 and abs(owner_rel) < 0.70 and telem.lidar_front_m >= 0.55:
+                    lin_x = float(np.clip(0.35 * (owner_dist_i - 1.05), 0.0, 0.16))
+                elif owner_dist_i < 0.75 and telem.lidar_rear_m >= 0.45:
+                    lin_x = -0.06
+                else:
+                    lin_x = 0.0
+                ang_z = float(np.clip(1.2 * owner_rel, -0.75, 0.75)) if abs(owner_rel) > 0.35 else 0.0
+                self._last_patrol_mode = "owner_call_interact"
             elif self.activity_phase == "companion":
                 if self.last_person_visible:
                     self._belief_neck_sweep_ticks = 0
@@ -3302,6 +3626,13 @@ class GazeboCareEnv(gym.Env):
             "name_call_active": self.aggregator.is_name_call_active(self.sim_time),
             "emotion_regime": self._last_expressive_regime,
             "expression_style_id": self._last_expressive_style,
+            "organic_dominant": self.organic_emotions.last_snapshot.dominant_regime,
+            "organic_secondary": self.organic_emotions.last_snapshot.secondary_regime,
+            "command_stance": self.organic_emotions.last_snapshot.command_stance,
+            "life_satisfaction": round(self.organic_emotions.last_snapshot.life_satisfaction, 3),
+            "attention_deficit": round(self.organic_emotions.last_snapshot.attention_deficit, 3),
+            "owner_call_stage": self._owner_call_stage,
+            "owner_call_resumed_explore": self._owner_call_resumed_explore,
             "is_stranger": is_stranger_perceived,
             "caution": round(self.caution, 3),
             "env_familiarity": round(self.env_familiarity, 3),

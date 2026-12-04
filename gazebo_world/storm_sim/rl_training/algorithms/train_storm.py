@@ -493,6 +493,11 @@ def train(
                     if (tdmpc2_cfg is not None and td_updates > 40)
                     else 0.0
                 )
+                emo_w_cur, stance_cur = (
+                    env.get_organic_emotion_context()
+                    if hasattr(env, "get_organic_emotion_context")
+                    else (None, 0)
+                )
                 step_out = hybrid.act(
                     st_t,
                     pa_t,
@@ -503,6 +508,8 @@ def train(
                     future_horizon=1,
                     mppi_weight=mppi_w,
                     sim_time=float(getattr(env, "sim_time", step * 0.1)),
+                    emotion_weights=emo_w_cur,
+                    command_stance_id=stance_cur,
                 )
                 action = step_out.action
                 online_surprise = step_out.online_surprise

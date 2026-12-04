@@ -145,6 +145,8 @@ class HybridStormTDMPC2:
         future_horizon: int = 1,
         mppi_weight: float | None = None,
         sim_time: float = 0.0,
+        emotion_weights: np.ndarray | torch.Tensor | None = None,
+        command_stance_id: int = 0,
     ) -> HybridStepOutput:
         """Execute one hierarchical tick: STORM v2 intent/context -> TD-MPC2 Safe-MPPI continuous refinement."""
         wm_raw = getattr(self.wm, "_orig_mod", self.wm)
@@ -188,7 +190,7 @@ class HybridStormTDMPC2:
             fused_cont = torch.clamp((1.0 - blend) * storm_cont + blend * mppi_cont, -1.0, 1.0)
             act_t = torch.cat([act_t[:, :NUM_INTENTS], fused_cont], dim=-1)
 
-        # Sample non-overlapping multi-modal 6-DOF expressive motion from TD-MPC2's RL expressive actor
+        # Sample continuous-intersection multi-modal 6-DOF expressive motion from TD-MPC2's RL actor
         expr_out: ExpressiveMotionOutput | None = None
         if self.tdmpc2 is not None:
             exp_gain = float((torch.clamp(act_t[0, NUM_INTENTS + 3], -1.0, 1.0).item() + 1.0) * 0.5)
@@ -201,9 +203,13 @@ class HybridStormTDMPC2:
                 now_sec=sim_time,
                 expressiveness=exp_gain,
                 tremble_intensity=tremble_val,
+                emotion_weights=emotion_weights,
+                stance_id=int(command_stance_id),
+                stochastic=True,
             )
             td_info["expr/regime_id"] = float(expr_out.emotion_regime_id)
             td_info["expr/style_id"] = float(expr_out.style_id)
+            td_info["expr/stance_id"] = float(command_stance_id)
 
         # Predict STORM prior state using the FINAL executed hybrid action (keeps WM 100% consistent!)
         next_prior_logits, decoded_prior_t, h_f, z_f, ctx_f = wm_raw.predict_prior_state(

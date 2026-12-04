@@ -6,7 +6,9 @@ from rl_training.world_model.expressive_motion import (
     ExpressiveStyleScheduler,
     StyleConditionedExpressivePolicy,
     classify_emotion_regime_tensor,
+    command_stance_name,
     decode_expressive_motor,
+    infer_emotion_weights_from_state,
     verify_emotion_non_overlap,
 )
 from rl_training.world_model.hybrid import (

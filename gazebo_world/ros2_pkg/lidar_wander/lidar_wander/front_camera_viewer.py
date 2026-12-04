@@ -61,6 +61,8 @@ GAZE_KO: dict[str, str] = {
     "owner_focus": "주인주시",
     "curious_glance": "주변둘러보기",
     "face_check": "얼굴확인",
+    "face_lock": "얼굴응시",
+    "body_lock": "신체응시",
     "fall_lock": "낙상고정",
     "wm_track": "WM추적",
     "explore_scan": "탐색스캔",
@@ -70,16 +72,32 @@ PHASE_KO: dict[str, str] = {
     "companion": "주인동행",
     "explore": "자유탐험",
     "return_to_owner": "주인복귀",
+    "owner_call_seek": "주인호출탐색",
+    "owner_call_interact": "주인대화중",
 }
 
 REGIME_KO: dict[str, str] = {
     "calm": "평온",
+    "head_tilt": "갸우뚱",
+    "dizzy": "어지러움",
+    "sulky": "삐짐",
+    "gloom_sad": "침울/슬픔",
+    "surprise": "놀람",
+    "joy": "기쁨",
+    "fear": "공포",
+    "happiness": "행복",
+    # Backward-compatible aliases
     "joy_affection": "기쁨",
-    "curious_playful": "호기심",
-    "comfort_empathy": "위로",
+    "curious_playful": "갸우뚱",
+    "comfort_empathy": "침울/슬픔",
     "wary_cautious": "경계",
     "startled_fear": "놀람",
-    "panic_cower": "웅크림",
+    "panic_cower": "공포",
+}
+
+STANCE_KO: dict[str, str] = {
+    "affirm": "긍정(끄덕)",
+    "refuse": "부정(도리도리)",
 }
 
 
@@ -218,9 +236,20 @@ def render_hud_frame(
     neck_deg = float(status.get("neck_yaw_deg", 0.0) or 0.0)
     pitch_deg = float(status.get("neck_pitch_deg", 0.0) or 0.0)
     gest_ko = GESTURE_KO.get(str(status.get("robot_gesture", "none")), "대기")
-    expr_reg = REGIME_KO.get(str(status.get("emotion_regime", "")), "")
+    dom_reg = str(status.get("organic_dominant") or status.get("emotion_regime") or "")
+    sec_reg = str(status.get("organic_secondary", "none") or "none")
+    expr_reg = REGIME_KO.get(dom_reg, "")
+    sec_ko = REGIME_KO.get(sec_reg, "") if sec_reg not in ("none", dom_reg) else ""
     expr_sty = int(status.get("expression_style_id", 0) or 0)
-    arm_lbl = f"{expr_reg}#{expr_sty}" if expr_reg else gest_ko
+    stance_ko = STANCE_KO.get(str(status.get("command_stance", "none")), "")
+    if stance_ko:
+        arm_lbl = f"{stance_ko}#{expr_sty}"
+    elif expr_reg and sec_ko:
+        arm_lbl = f"{expr_reg}+{sec_ko}#{expr_sty}"
+    elif expr_reg:
+        arm_lbl = f"{expr_reg}#{expr_sty}"
+    else:
+        arm_lbl = gest_ko
     draw.rounded_rectangle([(492, 10), (width - 10, 43)], radius=8, fill=(28, 36, 52, 220))
     draw.text((500, 17), f"목 Y:{neck_deg:+4.0f}° P:{pitch_deg:+3.0f}° | {arm_lbl}", fill=(115, 235, 255, 255), font=f_md)
     # Mini yaw gauge bar (+/- 90 deg pan servo range)
