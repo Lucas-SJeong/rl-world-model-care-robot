@@ -122,6 +122,7 @@ HOME_LIVE_CKPT="${HOME}/ros2_ws/src/lidar_wander/models/storm/storm_4060_latest.
 
 if [[ "${SOFTWARE_GL}" == "true" ]]; then
     export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=llvmpipe
 fi
 
 set +u
@@ -292,8 +293,10 @@ case "${MODE}" in
             exit 1
         fi
         if [[ "${DEVICE_OPT}" == "auto" ]] && pgrep -f "rl_training/algorithms/train_storm.py" >/dev/null 2>&1; then
-            echo "[Launcher] 백그라운드 GPU 학습(train_storm.py) 감지 → 학습 OOM 방지를 위해 시뮬레이션 추론을 CPU(12Hz)로 안전 실행합니다."
+            echo "[Launcher] 백그라운드 GPU 학습(train_storm.py) 감지 → 학습 OOM/D3D12 충돌 방지를 위해 추론(CPU 12Hz) + llvmpipe 렌더링으로 안전 실행합니다."
             DEVICE_OPT="cpu"
+            export LIBGL_ALWAYS_SOFTWARE=1
+            export GALLIUM_DRIVER=llvmpipe
         fi
         export DISPLAY="${DISPLAY:-:0}"
         echo "=================================================================="
