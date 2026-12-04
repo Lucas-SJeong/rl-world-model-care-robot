@@ -80,7 +80,15 @@ def load_tdmpc2_checkpoint(
     dst = tdmpc2.state_dict()
     filtered = {}
     loaded, skipped = 0, 0
+    skip_buffers = {
+        "expressive_policy.emotion_anchors",
+        "expressive_policy.emotion_radii",
+        "expressive_policy.style_basis",
+    }
     for k, v in src.items():
+        if k in skip_buffers:
+            skipped += 1
+            continue
         if k in dst and tuple(v.shape) == tuple(dst[k].shape):
             filtered[k] = v
             loaded += 1
@@ -196,6 +204,20 @@ class HybridStormTDMPC2:
             exp_gain = float((torch.clamp(act_t[0, NUM_INTENTS + 3], -1.0, 1.0).item() + 1.0) * 0.5)
             caution_val = float(torch.clamp(state[0, 47], 0.0, 1.0).item())
             tremble_val = float(np.clip((caution_val - 0.60) / 0.40, 0.0, 1.0)) if caution_val >= 0.60 else 0.0
+            # Gate trembling smoothly if organic emotion is still predominantly happy (prevents sudden happy->tremble jump!)
+            if emotion_weights is not None:
+                ew_arr = (
+                    emotion_weights.detach().cpu().numpy().reshape(-1)
+                    if isinstance(emotion_weights, torch.Tensor)
+                    else np.asarray(emotion_weights, dtype=np.float32).reshape(-1)
+                )
+                if ew_arr.size >= 9:
+                    org_fear = float(ew_arr[7])
+                    org_happy = float(ew_arr[8])
+                    if org_happy >= 0.45 and org_fear < 0.50:
+                        tremble_val = 0.0
+                    elif org_fear < 0.55:
+                        tremble_val *= float(np.clip(org_fear / 0.55, 0.0, 1.0))
             expr_out = self.tdmpc2.sample_expressive_motion(
                 state=state,
                 intent=intent_oh,

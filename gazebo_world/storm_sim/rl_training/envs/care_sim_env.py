@@ -685,9 +685,20 @@ class CareSimEnv(gym.Env):
             elif st == 135:
                 self.aggregator.last_owner_interaction_sec = max(0.0, self.sim_time - 120.0)
             elif st == 170:
-                self.aggregator.record_loud_sound(self.sim_time, level=0.92, bearing_rad=0.45)
+                snd_side = 1.0 if float(self.np_random.random()) < 0.5 else -1.0
+                self.aggregator.record_loud_sound(
+                    self.sim_time, level=0.92, bearing_rad=snd_side * float(self.np_random.uniform(0.28, 0.65))
+                )
                 self.wm_surprise = 0.85
-            elif st == 205:
+            elif st == 188:
+                self.num_people = 3
+                self.is_stranger_episode = True
+                self._pending_caution_impulse += 0.30
+                self.wm_surprise = 0.90
+            elif st == 210:
+                self.num_people = 1
+                self.is_stranger_episode = False
+                self._pending_caution_impulse -= 0.40
                 self.organic_emotions.record_praise_or_pet(1.3)
                 self.aggregator.last_owner_interaction_sec = self.sim_time
                 self.elder_mood = 0.75
@@ -811,6 +822,9 @@ class CareSimEnv(gym.Env):
                 reward += 0.14
             if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.04 and abs(self.ang_vel) < 0.35:
                 reward += 0.06
+        elif abs(self.neck_yaw) > 1.32 and cmd.motion_style != "cowering":
+            # Penalize parking/saturating the neck at +/-90 deg hard stop when no person is visible
+            reward -= 0.08
         if self.elder_falling:
             if self.last_person_visible:
                 # Camera visually sees fallen elder -> strongly reward approaching close & keeping camera locked on!

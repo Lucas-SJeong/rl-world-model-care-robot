@@ -61,6 +61,8 @@ class SafetyShield:
         # Probabilistic hesitation beat state (avoids rigid clock modulo while remaining bounded)
         self._hes_pause_until: float = -10.0
         self._hes_cooldown_until: float = -10.0
+        # Smooth rate-limited tremble tracker (prevents unnatural 0.0 -> 0.85 trembling snap!)
+        self._prev_tremble_intensity: float = 0.0
         self._rng: np.random.Generator = np.random.default_rng(seed)
 
     def reset(self, seed: int | None = None) -> None:
@@ -69,6 +71,7 @@ class SafetyShield:
         self._last_stamp = -10.0
         self._hes_pause_until = -10.0
         self._hes_cooldown_until = -10.0
+        self._prev_tremble_intensity = 0.0
         if seed is not None:
             self._rng = np.random.default_rng(seed)
 
@@ -93,25 +96,30 @@ class SafetyShield:
         yielded_to_fall_response = False
         overrides: list[str] = []
 
-        # Base 2-axis neck target from RL policy delta, clamped & slew-limited to real CAD STS3215 range (RL-first!)
+        # Base 2-axis neck target from RL policy delta, clamped & slew-limited to real CAD STS3215 range.
+        # Apply gentle elastic damping when no person is visible so a constant RL bias can NEVER integrate into +/-90 deg!
         rl_yaw_cmd = abs(float(action.neck_yaw_delta_rad))
         rl_pitch_cmd = abs(float(action.neck_pitch_delta_rad))
-        desired_yaw = emo.neck_yaw_rad + float(
-            np.clip(action.neck_yaw_delta_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
-        )
-        desired_pitch = emo.neck_pitch_rad + float(
+        yaw_delta_c = float(np.clip(action.neck_yaw_delta_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD))
+        pitch_delta_c = float(
             np.clip(action.neck_pitch_delta_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
         )
+        if cam.person_detected:
+            desired_yaw = emo.neck_yaw_rad + yaw_delta_c
+        else:
+            desired_yaw = 0.88 * emo.neck_yaw_rad + 0.65 * yaw_delta_c
+        desired_pitch = emo.neck_pitch_rad + pitch_delta_c
 
-        # Gentle 2-axis neck assist ONLY when RL isn't actively steering the neck itself:
+        # Gentle 2-axis neck assist:
+        # - When a person is detected, always blend bearing tracking gently so biased RL deltas never wrench the camera off-target!
         # - For an unverified person (face_match_conf < 0.45), tilt D435 (z=0.436m) toward standing face height (1.50m)
         # - While driving with no person visible, gently tilt slightly down (-10.3 deg) so D435 catches low floor obstacles
         if cam.person_detected:
-            if rl_yaw_cmd < 0.05:
-                yaw_err = float(
-                    np.clip(cam.bearing_rad - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
-                )
-                desired_yaw = 0.70 * desired_yaw + 0.30 * (emo.neck_yaw_rad + yaw_err)
+            yaw_err = float(
+                np.clip(cam.bearing_rad - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
+            )
+            assist_w = 0.30 if rl_yaw_cmd < 0.05 else 0.55
+            desired_yaw = (1.0 - assist_w) * desired_yaw + assist_w * (emo.neck_yaw_rad + yaw_err)
             if rl_pitch_cmd < 0.04 and cam.face_match_conf < 0.45 and cam.fall_prob < 0.5:
                 est_face_pitch = float(
                     np.clip(
@@ -124,15 +132,16 @@ class SafetyShield:
                     np.clip(est_face_pitch - emo.neck_pitch_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
                 )
                 desired_pitch = 0.60 * desired_pitch + 0.40 * (emo.neck_pitch_rad + pitch_step)
-        elif (not stop_wheels) and rl_pitch_cmd < 0.04:
-            floor_step = float(
-                np.clip(
-                    self.DRIVE_FLOOR_SCAN_PITCH_RAD - emo.neck_pitch_rad,
-                    -self.NECK_PITCH_MAX_SLEW_RAD,
-                    self.NECK_PITCH_MAX_SLEW_RAD,
+        elif not stop_wheels:
+            if rl_pitch_cmd < 0.04:
+                floor_step = float(
+                    np.clip(
+                        self.DRIVE_FLOOR_SCAN_PITCH_RAD - emo.neck_pitch_rad,
+                        -self.NECK_PITCH_MAX_SLEW_RAD,
+                        self.NECK_PITCH_MAX_SLEW_RAD,
+                    )
                 )
-            )
-            desired_pitch = 0.75 * desired_pitch + 0.25 * (emo.neck_pitch_rad + floor_step)
+                desired_pitch = 0.75 * desired_pitch + 0.25 * (emo.neck_pitch_rad + floor_step)
 
         target_dist_m = float(
             np.clip(
@@ -181,8 +190,11 @@ class SafetyShield:
         tremble_intensity = 0.0
         startle_reaction = "none"
 
-        # Release committed panic only when fear genuinely subsides and minimum hold elapsed
+        # Release committed panic cleanly when fear genuinely subsides and minimum hold elapsed
         if self._panic_mode != "none" and now_t >= self._panic_until_sec and caution < 0.62 and not loud_active:
+            self._panic_mode = "none"
+        # Also release panic smoothly if caution dropped very low (< 0.35) & owner/soothing restored calm
+        elif self._panic_mode != "none" and caution < 0.35 and not loud_active:
             self._panic_mode = "none"
 
         # Probabilistic organic choice between decisive escape ("flee_to_cover") vs firm eye-covering ("cover_eyes_cower")
@@ -201,19 +213,32 @@ class SafetyShield:
             # Probabilistic draw in the ambiguous intermediate fear/clearance zone
             return "cover_eyes_cower" if float(self._rng.random()) < p_cower else "flee_to_cover"
 
-        if loud_active and caution >= 0.55:
+        # Staged happiness -> surprise -> fear emotional inertia:
+        # When Mobi is currently deeply happy and organic fear has NOT yet built up, a sudden shock
+        # MUST trigger surprise/wary_check first instead of snapping straight into cowering + trembling!
+        org_pre = getattr(agg, "last_organic_emotion", None)
+        happy_inertia_block = (
+            org_pre is not None
+            and self._panic_mode == "none"
+            and float(getattr(org_pre, "happiness", 0.0)) >= 0.42
+            and float(getattr(org_pre, "fear", 0.0)) < 0.48
+            and not (caution >= 0.88 and escape_blocked)
+        )
+
+        if (not happy_inertia_block) and loud_active and caution >= 0.55:
             if caution >= 0.84 or escape_blocked:
                 self._panic_mode = "cover_eyes_cower"
                 self._panic_until_sec = max(self._panic_until_sec, now_t + 2.5)
             elif self._panic_mode == "none":
                 self._panic_mode = _choose_panic_mode()
                 self._panic_until_sec = max(self._panic_until_sec, now_t + 2.8)
-        elif caution >= 0.85 or (caution >= 0.80 and escape_blocked):
+        elif (not happy_inertia_block) and (caution >= 0.85 or (caution >= 0.80 and escape_blocked)):
             # Overwhelming fear (e.g. 3~4 strangers crowding or cornered) -> firmly cover eyes & cower
             self._panic_mode = "cover_eyes_cower"
             self._panic_until_sec = max(self._panic_until_sec, now_t + 2.2)
-        elif (caution >= 0.76 and intent == HighLevelIntent.SEEK_COVER_OR_COWER) or (
-            caution >= 0.82 and not escape_blocked and self._panic_mode == "none"
+        elif (not happy_inertia_block) and (
+            (caution >= 0.76 and intent == HighLevelIntent.SEEK_COVER_OR_COWER)
+            or (caution >= 0.82 and not escape_blocked and self._panic_mode == "none")
         ):
             # High ambient panic -> probabilistically & decisively commit to cover or cower!
             self._panic_mode = _choose_panic_mode()
@@ -494,6 +519,26 @@ class SafetyShield:
             if intent == HighLevelIntent.INITIATE_GREETING:
                 intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
             overrides.append("MIC_SPEECH_LOCK_OR_COOLDOWN")
+
+        # Smooth tremble ramp when organic emotion engine is active so Mobi never snaps abruptly from 0.0
+        # to violent shaking in 1 tick (preserves instant 0.0 reset on emergency/hazard and stateless unit tests!).
+        if is_emergency or is_body_hazard:
+            tremble_intensity = 0.0
+            self._prev_tremble_intensity = 0.0
+        elif org_pre is not None:
+            raw_tr = float(np.clip(tremble_intensity, 0.0, 1.0))
+            if float(getattr(org_pre, "happiness", 0.0)) >= 0.42 and float(getattr(org_pre, "fear", 0.0)) < 0.48:
+                raw_tr = 0.0
+            max_up = 0.11
+            max_dn = 0.16
+            if raw_tr > self._prev_tremble_intensity:
+                tremble_intensity = min(raw_tr, self._prev_tremble_intensity + max_up)
+            else:
+                tremble_intensity = max(raw_tr, self._prev_tremble_intensity - max_dn)
+            self._prev_tremble_intensity = float(np.clip(tremble_intensity, 0.0, 1.0))
+        else:
+            tremble_intensity = float(np.clip(tremble_intensity, 0.0, 1.0))
+            self._prev_tremble_intensity = tremble_intensity
 
         # Priority 4: Final neck servo physical limits
         neck_yaw_rad = float(np.clip(desired_yaw, -self.NECK_YAW_LIMIT, self.NECK_YAW_LIMIT))

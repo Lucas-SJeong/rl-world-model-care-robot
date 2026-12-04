@@ -298,9 +298,15 @@ class OrganicEmotionEngine:
         )
         self.life_satisfaction += (sat_target - self.life_satisfaction) * (1.0 - math.exp(-dt / 25.0))
 
-        # High happiness + high env certainty acts as a genuine resilience buffer against surprise & fear!
-        stability_buffer = float(np.clip(0.55 * float(self.emo[self.IDX_HAPPINESS]) + 0.45 * env_f, 0.0, 1.0))
+        # High happiness + high env certainty acts as a genuine resilience & inertia buffer against surprise & fear!
+        happy_now = float(self.emo[self.IDX_HAPPINESS])
+        stability_buffer = float(np.clip(0.55 * happy_now + 0.45 * env_f, 0.0, 1.0))
         threat_total = float(np.clip(max(o_thr, s_thr) + 0.35 * min(o_thr, s_thr), 0.0, 1.0))
+        acute_shock = max(loud, threat_total)
+
+        # Emotional inertia gate: when Mobi is currently happy, sudden shock triggers SURPRISE first and
+        # drains happiness smoothly; fear ramps up naturally ONLY as happiness subsides & threat persists!
+        fear_inertia_gate = float(np.clip(1.0 - 0.80 * max(0.0, happy_now - 0.28), 0.16, 1.0))
 
         # Compute organic target equilibria for each of the 8 intersecting emotions
         t_head_tilt = float(
@@ -324,17 +330,20 @@ class OrganicEmotionEngine:
         )
         t_surprise = float(
             np.clip(
-                (0.88 * loud + 0.72 * wm_s + (0.85 if identity_mismatch else 0.0))
-                * (1.0 - 0.38 * stability_buffer),
+                (0.92 * loud + 0.74 * wm_s + (0.85 if identity_mismatch else 0.0))
+                * (1.0 - 0.35 * stability_buffer),
                 0.0,
                 1.0,
             )
         )
         t_joy = float(
             np.clip(
-                0.45 * min(1.0, self.recent_praise_load)
-                + 0.42 * min(1.0, self.recent_small_wins)
-                + 0.20 * intim * (1.0 - caut) * (1.0 - self.attention_deficit),
+                (
+                    0.45 * min(1.0, self.recent_praise_load)
+                    + 0.42 * min(1.0, self.recent_small_wins)
+                    + 0.20 * intim * (1.0 - caut) * (1.0 - self.attention_deficit)
+                )
+                * (1.0 - 0.65 * threat_total),
                 0.0,
                 1.0,
             )
@@ -342,7 +351,8 @@ class OrganicEmotionEngine:
         t_fear = float(
             np.clip(
                 (0.58 * threat_total + 0.48 * caut + 0.38 * wm_s * max(0.25, threat_total) + 0.30 * o_thr)
-                * (1.0 - 0.42 * stability_buffer * (1.0 - o_thr)),
+                * (1.0 - 0.42 * stability_buffer * (1.0 - o_thr))
+                * fear_inertia_gate,
                 0.0,
                 1.0,
             )
@@ -352,7 +362,8 @@ class OrganicEmotionEngine:
                 0.55 * self.life_satisfaction
                 + 0.25 * fam_int
                 + 0.25 * env_f * (1.0 - wm_s)
-                - 0.35 * threat_total
+                - 0.62 * threat_total
+                - 0.30 * loud
                 - 0.25 * self.attention_deficit,
                 0.0,
                 1.0,
@@ -365,9 +376,16 @@ class OrganicEmotionEngine:
         )
         # Apply soft intersection coupling matrix so co-occurring emotions mutually reinforce organically
         coupled = np.clip(targets + 0.22 * (self._COUPLING @ self.emo), 0.0, 1.0)
+        # Also apply inertia gate softly to coupled fear when happiness is still high
+        if happy_now >= 0.42 and o_thr < 0.75:
+            coupled[self.IDX_FEAR] = min(float(coupled[self.IDX_FEAR]), float(self.emo[self.IDX_FEAR]) + 0.14)
 
-        # Distinct relaxation time constants: surprise/dizzy/fear react fast; sulky/gloom/happiness evolve smoothly!
-        taus = np.array([2.2, 3.8, 7.5, 9.0, 1.4, 3.2, 2.0, 12.0], dtype=np.float32)
+        # Distinct relaxation time constants:
+        # - surprise reacts briskly (1.15s); fear escalates smoothly (3.0s) instead of jumping instantaneously!
+        # - happiness drains smoothly faster (2.6s) under acute shock so happiness->surprise->fear stages naturally!
+        tau_happy = 2.6 if acute_shock >= 0.45 else 12.0
+        tau_fear = 3.0 if coupled[self.IDX_FEAR] > float(self.emo[self.IDX_FEAR]) else 2.6
+        taus = np.array([2.2, 3.8, 7.5, 9.0, 1.15, 3.0, tau_fear, tau_happy], dtype=np.float32)
         rates = 1.0 - np.exp(-dt / taus)
         noise = (
             self._rng.normal(0.0, 0.015 * math.sqrt(dt), size=(8,)).astype(np.float32)

@@ -107,13 +107,16 @@ def compute_physical_safety_cost(
     is_stranger = states[..., 44]
     stranger_crowd_cost = person_det * is_stranger * torch.sigmoid((1.25 - rel_dist_m) * 6.0)
 
+    # Symmetric neck-yaw anti-saturation regularizer (prevents MPPI from pegging neck at +/-90 deg!)
+    neck_yaw_sat = torch.clamp(F.relu(torch.abs(cont_actions[..., 1]) - 0.65).pow(2) * 0.25, 0.0, 0.12)
+
     if prev_cont_actions is not None:
         jerk = (cont_actions - prev_cont_actions).pow(2).mean(dim=-1)
         jerk_cost = torch.clamp(0.35 * jerk, 0.0, 0.35)
     else:
         jerk_cost = torch.zeros_like(lidar_cost)
 
-    return torch.clamp(lidar_cost + 0.65 * stranger_crowd_cost + jerk_cost, 0.0, 1.0)
+    return torch.clamp(lidar_cost + 0.65 * stranger_crowd_cost + jerk_cost + neck_yaw_sat, 0.0, 1.0)
 
 
 class TDMPC2WorldModel(nn.Module):
@@ -294,7 +297,8 @@ class TDMPC2WorldModel(nn.Module):
             .cpu()
             .numpy()
         )
-        smooth_m = scheduler.smooth_motor(raw_motor)
+        mirrored_m = scheduler.apply_lateral_mirror(raw_motor)
+        smooth_m = scheduler.smooth_motor(mirrored_m)
         arm_pose, neck_yaw_mod, neck_pitch_mod, body_sway = decode_expressive_motor(
             smooth_m,
             expressiveness=expressiveness,

@@ -796,49 +796,49 @@
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>neck_yaw_joint</joint_name>
       <topic>/mobi/neck_yaw_cmd</topic>
-      <p_gain>8.0</p_gain>
-      <i_gain>0.1</i_gain>
-      <d_gain>0.6</d_gain>
+      <p_gain>14.0</p_gain>
+      <i_gain>0.15</i_gain>
+      <d_gain>0.9</d_gain>
     </plugin>
 
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>neck_pitch_joint</joint_name>
       <topic>/mobi/neck_pitch_cmd</topic>
-      <p_gain>12.0</p_gain>
-      <i_gain>0.2</i_gain>
-      <d_gain>0.8</d_gain>
+      <p_gain>18.0</p_gain>
+      <i_gain>0.25</i_gain>
+      <d_gain>1.1</d_gain>
     </plugin>
 
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>left_shoulder_pitch_joint</joint_name>
       <topic>/mobi/left_shoulder_pitch_cmd</topic>
-      <p_gain>8.0</p_gain>
-      <i_gain>0.1</i_gain>
-      <d_gain>0.5</d_gain>
+      <p_gain>14.0</p_gain>
+      <i_gain>0.15</i_gain>
+      <d_gain>0.75</d_gain>
     </plugin>
 
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>left_shoulder_roll_joint</joint_name>
       <topic>/mobi/left_shoulder_roll_cmd</topic>
-      <p_gain>5.0</p_gain>
-      <i_gain>0.05</i_gain>
-      <d_gain>0.35</d_gain>
+      <p_gain>11.0</p_gain>
+      <i_gain>0.10</i_gain>
+      <d_gain>0.55</d_gain>
     </plugin>
 
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>right_shoulder_pitch_joint</joint_name>
       <topic>/mobi/right_shoulder_pitch_cmd</topic>
-      <p_gain>8.0</p_gain>
-      <i_gain>0.1</i_gain>
-      <d_gain>0.5</d_gain>
+      <p_gain>14.0</p_gain>
+      <i_gain>0.15</i_gain>
+      <d_gain>0.75</d_gain>
     </plugin>
 
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>right_shoulder_roll_joint</joint_name>
       <topic>/mobi/right_shoulder_roll_cmd</topic>
-      <p_gain>5.0</p_gain>
-      <i_gain>0.05</i_gain>
-      <d_gain>0.35</d_gain>
+      <p_gain>11.0</p_gain>
+      <i_gain>0.10</i_gain>
+      <d_gain>0.55</d_gain>
     </plugin>
 
   </model>

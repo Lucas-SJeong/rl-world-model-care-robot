@@ -305,46 +305,59 @@ def compute_penguin_arm_pose(
 
     if gesture == "cover_eyes":
         # Protective penguin huddle: swing both arms forward/up, tuck inward within -8 deg CAD clearance
-        lp = 1.72 + shiver
-        rp = 1.72 - shiver
-        lr = -0.12
-        rr = -0.12
+        lp = 1.88 + shiver
+        rp = 1.88 - shiver
+        lr = -0.13
+        rr = -0.13
     elif gesture == "wave":
-        # Friendly greeting wave with right penguin arm raised high
-        lp = 0.14 + 0.10 * exp
-        lr = 0.14
-        rp = 1.55 + 0.20 * exp
-        rr = 0.48 + (0.36 + 0.18 * exp) * float(np.sin(sim_time * 9.5))
+        # Friendly greeting wave with right penguin arm raised high + welcoming left lift
+        lp = 0.34 + 0.18 * exp + 0.16 * float(np.sin(sim_time * 5.0))
+        lr = 0.36 + 0.14 * exp
+        rp = 1.65 + 0.28 * exp
+        rr = 0.68 + (0.48 + 0.24 * exp) * float(np.sin(sim_time * 9.5))
     elif gesture == "flap":
-        # Joyful / affectionate symmetric penguin arm flapping
-        flap_ang = 0.52 + (0.42 + 0.24 * exp) * (0.5 + 0.5 * float(np.sin(sim_time * 11.0)))
-        lp = 0.32 + 0.15 * exp
-        rp = 0.32 + 0.15 * exp
+        # Joyful / affectionate wide symmetric penguin arm flapping
+        flap_ang = 0.72 + (0.58 + 0.28 * exp) * (0.5 + 0.5 * float(np.sin(sim_time * 11.0)))
+        lp = 0.65 + 0.32 * exp + 0.20 * float(np.sin(sim_time * 11.0))
+        rp = 0.65 + 0.32 * exp + 0.20 * float(np.sin(sim_time * 11.0))
         lr = flap_ang
         rr = flap_ang
     elif gesture == "flinch":
-        # Startled sudden outward/upward flinch
-        lp = 0.62 + shiver
-        rp = 0.62 - shiver
-        lr = 0.72
-        rr = 0.72
+        # Startled sudden wide outward/upward flinch
+        lp = 0.82 + shiver
+        rp = 0.82 - shiver
+        lr = 1.18
+        rr = 1.18
+    elif gesture == "nod":
+        # Affirming friendly light arm lift synchronized with head nod
+        lift = 0.35 + 0.28 * exp + 0.22 * float(np.sin(sim_time * 6.5))
+        lp = lift
+        rp = lift
+        lr = 0.38 + 0.22 * float(np.cos(sim_time * 6.5))
+        rr = 0.38 + 0.22 * float(np.cos(sim_time * 6.5))
+    elif gesture == "shake":
+        # Refusal / disagreement: both arms folded firmly back and tucked close
+        lp = -0.78
+        rp = -0.78
+        lr = -0.08
+        rr = -0.08
     elif gesture == "droop":
-        # Wary / sad / cautious: arms tucked slightly back and close to body
-        lp = -0.18 + shiver
-        rp = -0.18 - shiver
-        lr = -0.04
-        rr = -0.04
+        # Wary / sad / sulky: arms pulled sharply back and hanging low
+        lp = -0.52 + shiver
+        rp = -0.52 - shiver
+        lr = -0.06
+        rr = -0.06
     elif gesture == "tremble":
-        lp = 0.25 + shiver * 1.4
-        rp = 0.25 - shiver * 1.4
-        lr = 0.10 + abs(shiver)
-        rr = 0.10 + abs(shiver)
+        lp = 0.40 + shiver * 1.6
+        rp = 0.40 - shiver * 1.6
+        lr = 0.14 + abs(shiver)
+        rr = 0.14 + abs(shiver)
     else:
-        # Calm / nod / natural walking penguin sway
-        lp = 0.08 * exp + walk_swing + shiver
-        rp = 0.08 * exp - walk_swing - shiver
-        lr = 0.10 + 0.10 * exp
-        rr = 0.10 + 0.10 * exp
+        # Calm / natural walking penguin sway
+        lp = 0.12 * exp + walk_swing + shiver
+        rp = 0.12 * exp - walk_swing - shiver
+        lr = 0.16 + 0.16 * exp
+        rr = 0.16 + 0.16 * exp
 
     return (
         float(np.clip(lp, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD)),

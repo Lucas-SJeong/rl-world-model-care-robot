@@ -947,6 +947,16 @@ class GazeboCareEnv(gym.Env):
         self.sim_time = 0.0
         self.neck_yaw = 0.0
         self.neck_pitch = 0.0
+        self._applied_expr_neck_yaw = 0.0
+        self._applied_expr_neck_pitch = 0.0
+        self._glance_left_count = 0
+        self._glance_right_count = 0
+        self._explore_scan_sign = 1.0
+        self._explore_scan_target_yaw = 0.0
+        self._explore_scan_target_pitch = -0.04
+        self._explore_scan_hold_until = -10.0
+        self._explore_left_count = 0
+        self._explore_right_count = 0
         self.elder_x = 0.30 if self.is_plan_home else 1.4
         self.elder_y = 1.20 if self.is_plan_home else 0.6
         self.elder_room = "hall"
@@ -1702,6 +1712,16 @@ class GazeboCareEnv(gym.Env):
         self.sim_time = 0.0
         self.neck_yaw = 0.0
         self.neck_pitch = 0.0
+        self._applied_expr_neck_yaw = 0.0
+        self._applied_expr_neck_pitch = 0.0
+        self._glance_left_count = 0
+        self._glance_right_count = 0
+        self._explore_scan_sign = 1.0 if float(self.np_random.random()) < 0.5 else -1.0
+        self._explore_scan_target_yaw = 0.0
+        self._explore_scan_target_pitch = -0.04
+        self._explore_scan_hold_until = -10.0
+        self._explore_left_count = 0
+        self._explore_right_count = 0
         self._prev_lin_cmd = 0.0
         self._last_arm_pose = (0.0, 0.1, 0.0, 0.1)
         self._owner_gaze_streak_sec = 0.0
@@ -2297,14 +2317,15 @@ class GazeboCareEnv(gym.Env):
             dt=self.DT,
             stochastic=True,
         )
-        # Apply any dynamic social feedback impulse (petting/warm_talk reduces caution; abuse/rude spikes caution)
+        # Apply any dynamic social feedback impulse smoothly (clamped per tick to avoid unnatural jumps!)
         if abs(self._pending_caution_impulse) > 1e-4:
-            self.caution = float(np.clip(snap.caution + self._pending_caution_impulse, 0.0, 1.0))
+            step_imp = float(np.clip(self._pending_caution_impulse, -0.32, 0.32))
+            self._pending_caution_impulse -= step_imp
+            self.caution = float(np.clip(snap.caution + step_imp, 0.0, 1.0))
             self.affective.reset(
                 init_caution=self.caution,
-                init_confidence=float(np.clip(snap.activity_confidence - 0.4 * self._pending_caution_impulse, 0.05, 0.98)),
+                init_confidence=float(np.clip(snap.activity_confidence - 0.4 * step_imp, 0.05, 0.98)),
             )
-            self._pending_caution_impulse = 0.0
         else:
             self.caution = snap.caution
         self.last_activity_confidence = snap.activity_confidence
@@ -2390,12 +2411,23 @@ class GazeboCareEnv(gym.Env):
             and not (self.fall_confirmed_active and self.elder_falling)
             and "STM32_LIFT_OR_TILT" not in cmd.override_reason
         )
-        if use_td_expr:
+        if cover_eyes_now:
+            # Protective fear huddle ALWAYS raises BOTH penguin arms high forward & tucked inward over eyes!
+            arm_pose = compute_penguin_arm_pose(
+                gesture="cover_eyes",
+                expressiveness=max(0.75, cmd.expressiveness_gain),
+                tremble_intensity=tremble_now,
+                sim_time=self.sim_time,
+                lin_vel=0.0,
+            )
+            if use_td_expr:
+                expr_neck_yaw_mod = 0.25 * float(expr_out.neck_yaw_mod_rad)
+                expr_neck_pitch_mod = 0.35 * float(expr_out.neck_pitch_mod_rad)
+        elif use_td_expr:
             arm_pose = tuple(float(v) for v in expr_out.arm_pose_rad)
-            # Blend subtle expressive head modulation only when not strictly locking on a face/fall
-            if not self.last_person_visible or self.aggregator.camera.face_match_conf >= 0.45:
-                expr_neck_yaw_mod = 0.45 * float(expr_out.neck_yaw_mod_rad)
-                expr_neck_pitch_mod = 0.45 * float(expr_out.neck_pitch_mod_rad)
+            # Keep full vivid expressive neck modulation (applied cleanly AFTER base gaze, ZERO integrator drift!)
+            expr_neck_yaw_mod = float(expr_out.neck_yaw_mod_rad)
+            expr_neck_pitch_mod = float(expr_out.neck_pitch_mod_rad)
             expr_body_sway = float(expr_out.body_sway_rps)
         else:
             arm_pose = compute_penguin_arm_pose(
@@ -2405,12 +2437,28 @@ class GazeboCareEnv(gym.Env):
                 sim_time=self.sim_time,
                 lin_vel=telem.lin_vel,
             )
-        self.backend.send_neck_yaw(
-            float(np.clip(self.neck_yaw + shiver_yaw + expr_neck_yaw_mod, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
-        )
-        self.backend.send_neck_pitch(
-            float(np.clip(self.neck_pitch + expr_neck_pitch_mod, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
-        )
+            # Even without TD-MPC2 attached, express organic emotions & affirm/refuse clearly with 2-axis neck!
+            org_fb = self.organic_emotions.last_snapshot
+            if org_fb.command_stance == "affirm":
+                expr_neck_pitch_mod = 0.34 * math.sin(self.sim_time * 6.0)
+            elif org_fb.command_stance == "refuse":
+                expr_neck_yaw_mod = 0.56 * math.sin(self.sim_time * 6.8)
+                expr_neck_pitch_mod = -0.10
+            elif org_fb.dominant_regime == "head_tilt":
+                expr_neck_yaw_mod = self._explore_scan_sign * (0.44 + 0.12 * math.sin(self.sim_time * 2.6))
+                expr_neck_pitch_mod = 0.20 + 0.08 * math.sin(self.sim_time * 2.6)
+            elif org_fb.dominant_regime == "dizzy":
+                expr_neck_yaw_mod = 0.48 * math.sin(self.sim_time * 5.2)
+                expr_neck_pitch_mod = 0.26 * math.cos(self.sim_time * 5.2)
+            elif org_fb.dominant_regime == "sulky":
+                expr_neck_yaw_mod = self._explore_scan_sign * 0.58
+                expr_neck_pitch_mod = -0.18
+            elif org_fb.dominant_regime == "gloom_sad":
+                expr_neck_pitch_mod = -0.46 + 0.06 * math.sin(self.sim_time * 1.2)
+            elif org_fb.dominant_regime == "joy":
+                expr_neck_pitch_mod = 0.24 + 0.12 * math.sin(self.sim_time * 5.0)
+            elif org_fb.dominant_regime == "happiness":
+                expr_neck_pitch_mod = 0.32 + 0.06 * math.sin(self.sim_time * 2.0)
         self._last_arm_pose = arm_pose
         self.backend.send_arm_joints(*arm_pose)
 
@@ -2513,6 +2561,28 @@ class GazeboCareEnv(gym.Env):
             and perc_pre.primary is not None
             and perc_pre.primary.identity_source == "unverified"
         )
+        def _apply_balanced_explore_scan() -> None:
+            """Strictly balanced 50/50 left<->center<->right visual exploration scan (NEVER parks at -90 deg!)."""
+            if self.sim_time >= self._explore_scan_hold_until:
+                if float(self.np_random.random()) < 0.22:
+                    self._explore_scan_target_yaw = float(self.np_random.uniform(-0.14, 0.14))
+                else:
+                    imbalance = self._explore_right_count - self._explore_left_count
+                    p_left = float(np.clip(0.50 + 0.18 * imbalance, 0.25, 0.75))
+                    side = 1.0 if float(self.np_random.random()) < p_left else -1.0
+                    self._explore_scan_sign = side
+                    if side > 0.0:
+                        self._explore_left_count += 1
+                    else:
+                        self._explore_right_count += 1
+                    self._explore_scan_target_yaw = float(side * self.np_random.uniform(0.32, 1.05))
+                self._explore_scan_target_pitch = float(self.np_random.uniform(-0.14, 0.10))
+                self._explore_scan_hold_until = self.sim_time + float(self.np_random.uniform(1.6, 3.0))
+            scan_step_y = float(np.clip(self._explore_scan_target_yaw - self.neck_yaw, -0.22, 0.22))
+            scan_step_p = float(np.clip(self._explore_scan_target_pitch - self.neck_pitch, -0.14, 0.14))
+            self.neck_yaw = float(np.clip(self.neck_yaw + scan_step_y, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+            self.neck_pitch = float(np.clip(self.neck_pitch + scan_step_p, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
+
         if is_camera_fall_emergency and clear_to_fallen:
             self._companion_glance_until_sec = -10.0
             self._last_gaze_behavior = "fall_lock"
@@ -2526,8 +2596,6 @@ class GazeboCareEnv(gym.Env):
             )
             self.neck_yaw = lock_yaw
             self.neck_pitch = fallen_pitch
-            self.backend.send_neck_yaw(lock_yaw)
-            self.backend.send_neck_pitch(fallen_pitch)
         elif self.activity_phase in ("owner_call_seek", "owner_call_interact") and not self.is_stranger_episode and not cover_eyes_now:
             # Mandatory gaze lock while seeking/approaching called owner AND throughout conversation:
             # Aim at owner's FACE if reachable inside CAD tilt limits [-35,+30 deg], else lock onto owner's BODY!
@@ -2561,8 +2629,6 @@ class GazeboCareEnv(gym.Env):
                         NECK_PITCH_MAX_RAD,
                     )
                 )
-                self.backend.send_neck_yaw(self.neck_yaw)
-                self.backend.send_neck_pitch(self.neck_pitch)
             elif belief.confidence >= 0.20:
                 self._last_gaze_behavior = "wm_track"
                 wm_rel = self._wrap_angle(
@@ -2576,7 +2642,6 @@ class GazeboCareEnv(gym.Env):
                         NECK_YAW_LIMIT_RAD,
                     )
                 )
-                self.backend.send_neck_yaw(self.neck_yaw)
         elif unverified_spotted and not cover_eyes_now and perc_pre is not None:
             self._companion_glance_until_sec = -10.0
             self._last_gaze_behavior = "face_check"
@@ -2587,12 +2652,8 @@ class GazeboCareEnv(gym.Env):
             )
             assist_yaw = self.neck_yaw + float(np.clip(target_fy - self.neck_yaw, -0.28, 0.28))
             assist_pitch = self.neck_pitch + float(np.clip(target_fp - self.neck_pitch, -0.18, 0.18))
-            w_rl = 0.25 if abs(raw_action.neck_yaw_delta_rad) >= 0.06 else 0.0
-            w_rl_p = 0.25 if abs(raw_action.neck_pitch_delta_rad) >= 0.05 else 0.0
-            self.neck_yaw = float(np.clip(w_rl * self.neck_yaw + (1.0 - w_rl) * assist_yaw, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
-            self.neck_pitch = float(np.clip(w_rl_p * self.neck_pitch + (1.0 - w_rl_p) * assist_pitch, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
-            self.backend.send_neck_yaw(self.neck_yaw)
-            self.backend.send_neck_pitch(self.neck_pitch)
+            self.neck_yaw = float(np.clip(assist_yaw, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+            self.neck_pitch = float(np.clip(assist_pitch, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
         elif self.is_plan_home and self.activity_phase == "companion" and not self.is_stranger_episode and not cover_eyes_now:
             owner_dist_now = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
             owner_rel = self._wrap_angle(
@@ -2606,7 +2667,7 @@ class GazeboCareEnv(gym.Env):
                 and self.speak_timer <= 0.0
             )
             if glancing_now:
-                # Occasional natural peripheral glance around the room (~15-20% of companion time)
+                # Occasional natural peripheral glance around the room (~15-20% of companion time, 50/50 L/R!)
                 self._last_gaze_behavior = "curious_glance"
                 self._was_glancing_away = True
                 self._owner_gaze_streak_sec = 0.0
@@ -2625,21 +2686,19 @@ class GazeboCareEnv(gym.Env):
                         NECK_PITCH_MAX_RAD,
                     )
                 )
-                self.backend.send_neck_yaw(self.neck_yaw)
-                self.backend.send_neck_pitch(self.neck_pitch)
-            elif self.last_person_visible or (self._was_glancing_away and owner_clear_now and owner_dist_now <= 3.5):
-                # Default companion behavior: smoothly look back at & watch the owner!
+            elif self.last_person_visible or (owner_clear_now and owner_dist_now <= 3.6):
+                # Default companion behavior: smoothly keep base gaze centered on owner even if an expressive
+                # turn (head_tilt/sulky/refuse) or curious glance temporarily shifted the camera!
                 self._last_gaze_behavior = "owner_focus"
                 self._away_gaze_sec = 0.0
                 if abs(self._wrap_angle(owner_rel - self.neck_yaw)) <= 0.42:
                     self._owner_gaze_streak_sec += self.DT
                     self._was_glancing_away = False
-                # Smoothly keep owner centered in D435 view while body roams
-                if abs(self._wrap_angle(owner_rel - self.neck_yaw)) > 0.22:
-                    track_yaw = float(np.clip(owner_rel, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
-                    self.neck_yaw = float(
-                        np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.28, 0.28), -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
-                    )
+                # Smoothly keep owner centered in D435 view (immune to RL delta rightward drift!)
+                track_yaw = float(np.clip(owner_rel, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+                self.neck_yaw = float(
+                    np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.28, 0.28), -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
+                )
                 desired_owner_p = (
                     perc_pre.primary_face_pitch_rad * 0.85
                     if (perc_pre is not None and perc_pre.primary_visible)
@@ -2649,10 +2708,9 @@ class GazeboCareEnv(gym.Env):
                 self.neck_pitch = float(
                     np.clip(self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.18, 0.18), NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
                 )
-                self.backend.send_neck_yaw(self.neck_yaw)
-                self.backend.send_neck_pitch(self.neck_pitch)
 
                 # Probabilistically trigger a brief look-around glance after sustained owner focus (>= 4.0s)
+                # with STRICTLY UNIFORM 50/50 LEFT/RIGHT PROBABILITY (never skewed by RL delta sign!)
                 if (
                     self._owner_gaze_streak_sec >= 4.0
                     and self.sim_time >= self._companion_glance_cooldown_until_sec
@@ -2666,19 +2724,17 @@ class GazeboCareEnv(gym.Env):
                     )
                     p_glance = 0.032 + 0.025 * (1.0 - self.env_familiarity) + (0.06 if rl_away else 0.0)
                     if float(self.np_random.random()) < p_glance:
-                        side = (
-                            1.0
-                            if (rl_away and raw_action.neck_yaw_delta_rad > 0.0)
-                            else (
-                                -1.0
-                                if (rl_away and raw_action.neck_yaw_delta_rad < 0.0)
-                                else float(self.np_random.choice([-1.0, 1.0]))
-                            )
-                        )
+                        imbalance = self._glance_right_count - self._glance_left_count
+                        p_left = float(np.clip(0.50 + 0.16 * imbalance, 0.25, 0.75))
+                        side = 1.0 if float(self.np_random.random()) < p_left else -1.0
                         offset = float(self.np_random.uniform(0.58, 1.25))
                         cand_yaw = owner_rel + side * offset
-                        if abs(cand_yaw) > NECK_YAW_LIMIT_RAD:
+                        if abs(cand_yaw) > NECK_YAW_LIMIT_RAD - 0.08:
                             cand_yaw = owner_rel - side * offset
+                        if cand_yaw - owner_rel >= 0.0:
+                            self._glance_left_count += 1
+                        else:
+                            self._glance_right_count += 1
                         self._companion_glance_yaw = float(
                             np.clip(cand_yaw, -NECK_YAW_LIMIT_RAD + 0.08, NECK_YAW_LIMIT_RAD - 0.08)
                         )
@@ -2705,10 +2761,20 @@ class GazeboCareEnv(gym.Env):
                 )
                 # Slight forward horizon/floor scan while searching
                 self.neck_pitch = float(np.clip(0.82 * self.neck_pitch + 0.18 * 0.05, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
-                self.backend.send_neck_yaw(self.neck_yaw)
-                self.backend.send_neck_pitch(self.neck_pitch)
+            else:
+                # Neither owner visible nor WM belief confident -> balanced 50/50 L/R search scan!
+                self._last_gaze_behavior = "explore_scan"
+                _apply_balanced_explore_scan()
+        elif cover_eyes_now:
+            # Cowering huddle: smoothly center head forward & deeply bowed (NEVER twisted -90 deg right!)
+            self._last_gaze_behavior = "cower_tuck"
+            center_step = float(np.clip(-self.neck_yaw, -0.22, 0.22))
+            self.neck_yaw = float(np.clip(self.neck_yaw + center_step, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD))
+            bow_step = float(np.clip(-0.56 - self.neck_pitch, -0.18, 0.18))
+            self.neck_pitch = float(np.clip(self.neck_pitch + bow_step, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
         else:
             self._last_gaze_behavior = "explore_scan"
+            _apply_balanced_explore_scan()
 
         # Arrived right beside the fallen elder's torso/body (optimal 0.78~1.05m camera framing!)
         neck_eff_now = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
@@ -2763,7 +2829,6 @@ class GazeboCareEnv(gym.Env):
             attentive_scan = 0.04 * math.sin(self.sim_time * 1.6) if abs(cam_bearing_fallen) < 0.20 else 0.0
             check_yaw = float(np.clip(heading_to_fallen + attentive_scan, -NECK_HALF_RANGE_RAD, NECK_HALF_RANGE_RAD))
             self.neck_yaw = check_yaw
-            self.backend.send_neck_yaw(check_yaw)
             self._belief_neck_sweep_ticks = 0
         elif do_lidar_escape:
             open_turn = 0.90 if telem.lidar_left_m >= telem.lidar_right_m else -0.90
@@ -2888,11 +2953,9 @@ class GazeboCareEnv(gym.Env):
                     # Anti-spin: scan room with 180-deg neck pan/tilt first, then walk forward to a new frontier!
                     self._belief_neck_sweep_ticks += 1
                     if self._belief_neck_sweep_ticks <= 10:
-                        sweep_yaw = float(1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
+                        sweep_yaw = float(self._explore_scan_sign * 1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
                         self.neck_yaw = sweep_yaw
                         self.neck_pitch = 0.28
-                        self.backend.send_neck_yaw(sweep_yaw)
-                        self.backend.send_neck_pitch(0.28)
                         lin_x, ang_z = 0.0, 0.0
                     else:
                         self._belief_neck_sweep_ticks = 0
@@ -2963,11 +3026,9 @@ class GazeboCareEnv(gym.Env):
                         # Anti-spin: sweep 180-deg neck first instead of spinning wheels endlessly!
                         self._belief_neck_sweep_ticks += 1
                         if self._belief_neck_sweep_ticks <= 10:
-                            sweep_yaw = float(1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
+                            sweep_yaw = float(self._explore_scan_sign * 1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
                             self.neck_yaw = sweep_yaw
                             self.neck_pitch = 0.25
-                            self.backend.send_neck_yaw(sweep_yaw)
-                            self.backend.send_neck_pitch(0.25)
                             lin_x, ang_z = 0.0, 0.0
                         else:
                             self._belief_neck_sweep_ticks = 0
@@ -2999,11 +3060,9 @@ class GazeboCareEnv(gym.Env):
                         # Anti-spin: 180-deg neck pan/tilt scan, then move to next unexplored room!
                         self._belief_neck_sweep_ticks += 1
                         if self._belief_neck_sweep_ticks <= 10:
-                            sweep_yaw = float(1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
+                            sweep_yaw = float(self._explore_scan_sign * 1.30 * math.sin(self._belief_neck_sweep_ticks * 0.62))
                             self.neck_yaw = sweep_yaw
                             self.neck_pitch = 0.25
-                            self.backend.send_neck_yaw(sweep_yaw)
-                            self.backend.send_neck_pitch(0.25)
                             lin_x, ang_z = 0.0, 0.0
                         else:
                             self._belief_neck_sweep_ticks = 0
@@ -3071,6 +3130,42 @@ class GazeboCareEnv(gym.Env):
         if use_td_expr and abs(lin_x) < 0.04 and abs(ang_z) < 0.12 and not do_lidar_escape and not cmd.stop_wheels:
             ang_z = float(np.clip(ang_z + 0.40 * expr_body_sway, -0.45, 0.45))
 
+        # SINGLE UNIFIED NECK SERVO OUTPUT:
+        # Apply vivid expressive neck overlay ON TOP OF base gaze (self.neck_yaw, self.neck_pitch)
+        # without ever mutating base gaze state (zero integrator drift, zero owner_focus overwrite!).
+        org_now = self.organic_emotions.last_snapshot
+        active_stance = (
+            str(getattr(expr_out, "command_stance", "none"))
+            if (use_td_expr and getattr(expr_out, "command_stance", "none") != "none")
+            else org_now.command_stance
+        )
+        if is_camera_fall_emergency:
+            expr_y_scale, expr_p_scale = 0.0, 0.0
+        elif active_stance in ("affirm", "refuse"):
+            # Unmistakable full-amplitude vertical nod (affirm) & horizontal head-shake 도리도리 (refuse)!
+            expr_y_scale, expr_p_scale = 1.00, 1.00
+        elif unverified_spotted and self.is_stranger_episode and not cover_eyes_now:
+            expr_y_scale, expr_p_scale = 0.20, 0.25
+        elif cover_eyes_now:
+            expr_y_scale, expr_p_scale = 0.25, 0.35
+        elif self.activity_phase in ("owner_call_seek", "owner_call_interact"):
+            if org_now.dominant_regime in ("head_tilt", "dizzy", "sulky", "gloom_sad"):
+                expr_y_scale, expr_p_scale = 0.90, 1.00
+            else:
+                expr_y_scale, expr_p_scale = 0.65, 0.85
+        else:
+            expr_y_scale, expr_p_scale = 1.00, 1.00
+
+        self._applied_expr_neck_yaw = float(expr_y_scale * expr_neck_yaw_mod)
+        self._applied_expr_neck_pitch = float(expr_p_scale * expr_neck_pitch_mod)
+        final_neck_yaw = float(
+            np.clip(self.neck_yaw + shiver_yaw + self._applied_expr_neck_yaw, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
+        )
+        final_neck_pitch = float(
+            np.clip(self.neck_pitch + self._applied_expr_neck_pitch, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
+        )
+        self.backend.send_neck_yaw(final_neck_yaw)
+        self.backend.send_neck_pitch(final_neck_pitch)
         self.backend.send_cmd_vel(lin_x, ang_z)
 
         if self.elder_falling:
@@ -3123,65 +3218,86 @@ class GazeboCareEnv(gym.Env):
                 self.intimacy, self.person_familiarity, _ = self.aggregator.record_social_interaction(
                     pid_now, "calm_presence", dt=self.DT
                 )
-                # Live 8-emotion showcase scenario: cleanly cycles all organic emotions + affirm/refuse stances in Gazebo!
+        # Live 8-emotion showcase scenario: cleanly & organically cycles all emotions + affirm/refuse stances!
+        # Staged happiness -> surprise -> fear escalation (ZERO abrupt happy->tremble teleporting!).
         if self.active_scenario == "emotion_showcase":
             cyc = ((self.step_count - 1) % 240) + 1
             if cyc == 1:
                 self._showcase_neglect_sec = 0.0
                 self.is_stranger_episode = False
                 self.num_people = 1
-                self.elder_mood = 0.60
+                self.elder_mood = 0.65
                 self.env_familiarity = 1.0
                 self.aggregator.seed_familiar_room(half_extent=3.5, visit_sec=12.0)
-                self._showcase_caption = "[1/8 행복·안정] 친숙한 집 + 주인 옆 → 공포·놀람 완충"
-            elif cyc == 25:
+                self._showcase_caption = "[1/9 행복·안정] 친숙한 집 + 주인 옆 → 안정된 행복"
+            elif cyc == 24:
                 self._showcase_neglect_sec = 0.0
                 self.elder_mood = 0.85
                 self.receive_utterance("모비야 정말 고마워 따라와!", speaker_pid="elder_01")
                 self.organic_emotions.record_praise_or_pet(1.3)
                 self.organic_emotions.record_small_win(0.9)
                 self._last_social_event = "petting"
-                self._showcase_caption = "[2/8 기쁨+긍정] 칭찬·쓰다듬음 + '따라와' → 기쁨 & 긍정(끄덕)"
-            elif cyc == 55:
+                self._showcase_caption = "[2/9 기쁨+긍정] 칭찬·쓰다듬음 + '따라와' → 기쁨(날개짓) & 긍정(끄덕)"
+            elif cyc == 52:
                 self.receive_utterance("음... 저쩌고 뭐였지?", speaker_pid="elder_01")
                 self.organic_emotions.record_unclear_or_idle_call(overload_conditions=0)
-                self._showcase_caption = "[3/8 갸우뚱] 용건 없음 / 의미 불명 발화 → 고개 갸우뚱"
-            elif cyc == 85:
+                self._showcase_caption = "[3/9 갸우뚱] 용건 없음 / 의미 불명 → 고개 갸우뚱 & 한쪽 팔 들기"
+            elif cyc == 80:
                 self.receive_utterance("따라와 그리고 앉아 그리고 노래해 그리고 불 켜 줘", speaker_pid="elder_01")
-                self._showcase_caption = "[4/8 어지러움+부정] 4조건 과부하 명령 → 어지러움 & 부정(도리도리)"
-            elif cyc in (115, 125, 135):
+                self._showcase_caption = "[4/9 어지러움+부정] 4조건 과부하 → 어지러움(빙글) & 부정(도리도리)"
+            elif cyc in (108, 118, 128):
                 self.elder_mood = -0.65
                 self.receive_utterance("저리 가 시끄러워 바보야", speaker_pid="elder_01")
-                self._showcase_caption = "[5/8 삐짐+침울/슬픔 교집합] 욕설 반응 (주인 친밀도 하한 0.45 보호)"
-            elif cyc == 150:
+                self._showcase_caption = "[5/9 삐짐+침울 교집합] 욕설 반응 (고개 돌림·팔 뒤로 젖힘, 친밀도 하한 0.45)"
+            elif cyc == 144:
                 self._showcase_neglect_sec = 140.0
                 self.elder_mood = -0.25
-                self._showcase_caption = "[6/8 침울/슬픔] 주인 장시간 무관심·무접촉 → 축 처짐"
-            elif cyc in (185, 192, 200):
+                self._showcase_caption = "[6/9 침울/슬픔] 장시간 무관심·무접촉 → 고개 푹 숙임 & 축 처진 팔"
+            elif cyc == 170:
+                # Stage 7A: Sudden loud noise -> SURPRISE FIRST (orient + flinch, ZERO sudden trembling!)
                 self._showcase_neglect_sec = 0.0
                 self.organic_emotions.recent_abuse_load *= 0.25
-                self.organic_emotions.emo[self.organic_emotions.IDX_SULKY] *= 0.35
-                self.organic_emotions.emo[self.organic_emotions.IDX_GLOOM_SAD] *= 0.35
-                self.wm_surprise = 0.94
-                self._online_wm_surprise = 0.94
+                self.organic_emotions.emo[self.organic_emotions.IDX_SULKY] *= 0.40
+                self.organic_emotions.emo[self.organic_emotions.IDX_GLOOM_SAD] *= 0.45
+                self.wm_surprise = 0.86
+                self._online_wm_surprise = 0.86
+                snd_side = 1.0 if float(self.np_random.random()) < 0.5 else -1.0
+                self.aggregator.record_loud_sound(
+                    self.sim_time, level=0.92, bearing_rad=snd_side * float(self.np_random.uniform(0.28, 0.65))
+                )
+                self._pending_caution_impulse += 0.22
+                self._showcase_caption = "[7/9 놀람] 돌발 굉음·예측 이탈 → 먼저 놀람(움찔·방향 확인)"
+            elif cyc in (186, 194, 202):
+                # Stage 7B: Persistent escalating threat -> smooth transition from surprise -> fear -> cower!
+                self.wm_surprise = 0.92
+                self._online_wm_surprise = 0.92
                 self.num_people = 3
-                self.aggregator.record_loud_sound(self.sim_time, level=0.95, bearing_rad=0.25)
-                self._pending_caution_impulse = 0.78
-                self.affective.reset(init_caution=0.82, init_confidence=0.18)
-                self._showcase_caption = "[7/8 놀람+공포 교집합] 돌발 굉음 + 위협 상황 → 움찔·눈가림"
-            elif cyc == 215:
+                self.is_stranger_episode = True
+                if cyc == 194:
+                    snd_side = 1.0 if float(self.np_random.random()) < 0.5 else -1.0
+                    self.aggregator.record_loud_sound(
+                        self.sim_time, level=0.90, bearing_rad=snd_side * float(self.np_random.uniform(0.20, 0.55))
+                    )
+                self._pending_caution_impulse += 0.24
+                self._showcase_caption = "[8/9 공포 전환] 위협 지속·확대 → 점진적 공포(눈 가림·서서히 떨림)"
+            elif cyc == 218:
+                # Stage 8: Strangers depart + warm soothing -> natural smooth de-escalation back into joy + happiness
                 self.num_people = 1
+                self.is_stranger_episode = False
                 self._online_wm_surprise = None
                 self.wm_surprise = 0.06
-                self.affective.reset(init_caution=0.08, init_confidence=0.88)
-                self._pending_caution_impulse = 0.0
-                self.organic_emotions.emo[self.organic_emotions.IDX_FEAR] = 0.05
-                self.organic_emotions.emo[self.organic_emotions.IDX_SURPRISE] = 0.05
+                self.aggregator.mic.sudden_loud_sound = False
+                self.aggregator.mic.loud_sound_stamp = -10.0
+                # Clear departed stranger visitor tracks while keeping owner memory intact
+                for k_tr in list(self.people_tracker.tracks.keys()):
+                    if k_tr != self.elder_model_name:
+                        self.people_tracker.tracks.pop(k_tr, None)
+                self._pending_caution_impulse = -0.68
                 self.elder_mood = 0.85
                 self.receive_utterance("놀랐지 모비야 괜찮아 사랑해!", speaker_pid="elder_01")
-                self.organic_emotions.record_praise_or_pet(1.5)
+                self.organic_emotions.record_praise_or_pet(1.4)
                 self._last_social_event = "petting"
-                self._showcase_caption = "[8/8 행복 회복] 쓰다듬음·위로 → 기쁨+행복 & 안정 복귀"
+                self._showcase_caption = "[9/9 행복 회복] 쓰다듬음·위로 → 점진적 진정·기쁨+행복 복귀"
 
         # Periodic petting / affectionate touch or warm/abusive speech in bonding/face-id scenarios
                 if self.active_scenario == "social_bonding" and self.step_count % 25 == 0:
@@ -3668,16 +3784,24 @@ class GazeboCareEnv(gym.Env):
                 env_familiarity=self.env_familiarity,
                 wm_surprise=self.wm_surprise,
                 person_familiarity=self.person_familiarity,
-                neck_yaw_rad=neck_yaw_eff,
-                neck_pitch_rad=neck_pitch_eff,
+                # Always report clean BASE gaze angle to SafetyShield (NEVER feed transient expressive
+                # overlay back into next-tick base setpoint -> eliminates -90 deg integrator drift!)
+                neck_yaw_rad=self.neck_yaw,
+                neck_pitch_rad=self.neck_pitch,
             )
         )
 
     def _build_info(self, override_reason: str, collision: bool, intent_name: str = "WAIT") -> dict[str, Any]:
         telem = self.backend.get_telemetry()
         ex_c, ey_c = self._elder_torso_xy(telem)
-        neck_yaw_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else self.neck_yaw
-        neck_pitch_eff = telem.actual_neck_pitch if telem.actual_neck_pitch is not None else self.neck_pitch
+        cmd_neck_yaw_eff = float(
+            np.clip(self.neck_yaw + self._applied_expr_neck_yaw, -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
+        )
+        cmd_neck_pitch_eff = float(
+            np.clip(self.neck_pitch + self._applied_expr_neck_pitch, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
+        )
+        neck_yaw_eff = telem.actual_neck_yaw if telem.actual_neck_yaw is not None else cmd_neck_yaw_eff
+        neck_pitch_eff = telem.actual_neck_pitch if telem.actual_neck_pitch is not None else cmd_neck_pitch_eff
         perc = self._last_perception
         primary = perc.primary if perc is not None else None
         perceived_n = perc.perceived_num_people if perc is not None else 0

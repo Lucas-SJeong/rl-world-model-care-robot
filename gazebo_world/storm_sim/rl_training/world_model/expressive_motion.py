@@ -50,37 +50,39 @@ from rl_training.common.schema import (
 
 EXPRESSIVE_MOTOR_DIM = 7  # [left_pitch, left_roll, right_pitch, right_roll, neck_yaw_mod, neck_pitch_mod, body_sway]
 
-# Verified 9 disjoint pure-emotion anchors in [-1, 1]^7 (all 36 pairs have Euclidean dist >= 1.139!)
+# Verified 9 disjoint pure-emotion anchors in [-1, 1]^7 (all 36 pairs & L/R mirrors have Euclidean dist >= 1.231!)
+# Symmetric emotions (calm, gloom_sad, joy, fear, happiness) are strictly centered at neck_yaw_mod = 0.0 (zero L/R bias!).
+# Asymmetric emotions (head_tilt, dizzy, sulky, surprise) are mirrored 50/50 left<->right by ExpressiveStyleScheduler.
 _EMOTION_ANCHORS_LIST: list[list[float]] = [
-    # 0: calm       (neutral relaxed)
-    [-0.08, -0.58, -0.08, -0.58, 0.00, +0.02, 0.00],
-    # 1: head_tilt  (갸우뚱: asymmetric inquisitive tilt & one-wing perk)
-    [+0.28, -0.20, -0.50, +0.46, +0.72, +0.30, -0.28],
-    # 2: dizzy      (어지러움: wobbly swirling overload posture)
-    [-0.42, +0.74, +0.46, -0.45, -0.78, -0.55, +0.85],
-    # 3: sulky      (삐짐: turned away, arms tucked sharply back behind hips)
-    [-0.86, -0.74, -0.86, -0.74, -0.82, -0.25, -0.45],
-    # 4: gloom_sad  (침울/슬픔: drooping head low, soft heavy wings)
-    [-0.35, -0.15, -0.35, -0.15, 0.00, -0.86, -0.08],
-    # 5: surprise   (놀람: sudden wide asymmetric flare + startled recoil)
-    [+0.20, +0.82, -0.52, +0.80, -0.42, +0.40, -0.82],
-    # 6: joy        (기쁨: bright open fluttering lift + lively sway)
-    [+0.68, +0.66, +0.68, +0.66, +0.18, +0.58, +0.58],
-    # 7: fear       (공포: high-inward protective eye-cover tuck, deeply bowed)
-    [+0.92, -0.92, +0.92, -0.92, 0.00, -0.90, 0.00],
-    # 8: happiness  (행복: warm serene uplifted stable poise)
-    [+0.38, +0.34, +0.38, +0.34, -0.32, +0.82, -0.52],
+    # 0: calm       (neutral relaxed posture, strictly centered)
+    [-0.12, -0.62, -0.12, -0.62, 0.00, +0.02, 0.00],
+    # 1: head_tilt  (갸우뚱: distinct inquisitive side-tilt + one wing perked up, mirrored 50/50 L/R)
+    [+0.48, +0.20, -0.44, -0.46, +0.78, +0.36, -0.22],
+    # 2: dizzy      (어지러움: wide wobbly asymmetric wings + circular neck swirl, mirrored 50/50 L/R)
+    [-0.55, +0.86, +0.58, -0.25, +0.72, -0.42, +0.80],
+    # 3: sulky      (삐짐: clear turn-away pout + both arms tucked sharply behind hips, mirrored 50/50 L/R)
+    [-0.92, -0.82, -0.92, -0.82, +0.92, -0.35, -0.42],
+    # 4: gloom_sad  (침울/슬픔: deeply bowed head -32 deg, heavy drooping wings, strictly centered)
+    [-0.55, -0.30, -0.55, -0.30, 0.00, -0.95, 0.00],
+    # 5: surprise   (놀람: sudden wide double-wing flare + startled recoil jolt, mirrored 50/50 L/R)
+    [+0.35, +0.94, -0.48, +0.94, +0.46, +0.56, -0.68],
+    # 6: joy        (기쁨: high wide open fluttering wings + lively uplifted gaze, strictly centered)
+    [+0.92, +0.92, +0.92, +0.92, 0.00, +0.35, 0.00],
+    # 7: fear       (공포: high-inward protective eye-cover huddle + deeply bowed head, strictly centered)
+    [+0.96, -0.96, +0.96, -0.96, 0.00, -0.96, 0.00],
+    # 8: happiness  (행복: warm serene uplifted chin + welcoming gently open wings, strictly centered!)
+    [+0.15, +0.25, +0.15, +0.25, 0.00, +0.94, 0.00],
 ]
 
 # Soft radius per emotion inside which K=4 styles freely diversify without crossing other pure emotions
-_EMOTION_RADII_LIST: list[float] = [0.20, 0.36, 0.40, 0.32, 0.30, 0.38, 0.40, 0.28, 0.34]
+_EMOTION_RADII_LIST: list[float] = [0.20, 0.36, 0.38, 0.32, 0.30, 0.36, 0.38, 0.26, 0.32]
 
-# Distinct directional style basis hints (gentle symmetry-breakers for K=4 distinct multi-modal families)
+# Strictly mirror-symmetric directional style basis hints (exact 0.0 mean lateral yaw & body sway!)
 _STYLE_BASIS_LIST: list[list[float]] = [
-    [+0.28, +0.18, -0.24, -0.12, +0.26, +0.14, +0.24],  # Style 0: lively left-lead asymmetry
-    [-0.24, -0.12, +0.28, +0.18, -0.26, +0.12, -0.24],  # Style 1: lively right-lead asymmetry
-    [+0.20, +0.26, +0.20, +0.26, +0.06, -0.20, +0.30],  # Style 2: expansive rhythmic pulse
-    [-0.20, -0.20, -0.20, -0.20, -0.14, +0.22, -0.18],  # Style 3: compact poised cadence
+    [+0.30, +0.22, -0.24, -0.14, +0.26, +0.14, +0.24],  # Style 0: lively left-lead asymmetry
+    [-0.24, -0.14, +0.30, +0.22, -0.26, +0.14, -0.24],  # Style 1: exact right-lead mirror of Style 0
+    [+0.26, +0.28, +0.26, +0.28, 0.00, -0.22, 0.00],    # Style 2: expansive rhythmic pulse (centered)
+    [-0.22, -0.20, -0.22, -0.20, 0.00, +0.24, 0.00],    # Style 3: compact poised uplift (centered)
 ]
 
 
@@ -166,6 +168,67 @@ def classify_emotion_regime_tensor(states: torch.Tensor) -> torch.Tensor:
     return w.argmax(dim=-1)
 
 
+def _emotion_rhythm_wave(emo_w: torch.Tensor, phase: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Continuous emotion-blended rhythmic neck & 4-DOF arm motion overlay in [-1, 1]^7.
+
+    Ensures vivid, lifelike, non-static neck and arm animation for EVERY emotion (flapping wings
+    for joy, circular wobble for dizzy, inquisitive tilt bob for head_tilt, slow sigh for gloom_sad,
+    graceful sway for happiness, stubborn pout for sulky) while remaining strictly zero-mean on yaw
+    for symmetric emotions.
+    """
+    sin_p = torch.sin(phase).to(dtype=dtype)
+    cos_p = torch.cos(phase).to(dtype=dtype)
+    sin_2p = torch.sin(2.0 * phase).to(dtype=dtype)
+    zeros = torch.zeros_like(sin_p)
+
+    # Shape (..., 9, 7) per-emotion dynamic wave, weighted smoothly by emo_w (..., 9)
+    waves = torch.stack(
+        [
+            # 0: calm - subtle breathing wing float
+            torch.cat([0.05 * sin_p, 0.05 * sin_p, 0.05 * sin_p, 0.05 * sin_p, zeros, 0.04 * sin_p, zeros], dim=-1),
+            # 1: head_tilt (갸우뚱) - inquisitive side-tilt pulse + perked-wing bob
+            torch.cat(
+                [0.24 * sin_p, 0.22 * sin_p, -0.08 * sin_p, 0.08 * cos_p, 0.18 * sin_p, 0.16 * sin_p, 0.10 * sin_p],
+                dim=-1,
+            ),
+            # 2: dizzy (어지러움) - circular head swirl + opposing alternating arm flailing!
+            torch.cat(
+                [0.36 * sin_p, 0.30 * cos_p, -0.36 * sin_p, -0.30 * cos_p, 0.42 * sin_p, 0.32 * cos_p, 0.30 * sin_p],
+                dim=-1,
+            ),
+            # 3: sulky (삐짐) - grumpy micro turn-away + tucked-back wing fidget
+            torch.cat(
+                [0.08 * sin_p, 0.06 * sin_p, -0.08 * sin_p, 0.06 * sin_p, 0.12 * sin_p, -0.08 * sin_p, 0.08 * sin_p],
+                dim=-1,
+            ),
+            # 4: gloom_sad (침울/슬픔) - slow heavy sighing droop in head & wings
+            torch.cat(
+                [0.14 * sin_p, 0.10 * sin_p, 0.14 * sin_p, 0.10 * sin_p, zeros, 0.14 * sin_p, zeros],
+                dim=-1,
+            ),
+            # 5: surprise (놀람) - startled wing pop + alert quick head jolt
+            torch.cat(
+                [0.22 * sin_2p, 0.24 * sin_2p, 0.22 * sin_2p, 0.24 * sin_2p, 0.16 * sin_p, 0.18 * sin_2p, 0.16 * sin_p],
+                dim=-1,
+            ),
+            # 6: joy (기쁨) - energetic joyful penguin wing flapping + happy head bob!
+            torch.cat(
+                [0.26 * sin_2p, 0.34 * sin_2p, 0.26 * sin_2p, 0.34 * sin_2p, zeros, 0.24 * sin_2p, 0.22 * sin_p],
+                dim=-1,
+            ),
+            # 7: fear (공포) - tight protective huddle (trembling applied smoothly via tremble_intensity)
+            torch.cat([0.04 * sin_p, zeros, 0.04 * sin_p, zeros, zeros, 0.06 * sin_p, zeros], dim=-1),
+            # 8: happiness (행복) - warm graceful open-wing float + serene gentle nod!
+            torch.cat(
+                [0.20 * sin_p, 0.22 * sin_p, 0.20 * sin_p, 0.22 * sin_p, zeros, 0.14 * sin_p, zeros],
+                dim=-1,
+            ),
+        ],
+        dim=-2,
+    )
+    return (emo_w.unsqueeze(-1) * waves).sum(dim=-2)
+
+
 def _stance_kinematic_hint(stance_id: torch.Tensor, phase: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Dynamic rhythmic kinematic bias for communicative stances (affirm=nod+wave vs refuse=head-shake+tuck).
 
@@ -175,29 +238,29 @@ def _stance_kinematic_hint(stance_id: torch.Tensor, phase: torch.Tensor, dtype: 
     cos_p = torch.cos(phase)
     zeros = torch.zeros_like(sin_p)
 
-    # Affirm (긍정): vertical head nod (+pitch oscillation) + light cheerful arm wave/lift
+    # Affirm (긍정): vivid vertical head nod (+pitch oscillation) + cheerful raised arm wave!
     affirm_vec = torch.cat(
         [
-            0.22 + 0.20 * sin_p,  # left_pitch light lift
-            0.18 + 0.16 * cos_p,  # left_roll light open
-            0.35 + 0.32 * sin_p,  # right_pitch friendly light wave
-            0.28 + 0.26 * sin_p,  # right_roll light wave
+            0.30 + 0.26 * sin_p,  # left_pitch friendly lift
+            0.28 + 0.22 * cos_p,  # left_roll welcoming open
+            0.58 + 0.36 * sin_p,  # right_pitch high cheerful wave (mirrored 50/50 L/R via lateral_sign!)
+            0.46 + 0.38 * cos_p,  # right_roll lively wave
             zeros,                # keep yaw centered while nodding
-            0.55 * sin_p,         # clear vertical head nod (위아래 끄덕임)
-            0.12 * cos_p,         # slight happy bounce
+            0.84 * sin_p,         # unmistakable vertical head nod (위아래 끄덕임)
+            0.16 * cos_p,         # happy micro-bounce
         ],
         dim=-1,
     )
-    # Refuse (부정): horizontal head shake (도리도리) + arms gently tucked/closed
+    # Refuse (부정): wide crisp horizontal head shake (도리도리) + arms folded tightly back
     refuse_vec = torch.cat(
         [
-            -0.32 * torch.ones_like(sin_p),  # arms pulled slightly back
-            -0.42 * torch.ones_like(sin_p),  # arms tucked close
-            -0.32 * torch.ones_like(sin_p),
-            -0.42 * torch.ones_like(sin_p),
-            0.78 * sin_p,                    # clear horizontal head shake (좌우 도리도리)
-            -0.14 * torch.ones_like(sin_p),  # slightly lowered chin
-            -0.24 * sin_p,                   # subtle turn-away body resistance
+            -0.56 * torch.ones_like(sin_p),  # arms folded decisively back
+            -0.64 * torch.ones_like(sin_p),  # arms tucked tightly in
+            -0.56 * torch.ones_like(sin_p),
+            -0.64 * torch.ones_like(sin_p),
+            0.94 * sin_p,                    # unmistakable wide horizontal head shake (좌우 도리도리)
+            -0.20 * torch.ones_like(sin_p),  # firm lowered chin
+            -0.28 * sin_p,                   # subtle turn-away body resistance
         ],
         dim=-1,
     )
@@ -213,16 +276,17 @@ def decode_expressive_motor(
     tremble_intensity: float = 0.0,
     sim_time: float = 0.0,
 ) -> tuple[tuple[float, float, float, float], float, float, float]:
-    """Convert normalized 7D expressive output [-1, 1]^7 into CAD-safe physical joint commands."""
+    """Convert normalized 7D expressive output [-1, 1]^7 into vivid CAD-safe physical joint commands."""
     m = np.clip(np.asarray(motor_norm, dtype=np.float32).reshape(-1), -1.0, 1.0)
     if m.size < EXPRESSIVE_MOTOR_DIM:
         m = np.pad(m, (0, EXPRESSIVE_MOTOR_DIM - m.size))
 
-    gain = float(np.clip(0.75 + 0.35 * expressiveness, 0.65, 1.10))
+    # Rich full-range 4-DOF arm utilization strictly clamped to real STS3215 CAD limits
+    gain = float(np.clip(0.88 + 0.24 * expressiveness, 0.80, 1.12))
     m_arm = np.clip(m[:4] * gain, -1.0, 1.0)
 
     def _map_range(val: float, lo: float, hi: float) -> float:
-        return float(lo + 0.5 * (val + 1.0) * (hi - lo))
+        return float(np.clip(lo + 0.5 * (val + 1.0) * (hi - lo), lo, hi))
 
     lp = _map_range(float(m_arm[0]), SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD)
     lr = _map_range(float(m_arm[1]), SHOULDER_ROLL_MIN_RAD, SHOULDER_ROLL_MAX_RAD)
@@ -231,13 +295,14 @@ def decode_expressive_motor(
 
     tr = float(np.clip(tremble_intensity, 0.0, 1.0))
     if tr >= 0.20:
-        shiver = 0.08 * tr * math.sin(sim_time * 24.0)
+        shiver = 0.09 * tr * math.sin(sim_time * 24.0)
         lp = float(np.clip(lp + shiver, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
         rp = float(np.clip(rp - shiver, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
 
-    neck_yaw_mod = float(np.clip(m[4] * 0.28, -0.28, 0.28))
-    neck_pitch_mod = float(np.clip(m[5] * 0.26, -0.28, 0.24))
-    body_sway = float(np.clip(m[6] * 0.35, -0.35, 0.35))
+    # Vivid expressive 2-DOF neck overlay: yaw up to +/-39 deg, pitch [-32 deg, +28 deg] (CAD safe!)
+    neck_yaw_mod = float(np.clip(m[4] * 0.68, -0.68, 0.68))
+    neck_pitch_mod = float(np.clip(m[5] * 0.50, -0.56, 0.48))
+    body_sway = float(np.clip(m[6] * 0.36, -0.36, 0.36))
     return (lp, lr, rp, rr), neck_yaw_mod, neck_pitch_mod, body_sway
 
 
@@ -355,16 +420,17 @@ class StyleConditionedExpressivePolicy(nn.Module):
         log_std = torch.clamp(self.log_std_head(h), -3.2, -1.1)
         std = torch.exp(log_std)
 
-        # Smooth convex intersection of anchors + learned residual + organic affirm/refuse communicative overlay
+        # Smooth convex intersection of anchors + vivid per-emotion rhythm + learned residual + affirm/refuse overlay
         anchors_mat = self.emotion_anchors.to(device=device, dtype=dtype)
         radii_vec = self.emotion_radii.to(device=device, dtype=dtype)
         anchor_blend = emo_w @ anchors_mat  # (..., 7)
         radius_blend = (emo_w @ radii_vec).unsqueeze(-1)  # (..., 1)
 
+        rhythm_delta = _emotion_rhythm_wave(emo_w, phase_t, dtype)
         stance_delta = _stance_kinematic_hint(stance_id, phase_t, dtype)
         has_stance = (stance_id != 0).unsqueeze(-1).to(dtype=dtype)
         # Blend communicative gesture smoothly with current emotion (e.g. joyful nod vs reluctant sulky shake!)
-        base_pose = (1.0 - 0.55 * has_stance) * anchor_blend + 0.65 * stance_delta
+        base_pose = (1.0 - 0.62 * has_stance) * (anchor_blend + 0.72 * rhythm_delta) + 0.78 * stance_delta
         mean = torch.clamp(base_pose + radius_blend * residual, -1.0, 1.0)
         return mean, std
 
@@ -457,9 +523,10 @@ class StyleConditionedExpressivePolicy(nn.Module):
         radii_vec = self.emotion_radii.to(device=device, dtype=dtype)
         basis_a = self.style_basis.to(device=device, dtype=dtype)[style_a]
         phase_wave = 0.65 + 0.35 * torch.sin(phase_t)
+        rhythm_delta = _emotion_rhythm_wave(emo_w, phase_t, dtype)
         stance_delta = _stance_kinematic_hint(stance_a, phase_t, dtype)
         has_stance = (stance_a != 0).unsqueeze(-1).to(dtype=dtype)
-        base_hint = (1.0 - 0.55 * has_stance) * (emo_w @ anchors_mat) + 0.65 * stance_delta
+        base_hint = (1.0 - 0.62 * has_stance) * (emo_w @ anchors_mat + 0.72 * rhythm_delta) + 0.78 * stance_delta
         style_hint = torch.clamp(base_hint + (emo_w @ radii_vec).unsqueeze(-1) * 0.68 * basis_a * phase_wave, -1.0, 1.0)
         hint_loss = F.smooth_l1_loss(mean_a, style_hint)
 
@@ -536,12 +603,36 @@ class ExpressiveStyleScheduler:
         self.current_emotion: int = 0
         self.current_stance: int = 0
         self.current_style: int = 0
+        self.current_lateral_sign: float = 1.0 if float(self._rng.random()) < 0.5 else -1.0
+        self._left_count: int = 0
+        self._right_count: int = 0
         self.current_noise: np.ndarray = np.zeros((2,), dtype=np.float32)
         self.style_hold_until: float = -10.0
         self.last_style_per_key: dict[tuple[int, int], int] = {}
         self.style_visit_counts: dict[tuple[int, int, int], int] = {}
         self._prev_motor: np.ndarray | None = None
         self._last_time: float = -10.0
+
+    def _pick_balanced_lateral_sign(self) -> float:
+        """Sample left (+1) vs right (-1) with uniform 50/50 long-run probability & mild anti-streak balance."""
+        imbalance = self._right_count - self._left_count
+        p_left = float(np.clip(0.50 + 0.16 * imbalance, 0.25, 0.75))
+        sign = 1.0 if float(self._rng.random()) < p_left else -1.0
+        if sign > 0.0:
+            self._left_count += 1
+        else:
+            self._right_count += 1
+        return sign
+
+    def apply_lateral_mirror(self, motor_7d: np.ndarray) -> np.ndarray:
+        """Mirror left/right arm pair, neck_yaw_mod, and body_sway when lateral_sign < 0 (guarantees 50/50 L/R symmetry!)."""
+        m = np.asarray(motor_7d, dtype=np.float32).copy().reshape(EXPRESSIVE_MOTOR_DIM)
+        if self.current_lateral_sign < 0.0:
+            lp, lr, rp, rr = float(m[0]), float(m[1]), float(m[2]), float(m[3])
+            m[0], m[1], m[2], m[3] = rp, rr, lp, lr
+            m[4] = -float(m[4])
+            m[6] = -float(m[6])
+        return m
 
     def _pick_non_repeating_style(self, emotion_id: int, stance_id: int = 0) -> tuple[int, np.ndarray]:
         """Probabilistically choose a style mode, strongly suppressing immediate repetition."""
@@ -572,6 +663,7 @@ class ExpressiveStyleScheduler:
             self.current_style, self.current_noise = self._pick_non_repeating_style(
                 self.current_emotion, self.current_stance
             )
+            self.current_lateral_sign = self._pick_balanced_lateral_sign()
             dwell = float(self._rng.uniform(2.2, 4.0))
             self.style_hold_until = float(now_sec) + dwell
 
@@ -585,9 +677,12 @@ class ExpressiveStyleScheduler:
         phase = float((now_sec * freq) % (2.0 * math.pi))
         return self.current_style, self.current_noise, phase
 
-    def smooth_motor(self, raw_motor: np.ndarray, alpha: float = 0.44) -> np.ndarray:
+    def smooth_motor(self, raw_motor: np.ndarray, alpha: float | None = None) -> np.ndarray:
         """Exponentially smooth 7D expressive motor target for fluid crossfades across style transitions."""
         cur = np.clip(np.asarray(raw_motor, dtype=np.float32).reshape(EXPRESSIVE_MOTOR_DIM), -1.0, 1.0)
+        if alpha is None:
+            # Keep fast communicative nods/shakes (affirm/refuse) & energetic joy/dizzy snappy and full-range!
+            alpha = 0.68 if (self.current_stance in (1, 2) or self.current_emotion in (2, 5, 6)) else 0.50
         if self._prev_motor is None:
             self._prev_motor = cur.copy()
             return cur
