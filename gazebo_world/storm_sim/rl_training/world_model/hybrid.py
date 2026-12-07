@@ -184,9 +184,13 @@ class HybridStormTDMPC2:
         if self.planner is not None and blend > 1e-4:
             storm_cont = act_t[:, NUM_INTENTS:]
             prev_cont = prev_action[:, NUM_INTENTS:]
-            # Adapt safety penalty dynamically from robot's current caution (obs[47])
+            # Adapt safety penalty dynamically from robot's current caution (obs[47]),
+            # but NEVER amplify stranger-caution drag when RL is checking a fall or fall_prob/worry is high!
             caution_now = float(torch.clamp(state[0, 47], 0.0, 1.0).item())
-            caution_scale = 1.0 + 1.5 * caution_now
+            fall_prob_now = float(torch.clamp(state[0, 8], 0.0, 1.0).item())
+            worry_now = float(torch.clamp(state[0, 28], 0.0, 1.0).item())
+            is_check_fall = bool(int(act_t[0, :NUM_INTENTS].argmax().item()) == 4)
+            caution_scale = 1.0 if (is_check_fall or fall_prob_now >= 0.45 or worry_now >= 0.65) else (1.0 + 1.5 * caution_now)
             mppi_cont, td_info = self.planner.plan(
                 state,
                 intent=intent_oh,

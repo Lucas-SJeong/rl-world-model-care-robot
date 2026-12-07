@@ -104,8 +104,15 @@ def compute_physical_safety_cost(
 
     person_det = states[..., 0]
     rel_dist_m = states[..., 1] * 5.0
+    fall_prob = states[..., 8]
+    worry_obs = states[..., 28]
     is_stranger = states[..., 44]
-    stranger_crowd_cost = person_det * is_stranger * torch.sigmoid((1.25 - rel_dist_m) * 6.0)
+    # When an emergency fall or high owner-distress is detected, attenuate stranger-crowd cost so
+    # Safe-MPPI still avoids physical LiDAR collisions without blocking urgent owner approach!
+    fall_urgency = torch.clamp(torch.maximum((fall_prob - 0.40) * 2.5, (worry_obs - 0.65) * 2.0), 0.0, 1.0)
+    stranger_crowd_cost = (
+        person_det * is_stranger * torch.sigmoid((1.25 - rel_dist_m) * 6.0) * (1.0 - 0.85 * fall_urgency)
+    )
 
     # Symmetric neck-yaw anti-saturation regularizer (prevents MPPI from pegging neck at +/-90 deg!)
     neck_yaw_sat = torch.clamp(F.relu(torch.abs(cont_actions[..., 1]) - 0.65).pow(2) * 0.25, 0.0, 0.12)

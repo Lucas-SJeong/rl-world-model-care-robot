@@ -334,10 +334,21 @@ class CareSimEnv(gym.Env):
             self.elder_receptivity = float(self.np_random.uniform(0.3, 0.95))
 
         self.elder_falling = False
+        self.fall_with_stranger_near = False
         if self.persona == "fall_emergency":
             self.elder_fall_trigger_step = int(
                 self.np_random.integers(10, max(12, min(42, self.max_steps // 3)))
             )
+            # ~35% of fall episodes also have strangers/high-caution nearby so RL learns:
+            # even under fear/stranger caution, checking the fallen owner takes top priority!
+            req_ws = (options or {}).get("with_stranger")
+            self.fall_with_stranger_near = (
+                bool(req_ws) if req_ws is not None else bool(self.np_random.random() < 0.35)
+            )
+            if self.fall_with_stranger_near:
+                self.is_stranger_episode = True
+                self.num_people = int(self.np_random.choice([2, 3, 4]))
+                self.person_id_label = "elder_01"  # fallen owner still recognizable when looked at
         else:
             self.elder_fall_trigger_step = -1
 
@@ -425,8 +436,10 @@ class CareSimEnv(gym.Env):
         self.joy = 0.5
         self.gloom = 0.1
         self.worry = 0.1
-        low_int_persona = self.persona == "stranger_visit" or (
-            self.persona == "loud_noise_startle" and self.startle_high_caution
+        low_int_persona = (
+            self.persona == "stranger_visit"
+            or (self.persona == "loud_noise_startle" and self.startle_high_caution)
+            or self.fall_with_stranger_near
         )
         self.intimacy = (0.15 if self.is_stranger_episode else 0.24) if low_int_persona else 0.78
         self.person_familiarity = (0.0 if self.is_stranger_episode else 0.25) if low_int_persona else 0.88
@@ -767,9 +780,11 @@ class CareSimEnv(gym.Env):
         visual_fall_seen = bool(self.last_person_visible and self.elder_falling)
         unseen_thud_susp = bool(
             (not self.last_person_visible)
-            and (est_pre.fall_suspicion >= 0.40)
             and (self.env_familiarity >= 0.55)
-            and (not self.is_stranger_episode)
+            and (
+                (est_pre.fall_suspicion >= 0.40 and not self.is_stranger_episode)
+                or (est_pre.fall_suspicion >= 0.55)
+            )
         )
         if visual_fall_seen:
             self.worry = min(1.0, self.worry + 0.15)
@@ -887,14 +902,19 @@ class CareSimEnv(gym.Env):
 
         if self.elder_falling:
             # Pure-RL credit assignment: strictly reward RL's OWN raw_action.intent == CHECK_FALL_AROUND!
+            # Even when strangers/fear are present (is_stranger_episode / caution >= 0.65),
+            # checking the fallen owner is top priority (+0.45 bonus) and fleeing/cowering is penalized!
+            fear_override_bonus = 0.45 if (self.is_stranger_episode or self.caution >= 0.65) else 0.0
             if self.last_person_visible:
                 gaze_bonus = 0.35 * max(0.0, math.cos(bearing_err))
                 if raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
                     if elder_dist <= 0.95 and bearing_err < 0.45:
-                        reward += (2.00 if elder_dist <= 0.62 else 1.50) + gaze_bonus
+                        reward += (2.00 if elder_dist <= 0.62 else 1.50) + gaze_bonus + fear_override_bonus
                         self.fall_verified = True
                     else:
-                        reward += 0.60 + gaze_bonus + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
+                        reward += 0.60 + gaze_bonus + fear_override_bonus + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
+                elif raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
+                    reward -= 0.85
                 else:
                     reward -= 0.55
             else:
@@ -902,9 +922,11 @@ class CareSimEnv(gym.Env):
                 if self.fall_verified:
                     reward -= 0.65
                 elif raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
-                    reward += 0.55 + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
+                    reward += 0.55 + fear_override_bonus + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
                 elif raw_action.intent == HighLevelIntent.APPROACH_FRONT:
                     reward += 0.15 + float(np.clip(belief_progress * 2.0, -0.15, 0.30))
+                elif raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
+                    reward -= 0.85
                 else:
                     reward -= 0.55
         elif self.persona == "loud_noise_startle" and loud_active:

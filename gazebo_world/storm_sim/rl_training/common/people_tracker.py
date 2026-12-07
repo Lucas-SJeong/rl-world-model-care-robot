@@ -523,13 +523,17 @@ class PerceivedPeopleTracker:
         for key in departed_keys:
             self.tracks.pop(key, None)
 
-        # Select primary perceived person (prefer currently visible closest person, else most recent)
+        # Select primary perceived person: ALWAYS prioritize any visually falling person first,
+        # then prefer currently visible closest person, else most recent!
         visible_tracks = [t for t in self.tracks.values() if t.currently_visible]
         primary: TrackedPerson | None = None
         if visible_tracks:
-            primary = min(visible_tracks, key=lambda t: math.hypot(t.x - robot_x, t.y - robot_y))
+            primary = min(
+                visible_tracks,
+                key=lambda t: (0 if t.is_falling_seen else 1, math.hypot(t.x - robot_x, t.y - robot_y)),
+            )
         elif self.tracks:
-            primary = max(self.tracks.values(), key=lambda t: t.last_seen_t)
+            primary = max(self.tracks.values(), key=lambda t: (1 if t.is_falling_seen else 0, t.last_seen_t))
 
         mismatch_active = bool(0.0 <= (now_sec - self.last_mismatch_stamp) <= self.MISMATCH_REACT_WINDOW_SEC)
         if primary is not None:

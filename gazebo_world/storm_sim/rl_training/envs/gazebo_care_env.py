@@ -968,6 +968,7 @@ class GazeboCareEnv(gym.Env):
         self.fall_verified = False
         self.fall_confirmed_active = False
         self.last_person_visible = False
+        self._last_elder_visible = False
 
         # Persona, multi-stranger crowd fear, acoustic startle & world-model surprise state
         self.persona = "fall_emergency"
@@ -2291,12 +2292,14 @@ class GazeboCareEnv(gym.Env):
             self.wm_surprise = float(np.clip(0.08 + (0.20 if self.elder_falling else 0.0), 0.05, 0.45))
 
         belief_now = self.belief.get_belief(self.sim_time, planner=self.planner)
-        visual_fall_seen = bool(self.last_person_visible and self.elder_falling)
+        visual_fall_seen = bool(self._last_elder_visible and self.elder_falling)
         unseen_thud_susp = bool(
-            (not self.last_person_visible)
-            and (belief_now.fall_suspicion >= 0.40)
+            (not self._last_elder_visible)
             and (self.env_familiarity >= 0.55)
-            and (not self.is_stranger_episode)
+            and (
+                (belief_now.fall_suspicion >= 0.40 and not self.is_stranger_episode)
+                or (belief_now.fall_suspicion >= 0.55)
+            )
         )
         if visual_fall_seen:
             self.worry = min(1.0, self.worry + 0.15)
@@ -2450,11 +2453,26 @@ class GazeboCareEnv(gym.Env):
                 expr_neck_yaw_mod = 0.25 * float(expr_out.neck_yaw_mod_rad)
                 expr_neck_pitch_mod = 0.35 * float(expr_out.neck_pitch_mod_rad)
         elif use_td_expr:
-            arm_pose = tuple(float(v) for v in expr_out.arm_pose_rad)
+            lp_e, lr_e, rp_e, rr_e = (float(v) for v in expr_out.arm_pose_rad)
+            # Layer lively opposing penguin-walk arm swing when moving so arms stay visibly expressive while walking!
+            if abs(telem.lin_vel) > 0.03:
+                walk_sw = float(np.clip(telem.lin_vel / max(1e-3, self.MAX_LIN_VEL), -1.0, 1.0)) * 0.24 * math.sin(self.sim_time * 7.2)
+                lp_e = float(np.clip(lp_e + walk_sw, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
+                rp_e = float(np.clip(rp_e - walk_sw, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD))
+            arm_pose = (lp_e, lr_e, rp_e, rr_e)
             # Keep full vivid expressive neck modulation (applied cleanly AFTER base gaze, ZERO integrator drift!)
             expr_neck_yaw_mod = float(expr_out.neck_yaw_mod_rad)
             expr_neck_pitch_mod = float(expr_out.neck_pitch_mod_rad)
             expr_body_sway = float(expr_out.body_sway_rps)
+        elif self.fall_confirmed_active and self.elder_falling and cmd.intent == HighLevelIntent.CHECK_FALL_AROUND:
+            # Urgent alert double-arm wave/reach while rushing to check fallen owner!
+            arm_pose = compute_penguin_arm_pose(
+                gesture="flap",
+                expressiveness=1.0,
+                tremble_intensity=0.25,
+                sim_time=self.sim_time,
+                lin_vel=telem.lin_vel,
+            )
         else:
             arm_pose = compute_penguin_arm_pose(
                 gesture="cover_eyes" if cover_eyes_now else cmd.robot_gesture,
@@ -2565,7 +2583,7 @@ class GazeboCareEnv(gym.Env):
         # Only activate urgent fall camera-lock & close approach when RL ITSELF selected CHECK_FALL_AROUND!
         rl_wants_fall_check = (cmd.intent == HighLevelIntent.CHECK_FALL_AROUND)
         is_camera_fall_emergency = bool(
-            rl_wants_fall_check and (cmd.emergency_fall_alert or (self.last_person_visible and self.elder_falling))
+            rl_wants_fall_check and (cmd.emergency_fall_alert or (self._last_elder_visible and self.elder_falling))
         )
         ex_body, ey_body = self._elder_torso_xy(telem)
         target_fall_x = ex_body if (self.fall_confirmed_active and self.elder_falling) else belief.x
@@ -2841,7 +2859,7 @@ class GazeboCareEnv(gym.Env):
 
         if arrived_right_at_fallen:
             # ONLY mark fall_verified when camera is ACTUALLY looking squarely at the fallen person right now!
-            if self.elder_falling and self.last_person_visible and abs(cam_bearing_fallen) <= 0.45:
+            if self.elder_falling and self._last_elder_visible and abs(cam_bearing_fallen) <= 0.45:
                 self.fall_verified = True
                 self.fall_confirmed_active = True
             # Maintain ideal 0.85~1.00m viewing distance so full fallen torso stays dead-center in camera frame
@@ -2945,7 +2963,12 @@ class GazeboCareEnv(gym.Env):
                     lin_x, ang_z = self._follow_waypoints_vel(
                         telem, 0.28, max_w, 0.44, (target_fall_x, target_fall_y)
                     )
-            elif perceived_wary_visible and perc_pre is not None and perc_pre.primary is not None:
+            elif (
+                perceived_wary_visible
+                and perc_pre is not None
+                and perc_pre.primary is not None
+                and not (cmd.intent == HighLevelIntent.CHECK_FALL_AROUND and (self.elder_falling or belief.fall_suspicion >= 0.45))
+            ):
                 # Non-oracle wary observation: keep safe distance while 2-axis neck inspects face (NO spinning!)
                 self._belief_neck_sweep_ticks = 0
                 dist_v = perc_pre.primary_dist_m
@@ -3447,23 +3470,29 @@ class GazeboCareEnv(gym.Env):
 
         if self.elder_falling:
             # Pure-RL credit assignment: strictly reward RL's OWN raw_action.intent == CHECK_FALL_AROUND!
+            # Owner-fall priority also holds when strangers/fear are nearby.
+            fear_override_bonus = 0.45 if (self.is_stranger_episode or self.caution >= 0.65) else 0.0
             if self.last_person_visible and clear_sight:
                 gaze_bonus = 0.35 * max(0.0, math.cos(bearing_err))
                 if raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
                     if elder_dist <= 0.95 and bearing_err < 0.55:
-                        reward += (1.90 if elder_dist <= 0.62 else 1.40) + gaze_bonus
+                        reward += (1.90 if elder_dist <= 0.62 else 1.40) + gaze_bonus + fear_override_bonus
                         self.fall_verified = True
                     else:
-                        reward += 0.55 + gaze_bonus + float(np.clip(belief_progress * 3.0, -0.15, 0.50))
+                        reward += 0.55 + gaze_bonus + fear_override_bonus + float(np.clip(belief_progress * 3.0, -0.15, 0.50))
+                elif raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
+                    reward -= 0.85
                 else:
                     reward -= 0.50
             else:
                 if self.fall_verified or self.fall_confirmed_active:
                     reward -= 0.65
                 elif raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
-                    reward += 0.45 + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
+                    reward += 0.45 + fear_override_bonus + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
                 elif raw_action.intent == HighLevelIntent.APPROACH_FRONT:
                     reward += 0.15 + float(np.clip(belief_progress * 2.0, -0.15, 0.30))
+                elif raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
+                    reward -= 0.85
                 else:
                     reward -= 0.50
         elif cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and cmd.motion_style == "startled_flee":
@@ -3701,13 +3730,16 @@ class GazeboCareEnv(gym.Env):
 
         elder_track = self.people_tracker.tracks.get(self.elder_model_name)
         elder_visible = bool(elder_track is not None and elder_track.currently_visible)
+        self._last_elder_visible = elder_visible
         if elder_visible:
             self.belief.update_visual(ex_c, ey_c, self.sim_time, is_falling=self.elder_falling)
             if self.elder_falling:
                 self.fall_confirmed_active = True
-        elif visible and primary is not None:
-            self.belief.update_visual(primary.x, primary.y, self.sim_time, is_falling=primary.is_falling_seen)
+        elif visible and primary is not None and primary.is_falling_seen:
+            # Visually spotted a fallen person directly -> lock onto their position!
+            self.belief.update_visual(primary.x, primary.y, self.sim_time, is_falling=True)
         else:
+            # CRITICAL: NEVER let a standing stranger overwrite the owner's belief or wipe acoustic fall suspicion!
             self.belief.mark_occluded()
 
         if not visible:

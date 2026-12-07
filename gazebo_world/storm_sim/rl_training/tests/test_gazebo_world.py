@@ -611,5 +611,32 @@ def test_pure_rl_physical_safety_only_and_distant_fall_approach() -> None:
             assert "LOUD_SOUND_SEEK_COVER" not in inf["override_reason"]
         t_end = mock.get_telemetry()
         assert math.hypot(env.elder_x - t_end.robot_x, env.elder_y - t_end.robot_y) < d0 - 0.50
+
+        # 4) Standing strangers directly in front MUST NOT overwrite fallen owner's acoustic belief
+        #    or force retreat away from the fallen owner behind Mobi!
+        env.reset(seed=88, options={"persona": "fall_emergency", "room": "hall"})
+        mock.set_entity_pose("waffle", 0.30, -1.80, 0.02, 0.0, 0.0, -1.5708)  # facing -Y toward stranger
+        env.elder_x, env.elder_y, env.elder_yaw = 0.30, 1.50, 0.0             # owner 3.3m BEHIND robot (+Y)
+        env._elder_walk_wps = []
+        env.is_stranger_episode = True
+        env.num_people = 3
+        env._visitor_states = [
+            {"name": "visitor_1", "x": 0.30, "y": -3.30, "yaw": 1.5708, "active": True, "wps": []},
+            {"name": "visitor_2", "x": 0.85, "y": -3.40, "yaw": 1.5708, "active": True, "wps": []},
+        ]
+        env.caution = 0.88
+        env.elder_fall_trigger_step = 2
+        env._sync_sensors()
+        assert env.last_person_visible is True and env._last_elder_visible is False
+        d0_str = math.hypot(env.elder_x - 0.30, env.elder_y - (-1.80))
+        for k_s in range(45):
+            env.step(act_check)
+            if k_s == 3:
+                b_chk = env.belief.get_belief(env.sim_time, planner=env.planner)
+                assert b_chk.fall_suspicion >= 0.50, f"Stranger wiped owner fall belief: {b_chk}"
+        t_str = mock.get_telemetry()
+        d_str = math.hypot(env.elder_x - t_str.robot_x, env.elder_y - t_str.robot_y)
+        assert d_str < d0_str - 0.50, f"Standing strangers blocked fallen-owner approach: {d0_str:.2f} -> {d_str:.2f}"
+        assert any(abs(v) > 0.05 for v in mock.last_arm_joints)
     finally:
         env.close()

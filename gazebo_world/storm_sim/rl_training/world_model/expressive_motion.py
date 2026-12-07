@@ -54,24 +54,24 @@ EXPRESSIVE_MOTOR_DIM = 7  # [left_pitch, left_roll, right_pitch, right_roll, nec
 # Symmetric emotions (calm, gloom_sad, joy, fear, happiness) are strictly centered at neck_yaw_mod = 0.0 (zero L/R bias!).
 # Asymmetric emotions (head_tilt, dizzy, sulky, surprise) are mirrored 50/50 left<->right by ExpressiveStyleScheduler.
 _EMOTION_ANCHORS_LIST: list[list[float]] = [
-    # 0: calm       (neutral relaxed posture, strictly centered)
-    [-0.12, -0.62, -0.12, -0.62, 0.00, +0.02, 0.00],
-    # 1: head_tilt  (갸우뚱: distinct inquisitive side-tilt + one wing perked up, mirrored 50/50 L/R)
-    [+0.48, +0.20, -0.44, -0.46, +0.78, +0.36, -0.22],
+    # 0: calm       (relaxed buoyant poise with gentle open arms, strictly centered)
+    [-0.12, -0.45, -0.12, -0.45, 0.00, +0.02, 0.00],
+    # 1: head_tilt  (갸우뚱: distinct inquisitive side-tilt + expressive asymmetric wing raise, mirrored 50/50 L/R)
+    [+0.68, +0.42, -0.52, -0.44, +0.78, +0.36, -0.22],
     # 2: dizzy      (어지러움: wide wobbly asymmetric wings + circular neck swirl, mirrored 50/50 L/R)
-    [-0.55, +0.86, +0.58, -0.25, +0.72, -0.42, +0.80],
+    [-0.64, +0.90, +0.66, -0.28, +0.72, -0.42, +0.80],
     # 3: sulky      (삐짐: clear turn-away pout + both arms tucked sharply behind hips, mirrored 50/50 L/R)
-    [-0.92, -0.82, -0.92, -0.82, +0.92, -0.35, -0.42],
+    [-0.94, -0.84, -0.94, -0.84, +0.92, -0.35, -0.42],
     # 4: gloom_sad  (침울/슬픔: deeply bowed head -32 deg, heavy drooping wings, strictly centered)
-    [-0.55, -0.30, -0.55, -0.30, 0.00, -0.95, 0.00],
+    [-0.68, -0.42, -0.68, -0.42, 0.00, -0.95, 0.00],
     # 5: surprise   (놀람: sudden wide double-wing flare + startled recoil jolt, mirrored 50/50 L/R)
-    [+0.35, +0.94, -0.48, +0.94, +0.46, +0.56, -0.68],
+    [+0.52, +0.96, -0.46, +0.96, +0.46, +0.56, -0.68],
     # 6: joy        (기쁨: high wide open fluttering wings + lively uplifted gaze, strictly centered)
-    [+0.92, +0.92, +0.92, +0.92, 0.00, +0.35, 0.00],
+    [+0.94, +0.94, +0.94, +0.94, 0.00, +0.35, 0.00],
     # 7: fear       (공포: high-inward protective eye-cover huddle + deeply bowed head, strictly centered)
     [+0.96, -0.96, +0.96, -0.96, 0.00, -0.96, 0.00],
-    # 8: happiness  (행복: warm serene uplifted chin + welcoming gently open wings, strictly centered!)
-    [+0.15, +0.25, +0.15, +0.25, 0.00, +0.94, 0.00],
+    # 8: happiness  (행복: warm serene uplifted chin + wide-open welcoming wings, strictly centered!)
+    [+0.20, +0.92, +0.20, +0.92, 0.00, +0.95, 0.00],
 ]
 
 # Soft radius per emotion inside which K=4 styles freely diversify without crossing other pure emotions
@@ -184,43 +184,43 @@ def _emotion_rhythm_wave(emo_w: torch.Tensor, phase: torch.Tensor, dtype: torch.
     # Shape (..., 9, 7) per-emotion dynamic wave, weighted smoothly by emo_w (..., 9)
     waves = torch.stack(
         [
-            # 0: calm - subtle breathing wing float
-            torch.cat([0.05 * sin_p, 0.05 * sin_p, 0.05 * sin_p, 0.05 * sin_p, zeros, 0.04 * sin_p, zeros], dim=-1),
-            # 1: head_tilt (갸우뚱) - inquisitive side-tilt pulse + perked-wing bob
+            # 0: calm - natural lively breathing wing float (arms never frozen stiff!)
+            torch.cat([0.16 * sin_p, 0.18 * cos_p, -0.16 * sin_p, 0.18 * cos_p, zeros, 0.06 * sin_p, zeros], dim=-1),
+            # 1: head_tilt (갸우뚱) - inquisitive side-tilt pulse + prominent asymmetric wing raise & wave
             torch.cat(
-                [0.24 * sin_p, 0.22 * sin_p, -0.08 * sin_p, 0.08 * cos_p, 0.18 * sin_p, 0.16 * sin_p, 0.10 * sin_p],
+                [0.42 * sin_p, 0.36 * sin_p, -0.24 * sin_p, 0.22 * cos_p, 0.20 * sin_p, 0.18 * sin_p, 0.12 * sin_p],
                 dim=-1,
             ),
-            # 2: dizzy (어지러움) - circular head swirl + opposing alternating arm flailing!
+            # 2: dizzy (어지러움) - circular head swirl + big opposing alternating arm windmilling!
             torch.cat(
-                [0.36 * sin_p, 0.30 * cos_p, -0.36 * sin_p, -0.30 * cos_p, 0.42 * sin_p, 0.32 * cos_p, 0.30 * sin_p],
+                [0.54 * sin_p, 0.44 * cos_p, -0.54 * sin_p, -0.44 * cos_p, 0.44 * sin_p, 0.34 * cos_p, 0.32 * sin_p],
                 dim=-1,
             ),
-            # 3: sulky (삐짐) - grumpy micro turn-away + tucked-back wing fidget
+            # 3: sulky (삐짐) - grumpy turn-away + unmistakable huffing shoulder/arm shrug fidget
             torch.cat(
-                [0.08 * sin_p, 0.06 * sin_p, -0.08 * sin_p, 0.06 * sin_p, 0.12 * sin_p, -0.08 * sin_p, 0.08 * sin_p],
+                [0.28 * sin_p, 0.20 * sin_p, -0.28 * sin_p, 0.20 * cos_p, 0.14 * sin_p, -0.10 * sin_p, 0.10 * sin_p],
                 dim=-1,
             ),
-            # 4: gloom_sad (침울/슬픔) - slow heavy sighing droop in head & wings
+            # 4: gloom_sad (침울/슬픔) - heavy sighing rise-and-drop in head & both drooping wings
             torch.cat(
-                [0.14 * sin_p, 0.10 * sin_p, 0.14 * sin_p, 0.10 * sin_p, zeros, 0.14 * sin_p, zeros],
+                [0.30 * sin_p, 0.24 * sin_p, 0.30 * sin_p, 0.24 * sin_p, zeros, 0.18 * sin_p, zeros],
                 dim=-1,
             ),
-            # 5: surprise (놀람) - startled wing pop + alert quick head jolt
+            # 5: surprise (놀람) - dramatic wide double-wing flare + startled recoil jolt
             torch.cat(
-                [0.22 * sin_2p, 0.24 * sin_2p, 0.22 * sin_2p, 0.24 * sin_2p, 0.16 * sin_p, 0.18 * sin_2p, 0.16 * sin_p],
+                [0.42 * sin_2p, 0.44 * sin_2p, 0.42 * sin_2p, 0.44 * sin_2p, 0.18 * sin_p, 0.20 * sin_2p, 0.18 * sin_p],
                 dim=-1,
             ),
-            # 6: joy (기쁨) - energetic joyful penguin wing flapping + happy head bob!
+            # 6: joy (기쁨) - big energetic joyful penguin double-wing flapping + happy head bob!
             torch.cat(
-                [0.26 * sin_2p, 0.34 * sin_2p, 0.26 * sin_2p, 0.34 * sin_2p, zeros, 0.24 * sin_2p, 0.22 * sin_p],
+                [0.48 * sin_2p, 0.56 * sin_2p, 0.48 * sin_2p, 0.56 * sin_2p, zeros, 0.26 * sin_2p, 0.24 * sin_p],
                 dim=-1,
             ),
-            # 7: fear (공포) - tight protective huddle (trembling applied smoothly via tremble_intensity)
-            torch.cat([0.04 * sin_p, zeros, 0.04 * sin_p, zeros, zeros, 0.06 * sin_p, zeros], dim=-1),
-            # 8: happiness (행복) - warm graceful open-wing float + serene gentle nod!
+            # 7: fear (공포) - tight high protective eye-shield + visible defensive arm shiver
+            torch.cat([0.18 * sin_2p, 0.10 * sin_2p, -0.18 * sin_2p, 0.10 * sin_2p, zeros, 0.10 * sin_p, zeros], dim=-1),
+            # 8: happiness (행복) - warm wide-open welcoming double-arm sway + serene nod!
             torch.cat(
-                [0.20 * sin_p, 0.22 * sin_p, 0.20 * sin_p, 0.22 * sin_p, zeros, 0.14 * sin_p, zeros],
+                [0.42 * sin_p, 0.44 * cos_p, 0.42 * sin_p, 0.44 * cos_p, zeros, 0.16 * sin_p, zeros],
                 dim=-1,
             ),
         ],
@@ -282,7 +282,7 @@ def decode_expressive_motor(
         m = np.pad(m, (0, EXPRESSIVE_MOTOR_DIM - m.size))
 
     # Rich full-range 4-DOF arm utilization strictly clamped to real STS3215 CAD limits
-    gain = float(np.clip(0.88 + 0.24 * expressiveness, 0.80, 1.12))
+    gain = float(np.clip(1.00 + 0.15 * expressiveness, 0.96, 1.15))
     m_arm = np.clip(m[:4] * gain, -1.0, 1.0)
 
     def _map_range(val: float, lo: float, hi: float) -> float:
@@ -429,8 +429,8 @@ class StyleConditionedExpressivePolicy(nn.Module):
         rhythm_delta = _emotion_rhythm_wave(emo_w, phase_t, dtype)
         stance_delta = _stance_kinematic_hint(stance_id, phase_t, dtype)
         has_stance = (stance_id != 0).unsqueeze(-1).to(dtype=dtype)
-        # Blend communicative gesture smoothly with current emotion (e.g. joyful nod vs reluctant sulky shake!)
-        base_pose = (1.0 - 0.62 * has_stance) * (anchor_blend + 0.72 * rhythm_delta) + 0.78 * stance_delta
+        # Blend communicative gesture smoothly with current emotion (full vivid rhythmic arm swing!)
+        base_pose = (1.0 - 0.62 * has_stance) * (anchor_blend + 0.92 * rhythm_delta) + 0.82 * stance_delta
         mean = torch.clamp(base_pose + radius_blend * residual, -1.0, 1.0)
         return mean, std
 
@@ -671,8 +671,8 @@ class ExpressiveStyleScheduler:
         if self.current_stance in (1, 2):
             freq = 6.0 if self.current_stance == 1 else 6.8
         else:
-            freq = {0: 1.5, 1: 2.6, 2: 5.2, 3: 1.8, 4: 1.2, 5: 5.8, 6: 4.8, 7: 3.6, 8: 2.0}.get(
-                self.current_emotion, 2.4
+            freq = {0: 2.4, 1: 3.4, 2: 5.6, 3: 2.8, 4: 1.8, 5: 6.2, 6: 5.6, 7: 4.4, 8: 3.4}.get(
+                self.current_emotion, 3.0
             )
         phase = float((now_sec * freq) % (2.0 * math.pi))
         return self.current_style, self.current_noise, phase
@@ -681,8 +681,8 @@ class ExpressiveStyleScheduler:
         """Exponentially smooth 7D expressive motor target for fluid crossfades across style transitions."""
         cur = np.clip(np.asarray(raw_motor, dtype=np.float32).reshape(EXPRESSIVE_MOTOR_DIM), -1.0, 1.0)
         if alpha is None:
-            # Keep fast communicative nods/shakes (affirm/refuse) & energetic joy/dizzy snappy and full-range!
-            alpha = 0.68 if (self.current_stance in (1, 2) or self.current_emotion in (2, 5, 6)) else 0.50
+            # Keep communicative nods/shakes & expressive arm flapping crisp and full-amplitude!
+            alpha = 0.78 if (self.current_stance in (1, 2) or self.current_emotion in (2, 5, 6)) else 0.65
         if self._prev_motor is None:
             self._prev_motor = cur.copy()
             return cur

@@ -353,11 +353,11 @@ def compute_penguin_arm_pose(
         lr = 0.14 + abs(shiver)
         rr = 0.14 + abs(shiver)
     else:
-        # Calm / natural walking penguin sway
-        lp = 0.12 * exp + walk_swing + shiver
-        rp = 0.12 * exp - walk_swing - shiver
-        lr = 0.16 + 0.16 * exp
-        rr = 0.16 + 0.16 * exp
+        # Calm / natural lively penguin sway with visible arm motion
+        lp = 0.22 * exp + 0.14 * float(np.sin(sim_time * 3.2)) + walk_swing * 1.4 + shiver
+        rp = 0.22 * exp - 0.14 * float(np.sin(sim_time * 3.2)) - walk_swing * 1.4 - shiver
+        lr = 0.26 + 0.22 * exp + 0.10 * float(np.cos(sim_time * 3.2))
+        rr = 0.26 + 0.22 * exp + 0.10 * float(np.cos(sim_time * 3.2))
 
     return (
         float(np.clip(lp, SHOULDER_PITCH_MIN_RAD, SHOULDER_PITCH_MAX_RAD)),
