@@ -638,5 +638,43 @@ def test_pure_rl_physical_safety_only_and_distant_fall_approach() -> None:
         d_str = math.hypot(env.elder_x - t_str.robot_x, env.elder_y - t_str.robot_y)
         assert d_str < d0_str - 0.50, f"Standing strangers blocked fallen-owner approach: {d0_str:.2f} -> {d_str:.2f}"
         assert any(abs(v) > 0.05 for v in mock.last_arm_joints)
+
+        # 5) Explicit one-shot milestone bonuses for (a) finding fallen owner & (b) finding owner on name call,
+        #    plus visible fear reaction (cover_eyes + trembling) when encountering scary strangers!
+        env.reset(seed=91, options={"persona": "fall_emergency", "room": "hall"})
+        mock.set_entity_pose("waffle", 0.30, 0.35, 0.02, 0.0, 0.0, 1.5708)
+        env.elder_x, env.elder_y, env.elder_yaw = 0.30, 1.20, -1.5708
+        env._elder_walk_wps = []
+        env.elder_fall_trigger_step = 1
+        env._sync_sensors()
+        max_fall_r = -999.0
+        for _ in range(30):
+            _, r_f, _, _, _ = env.step(act_check)
+            max_fall_r = max(max_fall_r, float(r_f))
+        assert env._fall_spotted_rewarded and env._fall_verified_rewarded and max_fall_r >= 4.0
+        assert env.organic_emotions.last_snapshot.fear > 0.15
+
+        env.reset(seed=92, options={"persona": "normal_chat", "room": "hall", "name_call": True, "name_call_step": 1})
+        mock.set_entity_pose("waffle", 0.30, 0.15, 0.02, 0.0, 0.0, 1.5708)
+        env.elder_x, env.elder_y, env.elder_yaw = 0.30, 1.25, -1.5708
+        env._elder_walk_wps = []
+        env._sync_sensors()
+        act_app = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+        act_app[HighLevelIntent.APPROACH_FRONT] = 1.0
+        max_nc_r = -999.0
+        for _ in range(12):
+            _, r_nc, _, _, _ = env.step(act_app)
+            max_nc_r = max(max_nc_r, float(r_nc))
+        assert env._name_call_found_rewarded and max_nc_r >= 2.5
+
+        env.reset(seed=93, options={"scenario": "stranger_crowd"})
+        act_obs = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+        act_obs[HighLevelIntent.KEEP_DISTANCE_OBSERVE] = 1.0
+        saw_cov, max_tr = False, 0.0
+        for _ in range(35):
+            _, _, _, _, inf_sc = env.step(act_obs)
+            saw_cov = saw_cov or bool(inf_sc["cover_eyes"])
+            max_tr = max(max_tr, float(inf_sc["tremble_intensity"]))
+        assert saw_cov and max_tr >= 0.40
     finally:
         env.close()

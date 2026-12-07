@@ -120,6 +120,8 @@ class OrganicEmotionEngine:
         self.recent_abuse_load: float = 0.0
         self.recent_praise_load: float = 0.0
         self.recent_small_wins: float = 0.0
+        self.recent_overload_load: float = 0.0
+        self.recent_puzzle_load: float = 0.0
         self.command_stance: str = "none"
         self.command_stance_until: float = -10.0
         self._last_t: float = 0.0
@@ -145,13 +147,17 @@ class OrganicEmotionEngine:
     def record_unclear_or_idle_call(self, overload_conditions: int = 0) -> None:
         """Uncomprehended speech / called with no request -> head_tilt; too many demands (>=3) -> dizzy!"""
         if overload_conditions >= 3:
-            self.emo[self.IDX_HEAD_TILT] = float(np.clip(self.emo[self.IDX_HEAD_TILT] + 0.25, 0.0, 1.0))
+            self.recent_overload_load = float(np.clip(self.recent_overload_load + 0.90, 0.0, 2.0))
+            self.emo[self.IDX_HEAD_TILT] = float(np.clip(self.emo[self.IDX_HEAD_TILT] + 0.28, 0.0, 1.0))
             self.emo[self.IDX_DIZZY] = float(
-                np.clip(self.emo[self.IDX_DIZZY] + 0.55 + 0.12 * (overload_conditions - 3), 0.0, 1.0)
+                np.clip(self.emo[self.IDX_DIZZY] + 0.72 + 0.10 * (overload_conditions - 3), 0.0, 1.0)
             )
             self.emo[self.IDX_SURPRISE] = float(np.clip(self.emo[self.IDX_SURPRISE] + 0.18, 0.0, 1.0))
+            self.emo[self.IDX_HAPPINESS] = max(0.0, float(self.emo[self.IDX_HAPPINESS]) - 0.16)
         else:
-            self.emo[self.IDX_HEAD_TILT] = float(np.clip(self.emo[self.IDX_HEAD_TILT] + 0.52, 0.0, 1.0))
+            self.recent_puzzle_load = float(np.clip(self.recent_puzzle_load + 0.85, 0.0, 2.0))
+            self.emo[self.IDX_HEAD_TILT] = float(np.clip(self.emo[self.IDX_HEAD_TILT] + 0.68, 0.0, 1.0))
+            self.emo[self.IDX_HAPPINESS] = max(0.0, float(self.emo[self.IDX_HAPPINESS]) - 0.12)
 
     def record_verbal_abuse(
         self,
@@ -278,6 +284,8 @@ class OrganicEmotionEngine:
         self.recent_abuse_load *= math.exp(-dt / 22.0)
         self.recent_praise_load *= math.exp(-dt / 18.0)
         self.recent_small_wins *= math.exp(-dt / 15.0)
+        self.recent_overload_load *= math.exp(-dt / 5.5)
+        self.recent_puzzle_load *= math.exp(-dt / 4.8)
 
         # Rolling neglect / attention deficit: grows when owner/family haven't called/petted/chatted for a while
         neglect_target = _sigmoid((float(since_owner_interaction_sec) - 45.0) / 18.0)
@@ -312,18 +320,19 @@ class OrganicEmotionEngine:
         t_head_tilt = float(
             np.clip(
                 (0.75 if call_idle_sec >= 4.5 else 0.0)
+                + 0.72 * min(1.0, self.recent_puzzle_load)
                 + 0.38 * wm_s * (1.0 - threat_total)
                 + 0.18 * (1.0 - env_f) * (1.0 - caut),
                 0.0,
                 1.0,
             )
         )
-        t_dizzy = 0.0  # Decays naturally unless cognitive overload triggered
-        t_sulky = float(np.clip(0.45 * min(1.0, self.recent_abuse_load) * (1.05 - 0.40 * intim), 0.0, 1.0))
+        t_dizzy = float(np.clip(0.76 * min(1.0, self.recent_overload_load), 0.0, 1.0))
+        t_sulky = float(np.clip(0.55 * min(1.0, self.recent_abuse_load) * (1.05 - 0.40 * intim), 0.0, 1.0))
         t_gloom_sad = float(
             np.clip(
-                0.62 * self.attention_deficit
-                + 0.55 * min(1.0, self.recent_abuse_load) * (0.35 + 0.65 * intim),
+                0.68 * self.attention_deficit
+                + 0.58 * min(1.0, self.recent_abuse_load) * (0.35 + 0.65 * intim),
                 0.0,
                 1.0,
             )
@@ -343,14 +352,15 @@ class OrganicEmotionEngine:
                     + 0.42 * min(1.0, self.recent_small_wins)
                     + 0.20 * intim * (1.0 - caut) * (1.0 - self.attention_deficit)
                 )
-                * (1.0 - 0.65 * threat_total),
+                * (1.0 - 0.65 * threat_total)
+                * (1.0 - 0.50 * min(1.0, self.recent_abuse_load)),
                 0.0,
                 1.0,
             )
         )
         t_fear = float(
             np.clip(
-                (0.58 * threat_total + 0.48 * caut + 0.38 * wm_s * max(0.25, threat_total) + 0.30 * o_thr)
+                (0.64 * threat_total + 0.50 * caut + 0.38 * wm_s * max(0.25, threat_total) + 0.32 * o_thr)
                 * (1.0 - 0.42 * stability_buffer * (1.0 - o_thr))
                 * fear_inertia_gate,
                 0.0,
@@ -364,7 +374,9 @@ class OrganicEmotionEngine:
                 + 0.25 * env_f * (1.0 - wm_s)
                 - 0.62 * threat_total
                 - 0.30 * loud
-                - 0.25 * self.attention_deficit,
+                - 0.38 * self.attention_deficit
+                - 0.40 * min(1.0, self.recent_abuse_load)
+                - 0.28 * min(1.0, self.recent_overload_load),
                 0.0,
                 1.0,
             )
@@ -383,7 +395,13 @@ class OrganicEmotionEngine:
         # Distinct relaxation time constants:
         # - surprise reacts briskly (1.15s); fear escalates smoothly (3.0s) instead of jumping instantaneously!
         # - happiness drains smoothly faster (2.6s) under acute shock so happiness->surprise->fear stages naturally!
-        tau_happy = 2.6 if acute_shock >= 0.45 else 12.0
+        # - social hurt/neglect/overload also softens happiness smoothly (4.2s) so sulky/gloom/dizzy are never masked!
+        social_drain = (
+            self.recent_abuse_load >= 0.25
+            or self.attention_deficit >= 0.35
+            or self.recent_overload_load >= 0.35
+        )
+        tau_happy = 2.6 if acute_shock >= 0.45 else (4.2 if social_drain else 12.0)
         tau_fear = 3.0 if coupled[self.IDX_FEAR] > float(self.emo[self.IDX_FEAR]) else 2.6
         taus = np.array([2.2, 3.8, 7.5, 9.0, 1.15, 3.0, tau_fear, tau_happy], dtype=np.float32)
         rates = 1.0 - np.exp(-dt / taus)

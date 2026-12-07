@@ -967,6 +967,10 @@ class GazeboCareEnv(gym.Env):
         self.elder_fall_hold = 0.0
         self.fall_verified = False
         self.fall_confirmed_active = False
+        self._fall_spotted_rewarded = False
+        self._fall_verified_rewarded = False
+        self._name_call_spotted_rewarded = False
+        self._name_call_found_rewarded = False
         self.last_person_visible = False
         self._last_elder_visible = False
 
@@ -1158,6 +1162,8 @@ class GazeboCareEnv(gym.Env):
         caller_hint_id: str = "unknown",
     ) -> tuple[float, float]:
         """Trigger a directional name-call ("모비야") with realistic XVF3800 DOA noise & doorway pathing."""
+        self._name_call_spotted_rewarded = False
+        self._name_call_found_rewarded = False
         telem = self.backend.get_telemetry()
         ex_c, ey_c = self._elder_torso_xy(telem)
         if bearing_rad is None:
@@ -1835,7 +1841,7 @@ class GazeboCareEnv(gym.Env):
         if self.persona == "stranger_visit":
             req_st = eff_opts.get("is_stranger")
             self.is_stranger_episode = (
-                bool(req_st) if req_st is not None else bool(self.np_random.random() < 0.65)
+                bool(req_st) if req_st is not None else bool(self.np_random.random() < 0.85)
             )
             self.person_id_label = "unknown" if self.is_stranger_episode else "visitor_01"
             req_n = eff_opts.get("num_people")
@@ -2006,10 +2012,11 @@ class GazeboCareEnv(gym.Env):
         self._pending_expressive_motion = None
         self._last_expressive_regime = "calm"
         self._last_expressive_style = 0
+        is_wary_init = is_novel_room or self.is_stranger_episode or (self.persona == "stranger_visit")
         self.organic_emotions.reset(
-            init_happiness=0.20 if (is_novel_room or self.is_stranger_episode) else 0.58,
-            init_joy=0.25 if (is_novel_room or self.is_stranger_episode) else 0.42,
-            init_fear=0.45 if (is_novel_room or self.is_stranger_episode) else 0.05,
+            init_happiness=0.20 if is_wary_init else 0.58,
+            init_joy=0.22 if is_wary_init else 0.42,
+            init_fear=0.45 if (is_novel_room or self.is_stranger_episode) else (0.30 if self.persona == "stranger_visit" else 0.05),
             seed=int(self.np_random.integers(0, 2**31 - 1)),
         )
         self._owner_call_stage = "none"
@@ -2024,6 +2031,10 @@ class GazeboCareEnv(gym.Env):
         self.elder_fall_hold = 0.0
         self.fall_verified = False
         self.fall_confirmed_active = False
+        self._fall_spotted_rewarded = False
+        self._fall_verified_rewarded = False
+        self._name_call_spotted_rewarded = False
+        self._name_call_found_rewarded = False
         self.speak_timer = 0.0
         self.since_last_chat_min = 8.0
         self.joy, self.gloom, self.worry = 0.5, 0.1, 0.1
@@ -2301,6 +2312,10 @@ class GazeboCareEnv(gym.Env):
                 or (belief_now.fall_suspicion >= 0.55)
             )
         )
+        loud_age = max(0.0, self.sim_time - self.aggregator.mic.loud_sound_stamp) if loud_active else 99.0
+        loud_energy = (
+            float(self.aggregator.mic.ambient_noise_level * math.exp(-loud_age / 1.8)) if loud_active else 0.0
+        )
         if visual_fall_seen:
             self.worry = min(1.0, self.worry + 0.15)
             self.joy = max(0.0, self.joy - 0.10)
@@ -2308,52 +2323,71 @@ class GazeboCareEnv(gym.Env):
             self.aggregator.emotion.worry = self.worry
             self.aggregator.emotion.joy = self.joy
             self.aggregator.emotion.caution = self.caution
-            return
-
-        if unseen_thud_susp:
-            self.worry = float(min(1.0, max(self.worry + 0.08, 0.55 + 0.35 * belief_now.fall_suspicion)))
         else:
-            self.worry = max(0.0, self.worry - 0.03)
-        self.joy = float(np.clip(0.5 + 0.3 * self.elder_mood, 0.0, 1.0))
-        self.gloom = float(np.clip(0.2 - 0.2 * self.elder_mood, 0.0, 1.0))
+            if unseen_thud_susp:
+                self.worry = float(min(1.0, max(self.worry + 0.08, 0.55 + 0.35 * belief_now.fall_suspicion)))
+            else:
+                self.worry = max(0.0, self.worry - 0.03)
+            self.joy = float(np.clip(0.5 + 0.3 * self.elder_mood, 0.0, 1.0))
+            self.gloom = float(np.clip(0.2 - 0.2 * self.elder_mood, 0.0, 1.0))
 
-        cues = self._build_social_cues(telem.robot_x, telem.robot_y)
-        loud_age = max(0.0, self.sim_time - self.aggregator.mic.loud_sound_stamp) if loud_active else 99.0
-        loud_energy = (
-            float(self.aggregator.mic.ambient_noise_level * math.exp(-loud_age / 1.8)) if loud_active else 0.0
-        )
-        snap = self.affective.step(
-            env_familiarity=self.env_familiarity,
-            wm_surprise=self.wm_surprise,
-            people=cues,
-            loud_sound_energy=loud_energy,
-            lidar_clearance_m=telem.min_lidar_dist_m,
-            dt=self.DT,
-            stochastic=True,
-        )
-        # Apply any dynamic social feedback impulse smoothly (clamped per tick to avoid unnatural jumps!)
-        if abs(self._pending_caution_impulse) > 1e-4:
-            step_imp = float(np.clip(self._pending_caution_impulse, -0.32, 0.32))
-            self._pending_caution_impulse -= step_imp
-            self.caution = float(np.clip(snap.caution + step_imp, 0.0, 1.0))
-            self.affective.reset(
-                init_caution=self.caution,
-                init_confidence=float(np.clip(snap.activity_confidence - 0.4 * step_imp, 0.05, 0.98)),
+            cues = self._build_social_cues(telem.robot_x, telem.robot_y)
+            snap = self.affective.step(
+                env_familiarity=self.env_familiarity,
+                wm_surprise=self.wm_surprise,
+                people=cues,
+                loud_sound_energy=loud_energy,
+                lidar_clearance_m=telem.min_lidar_dist_m,
+                dt=self.DT,
+                stochastic=True,
             )
-        else:
-            self.caution = snap.caution
-        self.last_activity_confidence = snap.activity_confidence
-        self.aggregator.last_affective = snap
-        self.aggregator.emotion.joy = self.joy
-        self.aggregator.emotion.gloom = self.gloom
-        self.aggregator.emotion.worry = self.worry
-        self.aggregator.emotion.intimacy = self.intimacy
-        self.aggregator.emotion.caution = self.caution
-        self.aggregator.emotion.env_familiarity = self.env_familiarity
-        self.aggregator.emotion.wm_surprise = self.wm_surprise
-        self.aggregator.emotion.person_familiarity = self.person_familiarity
+            # Apply any dynamic social feedback impulse smoothly (clamped per tick to avoid unnatural jumps!)
+            if abs(self._pending_caution_impulse) > 1e-4:
+                step_imp = float(np.clip(self._pending_caution_impulse, -0.32, 0.32))
+                self._pending_caution_impulse -= step_imp
+                self.caution = float(np.clip(snap.caution + step_imp, 0.0, 1.0))
+                self.affective.reset(
+                    init_caution=self.caution,
+                    init_confidence=float(np.clip(snap.activity_confidence - 0.4 * step_imp, 0.05, 0.98)),
+                )
+            else:
+                self.caution = snap.caution
+            self.last_activity_confidence = snap.activity_confidence
+            self.aggregator.last_affective = snap
+            self.aggregator.emotion.joy = self.joy
+            self.aggregator.emotion.gloom = self.gloom
+            self.aggregator.emotion.worry = self.worry
+            self.aggregator.emotion.intimacy = self.intimacy
+            self.aggregator.emotion.caution = self.caution
+            self.aggregator.emotion.env_familiarity = self.env_familiarity
+            self.aggregator.emotion.wm_surprise = self.wm_surprise
+            self.aggregator.emotion.person_familiarity = self.person_familiarity
 
         # Strictly non-oracle: owner_threat comes ONLY from visual fall OR familiar-home acoustic thud suspicion!
+        # Even when visual_fall_seen is True, ALWAYS advance organic_emotions so fear/worry updates cleanly!
+        perc_emo = self._last_perception
+        spotted_strangers = 0
+        if perc_emo is not None and perc_emo.primary_visible:
+            for tr_e in self.people_tracker.tracks.values():
+                if tr_e.currently_visible and (
+                    (tr_e.face_verified and tr_e.resolved_person_id == "unknown")
+                    or (self.is_stranger_episode and tr_e.resolved_person_id == "unknown")
+                    or (self.caution >= 0.52 and tr_e.resolved_person_id == "unknown")
+                    or (self.is_stranger_episode and tr_e.slot_key != self.elder_model_name)
+                ):
+                    spotted_strangers += 1
+        soc_buf_emo = float(getattr(self.aggregator.last_affective, "social_buffer", 0.0))
+        stranger_self_threat = 0.0
+        if (not visual_fall_seen) and (
+            spotted_strangers >= 1
+            or ((self.is_stranger_episode or (self.persona == "stranger_visit" and self.intimacy < 0.35)) and self.caution >= 0.48)
+        ):
+            eff_n = max(spotted_strangers, self.num_people if self.is_stranger_episode else 1)
+            base_st = 0.58 if eff_n <= 1 else (0.82 if eff_n == 2 else 0.95)
+            # Only escalate stranger self_threat when caution/unfamiliarity warrants wariness (social_buffer soothes!)
+            if self.caution >= 0.48 or spotted_strangers >= 1:
+                stranger_self_threat = float(np.clip(base_st * (1.0 - 0.68 * soc_buf_emo), 0.0, 1.0))
+
         owner_threat = (
             1.0
             if visual_fall_seen
@@ -2367,7 +2401,7 @@ class GazeboCareEnv(gym.Env):
             np.clip(
                 max(
                     1.0 if telem.min_lidar_dist_m < 0.34 else 0.0,
-                    0.85 if (self.is_stranger_episode and self.num_people >= 2 and self.caution >= 0.65) else 0.0,
+                    stranger_self_threat,
                     0.75 if (loud_active and self.caution >= 0.55) else 0.0,
                 ),
                 0.0,
@@ -2429,7 +2463,7 @@ class GazeboCareEnv(gym.Env):
         self._last_tremble_intensity = tremble_now
         self._last_robot_gesture = cmd.robot_gesture
         shiver_yaw = (
-            float(0.11 * tremble_now * math.sin(self.sim_time * 24.0)) if tremble_now >= 0.20 else 0.0
+            float(0.12 * tremble_now * math.sin(self.sim_time * 24.0)) if tremble_now >= 0.14 else 0.0
         )
         expr_out = self._pending_expressive_motion
         expr_neck_yaw_mod = 0.0
@@ -2583,7 +2617,12 @@ class GazeboCareEnv(gym.Env):
         # Only activate urgent fall camera-lock & close approach when RL ITSELF selected CHECK_FALL_AROUND!
         rl_wants_fall_check = (cmd.intent == HighLevelIntent.CHECK_FALL_AROUND)
         is_camera_fall_emergency = bool(
-            rl_wants_fall_check and (cmd.emergency_fall_alert or (self._last_elder_visible and self.elder_falling))
+            rl_wants_fall_check
+            and (
+                cmd.emergency_fall_alert
+                or (self._last_elder_visible and self.elder_falling)
+                or (self.fall_confirmed_active and self.elder_falling)
+            )
         )
         ex_body, ey_body = self._elder_torso_xy(telem)
         target_fall_x = ex_body if (self.fall_confirmed_active and self.elder_falling) else belief.x
@@ -2744,12 +2783,19 @@ class GazeboCareEnv(gym.Env):
                 self.neck_yaw = float(
                     np.clip(self.neck_yaw + np.clip(track_yaw - self.neck_yaw, -0.28, 0.28), -NECK_YAW_LIMIT_RAD, NECK_YAW_LIMIT_RAD)
                 )
-                desired_owner_p = (
-                    perc_pre.primary_face_pitch_rad * 0.85
-                    if (perc_pre is not None and perc_pre.primary_visible)
-                    else math.atan2(1.50 - PerceivedPeopleTracker.CAM_Z_M, max(0.55, owner_dist_now)) * 0.85
-                )
-                aim_p = float(np.clip(desired_owner_p, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
+                org_focus_dom = self.organic_emotions.last_snapshot.dominant_regime
+                if org_focus_dom == "gloom_sad":
+                    # Droop head visibly down when gloomy/sad (never staring up at +28 deg!)
+                    aim_p = -0.26
+                elif org_focus_dom == "fear" and not self.elder_falling:
+                    aim_p = -0.22
+                else:
+                    desired_owner_p = (
+                        perc_pre.primary_face_pitch_rad * 0.85
+                        if (perc_pre is not None and perc_pre.primary_visible)
+                        else math.atan2(1.50 - PerceivedPeopleTracker.CAM_Z_M, max(0.55, owner_dist_now)) * 0.85
+                    )
+                    aim_p = float(np.clip(desired_owner_p, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
                 self.neck_pitch = float(
                     np.clip(self.neck_pitch + np.clip(aim_p - self.neck_pitch, -0.18, 0.18), NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD)
                 )
@@ -3176,8 +3222,10 @@ class GazeboCareEnv(gym.Env):
             lin_x = float(np.clip(lin_x, self._prev_lin_cmd - max_dv, self._prev_lin_cmd + max_dv))
             lin_x = float(np.clip(lin_x, -self.MAX_LIN_VEL, self.MAX_LIN_VEL))
             self._prev_lin_cmd = lin_x
-        # Add subtle expressive body sway from TD-MPC2 when calmly standing/greeting (never during tight escape!)
-        if use_td_expr and abs(lin_x) < 0.04 and abs(ang_z) < 0.12 and not do_lidar_escape and not cmd.stop_wheels:
+        # Add subtle expressive body sway from TD-MPC2 when calmly standing/greeting, OR visible fear shiver!
+        if tremble_now >= 0.25 and abs(lin_x) < 0.04 and not do_lidar_escape and not is_camera_fall_emergency:
+            ang_z = float(np.clip(ang_z + 0.28 * tremble_now * math.sin(self.sim_time * 20.0), -0.45, 0.45))
+        elif use_td_expr and abs(lin_x) < 0.04 and abs(ang_z) < 0.12 and not do_lidar_escape and not cmd.stop_wheels:
             ang_z = float(np.clip(ang_z + 0.40 * expr_body_sway, -0.45, 0.45))
 
         # SINGLE UNIFIED NECK SERVO OUTPUT:
@@ -3195,9 +3243,12 @@ class GazeboCareEnv(gym.Env):
             # Unmistakable full-amplitude vertical nod (affirm) & horizontal head-shake 도리도리 (refuse)!
             expr_y_scale, expr_p_scale = 1.00, 1.00
         elif unverified_spotted and self.is_stranger_episode and not cover_eyes_now:
-            expr_y_scale, expr_p_scale = 0.20, 0.25
+            if float(org_now.fear) >= 0.52 or float(org_now.surprise) >= 0.48:
+                expr_y_scale, expr_p_scale = 0.85, 0.90
+            else:
+                expr_y_scale, expr_p_scale = 0.55, 0.65
         elif cover_eyes_now:
-            expr_y_scale, expr_p_scale = 0.25, 0.35
+            expr_y_scale, expr_p_scale = 0.25, 0.45
         elif self.activity_phase in ("owner_call_seek", "owner_call_interact"):
             if org_now.dominant_regime in ("head_tilt", "dizzy", "sulky", "gloom_sad"):
                 expr_y_scale, expr_p_scale = 0.90, 1.00
@@ -3328,6 +3379,11 @@ class GazeboCareEnv(gym.Env):
                     self.aggregator.record_loud_sound(
                         self.sim_time, level=0.90, bearing_rad=snd_side * float(self.np_random.uniform(0.20, 0.55))
                     )
+                if cyc in (194, 202) and float(self.organic_emotions.emo[self.organic_emotions.IDX_HAPPINESS]) < 0.38:
+                    # Smoothly escalate fear AFTER surprise has drained happiness (ZERO abrupt happy->fear jump!)
+                    self.organic_emotions.emo[self.organic_emotions.IDX_FEAR] = float(
+                        np.clip(self.organic_emotions.emo[self.organic_emotions.IDX_FEAR] + 0.16, 0.0, 1.0)
+                    )
                 self._pending_caution_impulse += 0.24
                 self._showcase_caption = "[8/9 공포 전환] 위협 지속·확대 → 점진적 공포(눈 가림·서서히 떨림)"
             elif cyc == 218:
@@ -3350,29 +3406,31 @@ class GazeboCareEnv(gym.Env):
                 self._showcase_caption = "[9/9 행복 회복] 쓰다듬음·위로 → 점진적 진정·기쁨+행복 복귀"
 
         # Periodic petting / affectionate touch or warm/abusive speech in bonding/face-id scenarios
-                if self.active_scenario == "social_bonding" and self.step_count % 25 == 0:
-                    if self.step_count <= 100:
-                        self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
-                            pid_now, "petting", dt=self.DT
-                        )
-                        self._pending_caution_impulse += imp
-                        self._last_social_event = "petting"
-                    else:
-                        sent, skind = classify_social_feedback("저리 가 시끄러워 바보야")
-                        self.aggregator.mic.last_utterance_text = "저리 가 시끄러워 바보야"
-                        self.aggregator.mic.utterance_sentiment = sent
-                        self.aggregator.mic.utterance_stamp = self.sim_time
-                        self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
-                            pid_now, skind, dt=self.DT
-                        )
-                        self._pending_caution_impulse += imp
-                        self._last_social_event = skind
-                elif perc.primary_dist_m <= 1.25 and self.elder_mood > 0.30 and self.np_random.random() < 0.025:
+        if perc is not None and perc.primary_visible and perc.primary is not None:
+            pid_now = perc.primary.resolved_person_id
+            if self.active_scenario == "social_bonding" and self.step_count % 25 == 0:
+                if self.step_count <= 100:
                     self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
                         pid_now, "petting", dt=self.DT
                     )
                     self._pending_caution_impulse += imp
                     self._last_social_event = "petting"
+                else:
+                    sent, skind = classify_social_feedback("저리 가 시끄러워 바보야")
+                    self.aggregator.mic.last_utterance_text = "저리 가 시끄러워 바보야"
+                    self.aggregator.mic.utterance_sentiment = sent
+                    self.aggregator.mic.utterance_stamp = self.sim_time
+                    self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                        pid_now, skind, dt=self.DT
+                    )
+                    self._pending_caution_impulse += imp
+                    self._last_social_event = skind
+            elif perc.primary_dist_m <= 1.25 and self.elder_mood > 0.30 and self.np_random.random() < 0.025:
+                self.intimacy, self.person_familiarity, imp = self.aggregator.record_social_interaction(
+                    pid_now, "petting", dt=self.DT
+                )
+                self._pending_caution_impulse += imp
+                self._last_social_event = "petting"
 
         self._update_caution_and_emotion(telem)
 
@@ -3442,7 +3500,12 @@ class GazeboCareEnv(gym.Env):
         if near_collision:
             reward -= 1.5
         # (Req #2) Anti-in-place-spinning penalty + blind extreme floor/ceiling pitch penalty
-        if (self._inplace_spin_ticks >= 4 or self._spin_accum_rad > 2.4) and cmd.motion_style != "cowering":
+        # (Never penalize cleanly turning in place to orient toward a caller during owner_call_seek!)
+        if (
+            (self._inplace_spin_ticks >= 4 or self._spin_accum_rad > 2.4)
+            and cmd.motion_style != "cowering"
+            and self.activity_phase != "owner_call_seek"
+        ):
             reward -= 0.32 if self._spin_accum_rad > 4.0 else 0.20
         if (not self.last_person_visible) and (self.neck_pitch < -0.55 or self.neck_pitch > 0.48) and cmd.motion_style != "cowering":
             reward -= 0.08
@@ -3470,13 +3533,20 @@ class GazeboCareEnv(gym.Env):
 
         if self.elder_falling:
             # Pure-RL credit assignment: strictly reward RL's OWN raw_action.intent == CHECK_FALL_AROUND!
-            # Owner-fall priority also holds when strangers/fear are nearby.
+            # Owner-fall priority also holds when strangers/fear are nearby, plus one-shot discovery (+2.5)
+            # and close-up verification (+4.0) milestone bonuses!
             fear_override_bonus = 0.45 if (self.is_stranger_episode or self.caution >= 0.65) else 0.0
-            if self.last_person_visible and clear_sight:
+            if self._last_elder_visible and clear_sight:
                 gaze_bonus = 0.35 * max(0.0, math.cos(bearing_err))
                 if raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
-                    if elder_dist <= 0.95 and bearing_err < 0.55:
-                        reward += (1.90 if elder_dist <= 0.62 else 1.40) + gaze_bonus + fear_override_bonus
+                    if (not self._fall_spotted_rewarded) and bearing_err < 0.65:
+                        reward += 1.60
+                        self._fall_spotted_rewarded = True
+                    if elder_dist <= 1.10 and bearing_err < 0.55:
+                        reward += (1.90 if elder_dist <= 0.72 else 1.40) + gaze_bonus + fear_override_bonus
+                        if not self._fall_verified_rewarded:
+                            reward += 2.60
+                            self._fall_verified_rewarded = True
                         self.fall_verified = True
                     else:
                         reward += 0.55 + gaze_bonus + fear_override_bonus + float(np.clip(belief_progress * 3.0, -0.15, 0.50))
@@ -3499,21 +3569,28 @@ class GazeboCareEnv(gym.Env):
             # (Req #3) Opposite-direction flee reward: reward moving strictly AWAY from threat!
             if not near_collision:
                 if flee_dist_gain > 0.005:
-                    reward += 0.40 + float(np.clip(flee_dist_gain * 3.0, 0.0, 0.35))
+                    reward += 0.45 + float(np.clip(flee_dist_gain * 3.0, 0.0, 0.40))
                 elif flee_dist_gain < -0.01:
                     reward -= 0.45  # Penalize moving toward the threat while fleeing!
                 else:
-                    reward += 0.10
+                    reward += 0.15
         elif self.persona == "stranger_visit":
-            if elder_dist < 1.30 or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
-                reward -= 0.55
-            elif self.caution >= 0.80:
-                if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not near_collision:
-                    reward += 0.35 + float(np.clip(flee_dist_gain * 2.5, -0.25, 0.25))
-                elif elder_dist >= 1.75 and raw_action.motion_speed_scale <= 0.50:
-                    reward += 0.22
+            high_stranger_fear = (self.caution >= 0.72) or (float(org_now.fear) >= 0.60)
+            if elder_dist < 1.30 or raw_action.intent in (
+                HighLevelIntent.INITIATE_GREETING,
+                HighLevelIntent.APPROACH_FRONT,
+                HighLevelIntent.CHECK_FALL_AROUND,
+            ):
+                reward -= 0.70
+            elif high_stranger_fear:
+                if raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not near_collision:
+                    reward += 0.95 + float(np.clip(flee_dist_gain * 3.0, -0.20, 0.45))
+                elif raw_action.intent == HighLevelIntent.KEEP_DISTANCE_OBSERVE and elder_dist >= 1.85:
+                    reward += 0.10
+                elif raw_action.intent == HighLevelIntent.WAIT and (self.caution >= 0.78 or float(org_now.fear) >= 0.65):
+                    reward -= 0.25
             elif elder_dist >= 1.55 and raw_action.motion_speed_scale <= 0.60:
-                reward += 0.22
+                reward += 0.30
         elif self.persona == "loud_noise_startle" and loud_active:
             if self.startle_high_caution:
                 if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not near_collision:
@@ -3575,23 +3652,52 @@ class GazeboCareEnv(gym.Env):
                 reward += 0.8
 
         # Reward organic relationship-conditioned response to "모비야" name-call & lookalike mismatch correction
-        if self.aggregator.is_name_call_active(self.sim_time) and not self.elder_falling:
+        # Includes clear one-shot discovery (+1.5) & caller-found (+3.5) milestone bonuses!
+        name_call_reward_active = (
+            self.aggregator.is_name_call_active(self.sim_time)
+            or self.activity_phase in ("owner_call_seek", "owner_call_interact")
+        )
+        if name_call_reward_active and not self.elder_falling:
             if not self.last_person_visible:
                 call_err = abs(self._wrap_angle(self.aggregator.mic.name_call_bearing_rad - self.neck_yaw))
                 if call_err < 0.55 or belief_progress > 0.02:
-                    reward += 0.22 + float(np.clip(belief_progress * 1.6, 0.0, 0.25))
+                    reward += 0.30 + float(np.clip(belief_progress * 2.4, 0.0, 0.35))
+                if (not self.is_stranger_episode) and raw_action.intent == HighLevelIntent.APPROACH_FRONT:
+                    reward += 0.15
             else:
-                if (not self.is_stranger_episode) and self.intimacy >= 0.65:
-                    if 0.65 <= elder_dist <= 1.35 and bearing_err < 0.50:
-                        reward += 0.28
-                elif (not self.is_stranger_episode) and self.intimacy >= 0.35:
-                    if 1.15 <= elder_dist <= 1.75 and bearing_err < 0.50:
-                        reward += 0.22
+                if (not self._name_call_spotted_rewarded) and bearing_err < 0.60:
+                    reward += 1.20
+                    self._name_call_spotted_rewarded = True
+                # Simulator reward evaluates true caller relationship (observation stays strictly vision-only!)
+                caller_true_int = (
+                    max(self.intimacy, self.aggregator.get_person_memory(self.person_id_label)[0])
+                    if not self.is_stranger_episode
+                    else self.intimacy
+                )
+                if (not self.is_stranger_episode) and caller_true_int >= 0.65:
+                    if 0.60 <= elder_dist <= 1.60 and bearing_err < 0.55:
+                        reward += 0.42
+                        if not self._name_call_found_rewarded:
+                            reward += 2.40
+                            self._name_call_found_rewarded = True
+                    elif raw_action.intent == HighLevelIntent.APPROACH_FRONT or self.activity_phase == "owner_call_seek":
+                        reward += 0.32 + float(np.clip(belief_progress * 2.8, -0.05, 0.40))
+                elif (not self.is_stranger_episode) and caller_true_int >= 0.35:
+                    if 1.10 <= elder_dist <= 1.75 and bearing_err < 0.50:
+                        reward += 0.30
+                        if not self._name_call_found_rewarded:
+                            reward += 2.50
+                            self._name_call_found_rewarded = True
+                    elif belief_progress > 0.01:
+                        reward += 0.20 + float(np.clip(belief_progress * 2.0, 0.0, 0.25))
                 else:
                     if elder_dist >= 1.60 and bearing_err < 0.55:
-                        reward += 0.25
+                        reward += 0.30
+                        if not self._name_call_found_rewarded:
+                            reward += 1.80
+                            self._name_call_found_rewarded = True
                     elif elder_dist < 1.15:
-                        reward -= 0.45
+                        reward -= 0.55
 
         if self.aggregator.camera.identity_mismatch:
             if elder_dist >= 1.45 and cmd.intent != HighLevelIntent.INITIATE_GREETING:

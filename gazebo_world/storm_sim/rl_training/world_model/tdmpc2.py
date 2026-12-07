@@ -28,6 +28,7 @@ from rl_training.world_model.expressive_motion import (
     ExpressiveMotionOutput,
     ExpressiveStyleScheduler,
     StyleConditionedExpressivePolicy,
+    _normalize_emotion_weights,
     classify_emotion_regime_tensor,
     command_stance_name,
     decode_expressive_motor,
@@ -270,24 +271,34 @@ class TDMPC2WorldModel(nn.Module):
         z = self.encode(state, intent)
 
         if emotion_weights is not None:
-            emo_w = (
+            emo_raw = (
                 emotion_weights.to(device=state.device, dtype=state.dtype)
                 if isinstance(emotion_weights, torch.Tensor)
                 else torch.as_tensor(emotion_weights, device=state.device, dtype=state.dtype)
             )
-            if emo_w.ndim == 1:
-                emo_w = emo_w.unsqueeze(0)
+            if emo_raw.ndim == 1:
+                emo_raw = emo_raw.unsqueeze(0)
+            emo_raw = torch.clamp(emo_raw, 0.0, 1.0)
+            # Determine dominant & secondary regime from raw intensities, then normalize + sharpen
+            # to match the simplex distribution (sum=1, pow(1.6)) that expressive_policy was trained on!
+            w_raw_np = emo_raw[0].detach().cpu().numpy().astype(np.float32)
+            active_raw = w_raw_np[1:]
+            order = active_raw.argsort()[::-1]
+            top_idx = int(order[0])
+            sec_idx = int(order[1])
+            dom_id = (top_idx + 1) if float(active_raw[top_idx]) >= 0.24 else 0
+            sec_name = emotion_regime_name(sec_idx + 1) if float(active_raw[sec_idx]) >= 0.24 else "none"
+            emo_w = _normalize_emotion_weights(emo_raw.pow(1.8))
+            w_np = emo_w[0].detach().cpu().numpy().astype(np.float32)
         else:
             emo_w = infer_emotion_weights_from_state(state)
-
-        # Determine dominant & overlapping secondary emotion from continuous weights
-        w_np = emo_w[0].detach().cpu().numpy().astype(np.float32)
-        active_slice = w_np[1:]
-        order = active_slice.argsort()[::-1]
-        top_idx = int(order[0])
-        sec_idx = int(order[1])
-        dom_id = (top_idx + 1) if float(active_slice[top_idx]) >= 0.20 else 0
-        sec_name = emotion_regime_name(sec_idx + 1) if float(active_slice[sec_idx]) >= 0.20 else "none"
+            w_np = emo_w[0].detach().cpu().numpy().astype(np.float32)
+            active_slice = w_np[1:]
+            order = active_slice.argsort()[::-1]
+            top_idx = int(order[0])
+            sec_idx = int(order[1])
+            dom_id = (top_idx + 1) if float(active_slice[top_idx]) >= 0.20 else 0
+            sec_name = emotion_regime_name(sec_idx + 1) if float(active_slice[sec_idx]) >= 0.20 else "none"
 
         st_id = int(stance_id)
         style_id, style_noise_np, phase_rad = scheduler.select(dom_id, now_sec, stance_id=st_id)

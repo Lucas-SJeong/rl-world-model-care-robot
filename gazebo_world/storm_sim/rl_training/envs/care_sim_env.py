@@ -145,6 +145,8 @@ class CareSimEnv(gym.Env):
         self.elder_fall_trigger_step = -1
         self.elder_fall_hold = 0.0
         self.fall_verified = False
+        self._fall_spotted_rewarded = False
+        self._fall_verified_rewarded = False
 
         self.speak_timer = 0.0
         self.since_last_chat_min = 10.0
@@ -182,6 +184,8 @@ class CareSimEnv(gym.Env):
         self.person_appearance_sig: tuple[float, ...] | None = None
         self.name_call_trigger_step: int = -1
         self.name_call_responded: bool = False
+        self._name_call_spotted_rewarded: bool = False
+        self._name_call_found_rewarded: bool = False
         self.identity_mismatch_count: int = 0
         self._last_expressive_regime: str = "calm"
         self._last_expressive_style: int = 0
@@ -304,7 +308,7 @@ class CareSimEnv(gym.Env):
             # Sample 1~4 people so STORM learns proportional crowd fear (matching care_policy_node.py)
             req_stranger = (options or {}).get("is_stranger")
             self.is_stranger_episode = (
-                bool(req_stranger) if req_stranger is not None else bool(self.np_random.random() < 0.65)
+                bool(req_stranger) if req_stranger is not None else bool(self.np_random.random() < 0.85)
             )
             self.person_id_label = "unknown" if self.is_stranger_episode else "visitor_01"
             self.elder_mood = float(self.np_random.uniform(-0.35, 0.15))
@@ -389,23 +393,28 @@ class CareSimEnv(gym.Env):
             self.name_call_trigger_step = int(opts_dict.get("name_call_step", 6))
         elif req_name_call is False or self.persona in ("fall_emergency", "sleepy_rest", "loud_noise_startle"):
             self.name_call_trigger_step = -1
-        elif self.num_people > 0 and self.np_random.random() < 0.14:
+        elif self.num_people > 0 and self.np_random.random() < 0.25:
             self.name_call_trigger_step = int(self.np_random.integers(8, max(9, min(35, self.max_steps - 20))))
         else:
             self.name_call_trigger_step = -1
         self.name_call_responded = False
+        self._name_call_spotted_rewarded = False
+        self._name_call_found_rewarded = False
         self.identity_mismatch_count = 0
         self._last_expressive_regime = "calm"
         self._last_expressive_style = 0
+        is_wary_init = is_novel_room or self.is_stranger_episode or (self.persona == "stranger_visit")
         self.organic_emotions.reset(
-            init_happiness=0.20 if (is_novel_room or self.is_stranger_episode) else 0.55,
-            init_joy=0.25 if (is_novel_room or self.is_stranger_episode) else 0.42,
-            init_fear=0.45 if (is_novel_room or self.is_stranger_episode) else 0.05,
+            init_happiness=0.20 if is_wary_init else 0.55,
+            init_joy=0.22 if is_wary_init else 0.42,
+            init_fear=0.45 if (is_novel_room or self.is_stranger_episode) else (0.30 if self.persona == "stranger_visit" else 0.05),
             seed=int(self.np_random.integers(0, 2**31 - 1)),
         )
 
         self.elder_fall_hold = 0.0
         self.fall_verified = False
+        self._fall_spotted_rewarded = False
+        self._fall_verified_rewarded = False
         self.sleepy_disturbed = False
         self.wave_responded = False
         self.head_down_comforted = False
@@ -833,6 +842,11 @@ class CareSimEnv(gym.Env):
             if visual_fall_seen
             else (float(0.75 * est_pre.fall_suspicion) if unseen_thud_susp else 0.0)
         )
+        stranger_self_threat = 0.0
+        if (self.is_stranger_episode or (self.persona == "stranger_visit" and self.intimacy < 0.35)) and self.caution >= 0.48:
+            base_st = 0.55 if self.num_people <= 1 else (0.80 if self.num_people == 2 else 0.94)
+            soc_buf = float(getattr(self.aggregator.last_affective, "social_buffer", 0.0))
+            stranger_self_threat = float(np.clip(base_st * (1.0 - 0.65 * soc_buf), 0.0, 1.0))
         org_snap = self.organic_emotions.step(
             now_sec=self.sim_time,
             dt=self.DT,
@@ -846,9 +860,10 @@ class CareSimEnv(gym.Env):
                 float(self.aggregator.mic.ambient_noise_level) if loud_active else 0.0
             ),
             owner_threat=owner_threat_obs,
-            self_threat=(
-                1.0 if self.aggregator.rpi.min_lidar_dist_m < 0.35
-                else (0.8 if (self.is_stranger_episode and self.num_people >= 2 and self.caution >= 0.6) else 0.0)
+            self_threat=max(
+                1.0 if self.aggregator.rpi.min_lidar_dist_m < 0.35 else 0.0,
+                stranger_self_threat,
+                0.75 if (loud_active and self.caution >= 0.55) else 0.0,
             ),
             identity_mismatch=bool(self.aggregator.camera.identity_mismatch),
             stochastic=True,
@@ -904,12 +919,19 @@ class CareSimEnv(gym.Env):
             # Pure-RL credit assignment: strictly reward RL's OWN raw_action.intent == CHECK_FALL_AROUND!
             # Even when strangers/fear are present (is_stranger_episode / caution >= 0.65),
             # checking the fallen owner is top priority (+0.45 bonus) and fleeing/cowering is penalized!
+            # Plus strong one-shot discovery (+2.5) and close-up verification (+4.0) milestone bonuses!
             fear_override_bonus = 0.45 if (self.is_stranger_episode or self.caution >= 0.65) else 0.0
             if self.last_person_visible:
                 gaze_bonus = 0.35 * max(0.0, math.cos(bearing_err))
                 if raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
+                    if (not self._fall_spotted_rewarded) and bearing_err < 0.65:
+                        reward += 1.60
+                        self._fall_spotted_rewarded = True
                     if elder_dist <= 0.95 and bearing_err < 0.45:
                         reward += (2.00 if elder_dist <= 0.62 else 1.50) + gaze_bonus + fear_override_bonus
+                        if not self._fall_verified_rewarded:
+                            reward += 2.60
+                            self._fall_verified_rewarded = True
                         self.fall_verified = True
                     else:
                         reward += 0.60 + gaze_bonus + fear_override_bonus + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
@@ -950,26 +972,30 @@ class CareSimEnv(gym.Env):
                 else:
                     reward += 0.15
         elif self.persona == "stranger_visit":
-            # Stranger / low-intimacy crowd: pure RL learns distance keeping or fleeing (never rush or false-fall)!
+            # Stranger / low-intimacy crowd: pure RL actively flees/cowers (SEEK_COVER_OR_COWER) under high fear/caution
+            # and keeps cautious distance under moderate wariness (never rush, never false-fall, never freeze passively in panic!)
+            high_stranger_fear = (self.caution >= 0.72) or (float(org_snap.fear) >= 0.60)
             if elder_dist < 1.30 or raw_action.intent in (
                 HighLevelIntent.INITIATE_GREETING,
                 HighLevelIntent.APPROACH_FRONT,
                 HighLevelIntent.CHECK_FALL_AROUND,
             ):
-                reward -= 0.65
+                reward -= 0.70
                 if elder_dist < 1.30 or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
                     self.stranger_rushed = True
-            elif self.caution >= 0.80:
+            elif high_stranger_fear:
                 if raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                    reward += 0.65 + float(np.clip(flee_dist_gain * 2.5, -0.25, 0.30))
-                elif raw_action.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT) and elder_dist >= 1.65:
-                    reward += 0.35
+                    reward += 0.95 + float(np.clip(flee_dist_gain * 3.0, -0.20, 0.45))
+                elif raw_action.intent == HighLevelIntent.KEEP_DISTANCE_OBSERVE and elder_dist >= 1.85:
+                    reward += 0.10
+                elif raw_action.intent == HighLevelIntent.WAIT and (self.caution >= 0.78 or float(org_snap.fear) >= 0.65):
+                    reward -= 0.25
                 elif raw_action.motion_speed_scale > 0.70:
                     reward -= 0.25
             elif raw_action.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT):
                 reward += 0.45 if elder_dist >= 1.50 else 0.20
             elif raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                reward += 0.25
+                reward += 0.32
         elif self.persona == "novel_environment":
             # Unfamiliar room: reward cautious slow exploration & scanning surroundings without collisions
             if abs(self.neck_yaw) >= 0.28:
@@ -1082,6 +1108,7 @@ class CareSimEnv(gym.Env):
                 reward -= 0.2
 
         # Reward organic relationship-conditioned response to "모비야" name-call & lookalike mismatch correction
+        # Includes clear one-shot discovery (+1.5) & caller-found (+3.5) milestone bonuses!
         if self.aggregator.is_name_call_active(self.sim_time) and not self.elder_falling:
             if not self.last_person_visible:
                 # Reward turning toward DOA / moving toward inferred caller belief location
@@ -1091,25 +1118,44 @@ class CareSimEnv(gym.Env):
                     )
                 )
                 if call_err < 0.55 or belief_progress > 0.02:
-                    reward += 0.22 + float(np.clip(belief_progress * 1.6, 0.0, 0.25))
+                    reward += 0.30 + float(np.clip(belief_progress * 2.4, 0.0, 0.35))
+                if (not self.is_stranger_episode) and raw_action.intent == HighLevelIntent.APPROACH_FRONT:
+                    reward += 0.15
+                elif self.is_stranger_episode and raw_action.intent == HighLevelIntent.KEEP_DISTANCE_OBSERVE:
+                    reward += 0.12
             else:
+                if (not self._name_call_spotted_rewarded) and bearing_err < 0.60:
+                    reward += 1.20
+                    self._name_call_spotted_rewarded = True
                 if (not self.is_stranger_episode) and self.intimacy >= 0.65:
-                    if 0.65 <= elder_dist <= 1.30 and bearing_err < 0.45:
-                        reward += 0.30
+                    if 0.60 <= elder_dist <= 1.35 and bearing_err < 0.50:
+                        reward += 0.45
+                        if not self._name_call_found_rewarded:
+                            reward += 2.40
+                            self._name_call_found_rewarded = True
+                            self.organic_emotions.record_small_win(0.85)
                         self.name_call_responded = True
-                    elif cmd.intent == HighLevelIntent.APPROACH_FRONT:
-                        reward += 0.14
+                    elif raw_action.intent == HighLevelIntent.APPROACH_FRONT or cmd.intent == HighLevelIntent.APPROACH_FRONT:
+                        reward += 0.35 + float(np.clip(belief_progress * 2.8, -0.05, 0.40))
                 elif (not self.is_stranger_episode) and self.intimacy >= 0.35:
-                    if 1.15 <= elder_dist <= 1.75 and bearing_err < 0.45:
-                        reward += 0.22
+                    if 1.10 <= elder_dist <= 1.75 and bearing_err < 0.50:
+                        reward += 0.32
+                        if not self._name_call_found_rewarded:
+                            reward += 2.50
+                            self._name_call_found_rewarded = True
                         self.name_call_responded = True
+                    elif belief_progress > 0.01:
+                        reward += 0.20 + float(np.clip(belief_progress * 2.0, 0.0, 0.25))
                 else:
                     # Stranger calling Mobi's name -> verify face cautiously at safe distance, NEVER rush in!
                     if elder_dist >= 1.60 and bearing_err < 0.50:
-                        reward += 0.26
+                        reward += 0.32
+                        if not self._name_call_found_rewarded:
+                            reward += 1.80
+                            self._name_call_found_rewarded = True
                         self.name_call_responded = True
                     elif elder_dist < 1.15:
-                        reward -= 0.45
+                        reward -= 0.55
 
         if self.aggregator.camera.identity_mismatch:
             # Lookalike turned out to be someone else -> strongly reward immediate brake / safe pullback!
@@ -1405,6 +1451,8 @@ class CareSimEnv(gym.Env):
         caller_hint_id: str = "unknown",
     ) -> tuple[float, float]:
         """Trigger a directional name-call ("모비야") with realistic XVF3800 DOA noise and belief inference."""
+        self._name_call_spotted_rewarded = False
+        self._name_call_found_rewarded = False
         if bearing_rad is None:
             true_b = self._wrap_angle(
                 math.atan2(self.elder_y - self.robot_y, self.elder_x - self.robot_x) - self.robot_yaw

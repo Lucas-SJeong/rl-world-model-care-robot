@@ -559,12 +559,47 @@ class SafetyShield:
 
         # Smooth tremble ramp when organic emotion engine is active so Mobi never snaps abruptly from 0.0
         # to violent shaking in 1 tick (preserves instant 0.0 reset on emergency/hazard and stateless unit tests!).
+        # Also embody high organic fear (e.g. seeing scary strangers without an owner fall) visibly via
+        # protective arm-raise (`cover_eyes`), worried/cry face, and smooth trembling WITHOUT overriding RL intent!
+        org_fear_val = float(getattr(org_pre, "fear", 0.0)) if org_pre is not None else 0.0
+        org_happy_val = float(getattr(org_pre, "happiness", 0.0)) if org_pre is not None else 0.0
+        if (
+            org_pre is not None
+            and (not is_emergency)
+            and (not rl_fall_check)
+            and (not is_body_hazard)
+            and (not happy_inertia_block)
+            and self._panic_mode == "none"
+            and org_fear_val >= 0.52
+            and org_fear_val > org_happy_val
+        ):
+            if org_fear_val >= 0.70 or (org_fear_val >= 0.58 and caution >= 0.76):
+                mood = "worried"
+                intensity = max(intensity, float(np.clip(org_fear_val, 0.75, 1.0)))
+                face = "cry" if (org_fear_val >= 0.80 or caution >= 0.88) else "worried"
+                gesture = "cover_eyes"
+                tremble_intensity = max(
+                    tremble_intensity,
+                    float(np.clip((org_fear_val - 0.40) * 1.15, 0.45, 0.92)),
+                )
+            else:
+                mood = "worried"
+                intensity = max(intensity, float(np.clip(org_fear_val, 0.55, 0.90)))
+                if face in ("neutral", "smile", "happy", "love"):
+                    face = "worried"
+                if gesture in ("none", "nod", "wave"):
+                    gesture = "flinch"
+                tremble_intensity = max(
+                    tremble_intensity,
+                    float(np.clip((org_fear_val - 0.45) * 0.95, 0.22, 0.52)),
+                )
+
         if is_emergency or is_body_hazard:
             tremble_intensity = 0.0
             self._prev_tremble_intensity = 0.0
         elif org_pre is not None:
             raw_tr = float(np.clip(tremble_intensity, 0.0, 1.0))
-            if float(getattr(org_pre, "happiness", 0.0)) >= 0.42 and float(getattr(org_pre, "fear", 0.0)) < 0.48:
+            if org_happy_val >= 0.42 and org_fear_val < 0.48:
                 raw_tr = 0.0
             max_up = 0.11
             max_dn = 0.16
