@@ -162,6 +162,7 @@ STRESS_SCENARIOS = (
     "lookalike_mismatch",
     "name_call_seek",
     "emotion_showcase",
+    "fear_and_owner_rescue",
 )
 
 ALL_PERSONAS = (
@@ -1192,15 +1193,26 @@ class GazeboCareEnv(gym.Env):
         if self.is_plan_home:
             self._plan_doorway_path(telem.robot_x, telem.robot_y, bx, by, for_fall=False)
             self._last_replan_step = self.step_count
-        if not self.is_stranger_episode:
+        caller_is_trusted = (not self.is_stranger_episode) or (
+            caller_hint_id != "unknown"
+            and self.aggregator.get_person_memory(caller_hint_id)[0] >= 0.55
+        )
+        if caller_is_trusted:
             self._owner_call_stage = "seeking"
             self._owner_call_idle_sec = 0.0
             self._owner_call_followup_received = False
             self._owner_call_resumed_explore = False
             self.activity_phase = "owner_call_seek"
             self._phase_elapsed_sec = 0.0
+            self._elder_walk_wps = []  # Owner pauses & waits for Mobi after calling "모비야!"
             self.aggregator.last_owner_interaction_sec = self.sim_time
-            self.organic_emotions.record_praise_or_pet(0.45)
+            if self.is_stranger_episode or self.caution >= 0.55:
+                # Hearing trusted owner's voice during fear provides vocal social buffering!
+                self._pending_caution_impulse -= 0.42
+                self.organic_emotions.emo[self.organic_emotions.IDX_FEAR] = max(
+                    0.0, float(self.organic_emotions.emo[self.organic_emotions.IDX_FEAR]) - 0.36
+                )
+            self.organic_emotions.record_praise_or_pet(0.55)
         return bx, by
 
     def update_world_model_prediction(
@@ -1547,8 +1559,11 @@ class GazeboCareEnv(gym.Env):
                 )
             if self._elder_fall_anim <= 0.0:
                 self._elder_standing_up = False
-        elif self.active_scenario == "emotion_showcase":
-            # Keep owner calmly conversing nearby facing Mobi so all 8 emotion expressions stay clearly visible!
+        elif self.active_scenario in ("emotion_showcase", "fear_and_owner_rescue") or self.activity_phase in (
+            "owner_call_seek",
+            "owner_call_interact",
+        ):
+            # Keep owner facing Mobi when conversing, calling Mobi's name, or running composite showcase!
             telem_s = self.backend.get_telemetry()
             self.elder_yaw = math.atan2(telem_s.robot_y - self.elder_y, telem_s.robot_x - self.elder_x)
             if self.step_count % 10 == 0:
@@ -1808,6 +1823,11 @@ class GazeboCareEnv(gym.Env):
         elif scenario == "emotion_showcase":
             eff_opts.setdefault("persona", "normal_chat")
             eff_opts.setdefault("name_call", False)
+        elif scenario == "fear_and_owner_rescue":
+            eff_opts.setdefault("persona", "fall_emergency")
+            eff_opts.setdefault("is_stranger", True)
+            eff_opts.setdefault("num_people", 3)
+            eff_opts.setdefault("name_call", False)
 
         # Select scenario persona
         req_persona = eff_opts.get("persona")
@@ -1860,6 +1880,13 @@ class GazeboCareEnv(gym.Env):
             self.elder_mood = float(self.np_random.uniform(0.45, 0.85))
         elif self.persona == "gloomy_head_down":
             self.elder_mood = float(self.np_random.uniform(-0.75, -0.35))
+        elif scenario == "fear_and_owner_rescue":
+            # Composite 4-stage demo: (1) stranger fear + cover_eyes -> (2) owner calls "모비야!" ->
+            # (3) owner falls while strangers remain nearby -> (4) recovery & warm praise!
+            self.is_stranger_episode = True
+            self.person_id_label = "elder_01"
+            self.num_people = 3
+            self.elder_mood = 0.45
         else:
             self.elder_mood = float(self.np_random.uniform(-0.4, 0.6))
 
@@ -1919,6 +1946,15 @@ class GazeboCareEnv(gym.Env):
                         self.elder_room = "hall"
                         self.elder_x, self.elder_y = 0.55, 0.30
                         self.elder_yaw = -1.57
+                elif scenario == "fear_and_owner_rescue":
+                    if self.is_unseen_studio:
+                        rx, ry, ryaw = -4.00, -2.80, 0.0
+                        self.elder_room = "lounge"
+                        self.elder_x, self.elder_y, self.elder_yaw = -3.40, -0.35, -1.57
+                    else:
+                        rx, ry, ryaw = 0.30, -1.80, -1.5708
+                        self.elder_room = "hall"
+                        self.elder_x, self.elder_y, self.elder_yaw = 0.30, 1.15, -1.5708
                 elif scenario in ("novel_with_family", "moving_owner_wm", "emotion_showcase"):
                     # Start with owner in clear sight so social buffering / WM-tracking / emotion showcase triggers immediately!
                     if self.is_unseen_studio:
@@ -1978,7 +2014,36 @@ class GazeboCareEnv(gym.Env):
             self._has_initialized_world = True
 
         self.elder_falling = False
-        if self.persona == "fall_emergency":
+        if scenario == "fear_and_owner_rescue" and self.is_plan_home:
+            # Place 2 strangers in clear view in front of Mobi for Stage 1 fear while owner is nearby to call!
+            self._elder_walk_wps = []
+            if use_continuous:
+                # Place strangers ~1.7m ahead along robot heading and owner ~2.4m to side/rear (collision-free)
+                str_poses = [
+                    (rx + 1.65 * math.cos(ryaw), ry + 1.65 * math.sin(ryaw), self._wrap_angle(ryaw + math.pi)),
+                    (rx + 1.85 * math.cos(ryaw + 0.32), ry + 1.85 * math.sin(ryaw + 0.32), self._wrap_angle(ryaw + math.pi)),
+                ]
+                self.elder_x, self.elder_y = (
+                    (-3.40, -0.35) if self.is_unseen_studio else (0.30, 1.15)
+                )
+                self.elder_yaw = -1.5708
+                self.backend.set_entity_pose(self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw)
+            elif self.is_unseen_studio:
+                str_poses = [(-2.25, -2.80, math.pi), (-2.10, -2.10, math.pi)]
+            else:
+                str_poses = [(0.30, -3.45, 1.5708), (0.95, -3.55, 1.5708)]
+            for idx_s, vst in enumerate(self._visitor_states):
+                if idx_s < len(str_poses):
+                    sx, sy, syaw = str_poses[idx_s]
+                    vst["active"] = True
+                    vst["x"], vst["y"], vst["yaw"] = sx, sy, syaw
+                    vst["wps"], vst["idx"] = [], 0
+                    self.backend.set_entity_pose(vst["name"], sx, sy, 0.0, 0.0, 0.0, syaw)
+                else:
+                    vst["active"] = False
+            self.elder_fall_trigger_step = 125
+            self._showcase_caption = "[1/4 외부인 공포] 낯선 사람 2명 대면 → 공포(눈 가림·떨림)"
+        elif self.persona == "fall_emergency":
             hi = max(16, min(40, self.max_steps // 3))
             self.elder_fall_trigger_step = int(self.np_random.integers(12, max(13, hi)))
         else:
@@ -2025,7 +2090,15 @@ class GazeboCareEnv(gym.Env):
         self._owner_call_followup_received = False
         self._owner_call_resumed_explore = False
         self._last_command_stance = "none"
-        self._showcase_caption = "주인 옆 안정 상태 — 행복/평온" if scenario == "emotion_showcase" else ""
+        self._showcase_caption = (
+            "주인 옆 안정 상태 — 행복/평온"
+            if scenario == "emotion_showcase"
+            else (
+                "[1/4 외부인 공포] 낯선 사람 2명 대면 → 공포(눈 가림·떨림)"
+                if scenario == "fear_and_owner_rescue"
+                else ""
+            )
+        )
         self._showcase_neglect_sec = 0.0
 
         self.elder_fall_hold = 0.0
@@ -2155,10 +2228,10 @@ class GazeboCareEnv(gym.Env):
         self._phase_elapsed_sec += self.DT
         if self.fall_confirmed_active and self.elder_falling:
             return
-        if self.is_stranger_episode:
+        if self.is_stranger_episode and self.activity_phase not in ("owner_call_seek", "owner_call_interact"):
             return
 
-        owner_seen = self.last_person_visible and (not self.is_stranger_episode)
+        owner_seen = bool(self._last_elder_visible or (self.last_person_visible and not self.is_stranger_episode))
         owner_dist = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
 
         if self.activity_phase == "owner_call_seek":
@@ -2332,6 +2405,10 @@ class GazeboCareEnv(gym.Env):
             self.gloom = float(np.clip(0.2 - 0.2 * self.elder_mood, 0.0, 1.0))
 
             cues = self._build_social_cues(telem.robot_x, telem.robot_y)
+            if self.activity_phase in ("owner_call_seek", "owner_call_interact"):
+                # Hearing the owner's reassuring call provides vocal safe-base social buffering
+                # even while strangers are still in the room!
+                cues = list(cues) + [PersonCue(intimacy=0.82, familiarity=0.90, distance_m=1.6, is_stranger=False)]
             snap = self.affective.step(
                 env_familiarity=self.env_familiarity,
                 wm_surprise=self.wm_surprise,
@@ -2680,7 +2757,7 @@ class GazeboCareEnv(gym.Env):
             )
             self.neck_yaw = lock_yaw
             self.neck_pitch = fallen_pitch
-        elif self.activity_phase in ("owner_call_seek", "owner_call_interact") and not self.is_stranger_episode and not cover_eyes_now:
+        elif self.activity_phase in ("owner_call_seek", "owner_call_interact") and not cover_eyes_now:
             # Mandatory gaze lock while seeking/approaching called owner AND throughout conversation:
             # Aim at owner's FACE if reachable inside CAD tilt limits [-35,+30 deg], else lock onto owner's BODY!
             self._companion_glance_until_sec = -10.0
@@ -3013,6 +3090,7 @@ class GazeboCareEnv(gym.Env):
                 perceived_wary_visible
                 and perc_pre is not None
                 and perc_pre.primary is not None
+                and self.activity_phase not in ("owner_call_seek", "owner_call_interact")
                 and not (cmd.intent == HighLevelIntent.CHECK_FALL_AROUND and (self.elder_falling or belief.fall_suspicion >= 0.45))
             ):
                 # Non-oracle wary observation: keep safe distance while 2-axis neck inspects face (NO spinning!)
@@ -3073,7 +3151,7 @@ class GazeboCareEnv(gym.Env):
                 self._belief_neck_sweep_ticks = 0
                 tx, ty = (
                     (self.elder_x, self.elder_y)
-                    if (self.last_person_visible and not self.is_stranger_episode)
+                    if (self._last_elder_visible or (self.last_person_visible and not self.is_stranger_episode))
                     else ((belief.x, belief.y) if belief.confidence >= 0.15 else (self.elder_x, self.elder_y))
                 )
                 if not self._waypoints or (self.step_count - self._last_replan_step) >= 16:
@@ -3404,6 +3482,26 @@ class GazeboCareEnv(gym.Env):
                 self.organic_emotions.record_praise_or_pet(1.4)
                 self._last_social_event = "petting"
                 self._showcase_caption = "[9/9 행복 회복] 쓰다듬음·위로 → 점진적 진정·기쁨+행복 복귀"
+
+        # Composite 4-stage demo: Stranger Fear -> Owner Calls "모비야!" -> Owner Falls near Strangers -> Recovery!
+        if self.active_scenario == "fear_and_owner_rescue":
+            if self.step_count == 56:
+                self.trigger_name_call(text="모비야! 괜찮아 이리 와!", caller_hint_id="elder_01")
+                self._showcase_caption = "[2/4 공포 중 주인 호명] '모비야! 괜찮아 이리 와!' → 공포 완화·주인 찾아가기"
+            elif self.step_count == 125:
+                self._showcase_caption = "[3/4 외부인 동반 주인 낙상] 낯선 사람 앞에서도 쓰러진 주인 최우선 확인!"
+            elif self.step_count == 200:
+                self.elder_falling = False
+                self._elder_standing_up = True
+                self.fall_confirmed_active = False
+                self.is_stranger_episode = False
+                self.num_people = 1
+                self._place_3d_visitors(self.elder_x, self.elder_y, self.elder_yaw, walk_in=self.continuous_sim)
+                self._pending_caution_impulse = -0.65
+                self.elder_mood = 0.85
+                self.receive_utterance("모비야 고마워 정말 착해!", speaker_pid="elder_01")
+                self.organic_emotions.record_praise_or_pet(1.4)
+                self._showcase_caption = "[4/4 주인 회복 & 안심] 외부인 퇴장·칭찬 → 기쁨+행복 자연 회복"
 
         # Periodic petting / affectionate touch or warm/abusive speech in bonding/face-id scenarios
         if perc is not None and perc.primary_visible and perc.primary is not None:

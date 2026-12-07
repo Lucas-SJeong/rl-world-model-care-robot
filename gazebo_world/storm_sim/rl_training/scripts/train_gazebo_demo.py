@@ -240,6 +240,7 @@ def run_gazebo_storm_training(
         "lookalike_mismatch",
         "name_call_seek",
         "emotion_showcase",
+        "fear_and_owner_rescue",
     )
 
     def _ep_options(idx: int) -> dict[str, object] | None:
@@ -595,6 +596,7 @@ def main() -> int:
             "lookalike_mismatch",
             "name_call_seek",
             "emotion_showcase",
+            "fear_and_owner_rescue",
             "stress_all",
         ),
         default="auto",
@@ -614,7 +616,7 @@ def main() -> int:
     parser.add_argument(
         "--live-export-path",
         type=Path,
-        default=Path.home() / "ros2_ws" / "src" / "lidar_wander" / "models" / "storm" / "storm_4060_latest.pt",
+        default=Path.home() / "ros2_ws/src/lidar_wander/models/storm/storm_4060_latest.pt",
     )
     parser.add_argument("--save-every", type=int, default=200)
     parser.add_argument("--print-every", type=int, default=10)

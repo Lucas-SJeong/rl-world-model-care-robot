@@ -563,6 +563,7 @@ class SafetyShield:
         # protective arm-raise (`cover_eyes`), worried/cry face, and smooth trembling WITHOUT overriding RL intent!
         org_fear_val = float(getattr(org_pre, "fear", 0.0)) if org_pre is not None else 0.0
         org_happy_val = float(getattr(org_pre, "happiness", 0.0)) if org_pre is not None else 0.0
+        org_joy_val = float(getattr(org_pre, "joy", 0.0)) if org_pre is not None else 0.0
         if (
             org_pre is not None
             and (not is_emergency)
@@ -571,7 +572,7 @@ class SafetyShield:
             and (not happy_inertia_block)
             and self._panic_mode == "none"
             and org_fear_val >= 0.52
-            and org_fear_val > org_happy_val
+            and org_fear_val > max(org_happy_val, org_joy_val)
         ):
             if org_fear_val >= 0.70 or (org_fear_val >= 0.58 and caution >= 0.76):
                 mood = "worried"

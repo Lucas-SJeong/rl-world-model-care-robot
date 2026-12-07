@@ -21,7 +21,7 @@ set -euo pipefail
 #   --scenario NAME   일반화/과적합 검증 시나리오:
 #                     auto | unseen_fall_behind_wall | stranger_crowd | loud_bang_startle |
 #                     novel_with_family | moving_owner_wm | face_id_and_flee | social_bonding |
-#                     lookalike_mismatch | name_call_seek | emotion_showcase | stress_all
+#                     lookalike_mismatch | name_call_seek | emotion_showcase | fear_and_owner_rescue | stress_all
 #   --eval-only       --mode eval 의 단축 옵션 (최신 학습 체크포인트로 3D 시뮬레이션 즉시 실행)
 #   --use-best        eval 시 최신 체크포인트 대신 최고 평가점수(_best.pt) 우선 사용
 #   --device DEV      추론/학습 장치 선택: auto | cuda | cpu
