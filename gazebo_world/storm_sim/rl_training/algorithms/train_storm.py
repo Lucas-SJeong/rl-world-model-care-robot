@@ -393,7 +393,11 @@ def train(
     seq_len = int(storm_yaml["seq_len"])
     batch_size = int(storm_yaml["batch_size"])
 
-    env = CareSimEnv(use_depth_cnn=storm_cfg.use_depth_cnn, max_steps=max(seq_len * 2, 160))
+    env = CareSimEnv(
+        use_depth_cnn=storm_cfg.use_depth_cnn,
+        max_steps=max(seq_len * 2, 160),
+        fall_episode_prob=0.22,
+    )
     wm = StormWorldModel(storm_cfg).to(device)
     ac = StormActorCritic(storm_cfg).to(device)
     tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device) if tdmpc2_cfg is not None else None
@@ -531,6 +535,15 @@ def train(
 
             if step < seq_len * 2 and resume_path is None:
                 action = env.action_space.sample()
+            else:
+                # Decaying epsilon-greedy discrete intent exploration so pure RL discovers all 6 intents
+                # (including CHECK_FALL_AROUND & INITIATE_GREETING) via trial and error without rule overrides!
+                eps_int = max(0.03, 0.22 * (1.0 - float(step) / 12000.0))
+                if float(rng.random()) < eps_int:
+                    rand_i = int(rng.integers(0, NUM_INTENTS))
+                    action = action.copy()
+                    action[:NUM_INTENTS] = -1.0
+                    action[rand_i] = 1.0
 
             next_obs, reward, terminated, truncated, info = env.step(action)
             done = terminated or truncated
@@ -562,7 +575,7 @@ def train(
                 token_history.zero_()
                 prev_prior_logits.zero_()
 
-            if step % 8 == 0 and buffer.ready(seq_len):
+            if step % 4 == 0 and buffer.ready(seq_len):
                 batch = buffer.sample(batch_size, seq_len, device, rng)
                 wm_opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -582,7 +595,13 @@ def train(
                 ac_opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     actor_loss, critic_loss, ac_metrics = ac.compute_imagination_losses(
-                        wm, tok_seq, h_seq, z_seq
+                        wm,
+                        tok_seq,
+                        h_seq,
+                        z_seq,
+                        real_actions=batch["action"],
+                        real_rewards=batch["reward"],
+                        real_dones=batch["done"],
                     )
                     ac_total = actor_loss + critic_loss
                 scaler.scale(ac_total).backward()

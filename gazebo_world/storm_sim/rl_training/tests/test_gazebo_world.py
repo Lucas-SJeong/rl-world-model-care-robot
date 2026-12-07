@@ -127,15 +127,20 @@ def test_sdf_worlds_waffle_model_cpp_pkg_and_bridges() -> None:
 def test_camera_only_fall_lock_companion_wm_tracking_and_dwell_gated_phases() -> None:
     """Verify strict camera-only fall confirmation, continuous fall gaze lock,
     companion FOV keeping + STORM WM tracking, and dwell-gated visual-find phase transitions."""
-    # 1) SafetyShield: sound/utterance alone MUST NOT declare fall emergency; visual fall DOES!
+    # 1) Pure-RL SafetyShield: NEVER hijacks RL intent; RL choosing CHECK_FALL_AROUND activates urgent fall alert ONLY on visual fall!
     for mode in ("suspected_acoustic_wm", "distress_utterance", "visual_fall"):
         sh = SafetyShield()
+        assert sh.physical_safety_only is True
         ag = StateAggregator()
         ag.reset(now_sec=0.0)
         ag.update_rpi(RpiBasePacket(stamp=3.0, min_lidar_dist_m=1.5))
         ag.record_loud_sound(now_sec=3.0, level=0.95, bearing_rad=0.4)
         ag.update_emotion(EmotionInternalState(stamp=3.1, caution=0.94, env_familiarity=0.05))
-        c_before = sh.filter(PolicyAction(intent=HighLevelIntent.WAIT), ag)
+        # WAIT is NEVER hijacked into SEEK_COVER_OR_COWER or cowering
+        c_wait = sh.filter(PolicyAction(intent=HighLevelIntent.WAIT), ag)
+        assert c_wait.intent == HighLevelIntent.WAIT and "LOUD_SOUND_SEEK_COVER" not in c_wait.override_reason
+        # RL choosing SEEK_COVER_OR_COWER under extreme caution enters cover_eyes cowering
+        c_before = sh.filter(PolicyAction(intent=HighLevelIntent.SEEK_COVER_OR_COWER), ag)
         assert c_before.motion_style == "cowering" and c_before.robot_gesture == "cover_eyes"
 
         if mode == "suspected_acoustic_wm":
@@ -146,13 +151,14 @@ def test_camera_only_fall_lock_companion_wm_tracking_and_dwell_gated_phases() ->
             ag.update_camera(CameraPerceptionPacket(stamp=3.2, person_detected=True, fall_prob=0.95, fall_level="confirmed"))
 
         ag.update_emotion(EmotionInternalState(stamp=3.2, caution=0.94, env_familiarity=0.05))
-        c_em = sh.filter(PolicyAction(intent=HighLevelIntent.WAIT, motion_speed_scale=0.3), ag)
+        c_em = sh.filter(PolicyAction(intent=HighLevelIntent.CHECK_FALL_AROUND, motion_speed_scale=0.3), ag)
         if mode == "visual_fall":
             assert c_em.emergency_fall_alert is True
             assert c_em.intent == HighLevelIntent.CHECK_FALL_AROUND
             assert c_em.motion_style == "urgent"
             assert c_em.target_dist_m <= 0.50
             assert c_em.robot_gaze == "follow"
+            assert "CAMERA_FALL_ALERT" not in c_em.override_reason
         else:
             assert c_em.emergency_fall_alert is False
             assert "CAMERA_FALL_ALERT" not in c_em.override_reason
@@ -188,6 +194,7 @@ def test_camera_only_fall_lock_companion_wm_tracking_and_dwell_gated_phases() ->
     assert env.last_person_visible is True and env.fall_confirmed_active is True
 
     look_away = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+    look_away[HighLevelIntent.CHECK_FALL_AROUND] = 1.0
     look_away[6] = 1.0
     for _ in range(15):
         _, _, _, _, info_vis = env.step(look_away)
@@ -538,3 +545,71 @@ def test_organic_emotions_intimacy_floors_command_stance_and_owner_call_resume()
             seen_stances.add(inf_sc["command_stance"])
     assert len(seen_doms) >= 5 and {"affirm", "refuse"}.issubset(seen_stances)
     env.close()
+
+
+def test_pure_rl_physical_safety_only_and_distant_fall_approach() -> None:
+    """Verify portable pure-RL physical-safety-only Shield, STORM parallel imagination + AWR, and 5.5m distant fall approach."""
+    import torch
+    from rl_training.common.schema import Stm32BodyPacket
+    from rl_training.world_model.storm import StormActorCritic, StormConfig, StormWorldModel
+
+    # 1) Hard physical constraints active; zero high-level intent hijacking
+    sh = SafetyShield()
+    ag = StateAggregator()
+    ag.reset(now_sec=0.0)
+    ag.update_rpi(RpiBasePacket(stamp=1.0, min_lidar_dist_m=0.25))
+    c_lid = sh.filter(PolicyAction(intent=HighLevelIntent.APPROACH_FRONT), ag)
+    assert c_lid.stop_wheels is True and "RPI_LIDAR_MIN_DIST" in c_lid.override_reason
+
+    ag.update_rpi(RpiBasePacket(stamp=1.1, min_lidar_dist_m=2.0))
+    ag.update_stm32(Stm32BodyPacket(stamp=1.1, is_lifted=False, tilt_deg=23.0))
+    c_tilt = sh.filter(PolicyAction(intent=HighLevelIntent.APPROACH_FRONT), ag)
+    assert c_tilt.stop_wheels is True and c_tilt.servo_torque_enable is False
+    assert "STM32_LIFT_OR_TILT" in c_tilt.override_reason
+
+    # 2) STORM v2 parallel imagination + real-replay AWR backward pass
+    cfg = StormConfig(use_depth_cnn=False, d_model=64, n_layers=2, n_heads=4, stoch_dims=8, stoch_classes=8, context_len=24, imagination_horizon=6)
+    wm = StormWorldModel(cfg)
+    ac = StormActorCritic(cfg)
+    states = torch.randn(4, 24, STATE_DIM)
+    prev_acts = torch.zeros(4, 24, TOTAL_ACTION_DIM)
+    acts = torch.zeros(4, 24, TOTAL_ACTION_DIM)
+    acts.scatter_(2, torch.randint(0, 6, (4, 24)).unsqueeze(-1), 1.0)
+    rews = torch.randn(4, 24)
+    dones = torch.zeros(4, 24)
+    wm_loss, _, h_seq, z_seq, tok_seq = wm.compute_world_model_loss(states, prev_acts, acts, rews, dones)
+    wm_loss.backward()
+    a_loss, c_loss, ac_m = ac.compute_imagination_losses(
+        wm, tok_seq, h_seq, z_seq, real_actions=acts, real_rewards=rews, real_dones=dones
+    )
+    (a_loss + c_loss).backward()
+    assert math.isfinite(ac_m["loss/actor"]) and math.isfinite(ac_m["loss/critic"]) and "loss/actor_awr" in ac_m
+
+    # 3) Distant 5.5m fall during explore: NO LOUD_SOUND_SEEK_COVER fleeing; RL CHECK_FALL_AROUND approaches!
+    mock = MockGazeboBackend(initial_min_lidar=2.5, robot_model_name="waffle")
+    env = GazeboCareEnv(
+        backend=mock,
+        max_steps=120,
+        fall_episode_prob=0.0,
+        step_dt=0.10,
+        world_profile="plan_home",
+        world_file=LIDAR_PKG_DIR / "worlds" / "plan_home.world",
+    )
+    try:
+        env.reset(seed=77, options={"persona": "fall_emergency", "room": "hall"})
+        mock.set_entity_pose("waffle", 0.30, -2.50, 0.02, 0.0, 0.0, -1.5708)
+        env.elder_x, env.elder_y, env.elder_yaw = 0.30, 3.00, 0.0
+        env._elder_walk_wps = []
+        env.activity_phase = "explore"
+        env.elder_fall_trigger_step = 2
+        env._sync_sensors()
+        d0 = math.hypot(env.elder_x - 0.30, env.elder_y - (-2.50))
+        act_check = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+        act_check[HighLevelIntent.CHECK_FALL_AROUND] = 1.0
+        for _ in range(50):
+            _, _, _, _, inf = env.step(act_check)
+            assert "LOUD_SOUND_SEEK_COVER" not in inf["override_reason"]
+        t_end = mock.get_telemetry()
+        assert math.hypot(env.elder_x - t_end.robot_x, env.elder_y - t_end.robot_y) < d0 - 0.50
+    finally:
+        env.close()

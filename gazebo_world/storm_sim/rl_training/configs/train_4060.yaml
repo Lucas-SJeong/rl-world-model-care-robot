@@ -22,9 +22,9 @@ storm:
   context_len: 64
   batch_size: 16
   seq_len: 64
-  imagination_horizon: 15
-  lr_world_model: 1.0e-4
-  lr_actor_critic: 3.0e-5
+  imagination_horizon: 12
+  lr_world_model: 2.0e-4
+  lr_actor_critic: 1.8e-4
 
 dreamerv3:
   deter_size: 1024

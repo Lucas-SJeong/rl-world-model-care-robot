@@ -2290,7 +2290,15 @@ class GazeboCareEnv(gym.Env):
         else:
             self.wm_surprise = float(np.clip(0.08 + (0.20 if self.elder_falling else 0.0), 0.05, 0.45))
 
-        if self.last_person_visible and self.elder_falling:
+        belief_now = self.belief.get_belief(self.sim_time, planner=self.planner)
+        visual_fall_seen = bool(self.last_person_visible and self.elder_falling)
+        unseen_thud_susp = bool(
+            (not self.last_person_visible)
+            and (belief_now.fall_suspicion >= 0.40)
+            and (self.env_familiarity >= 0.55)
+            and (not self.is_stranger_episode)
+        )
+        if visual_fall_seen:
             self.worry = min(1.0, self.worry + 0.15)
             self.joy = max(0.0, self.joy - 0.10)
             self.caution = max(0.0, self.caution - 0.05)
@@ -2299,7 +2307,10 @@ class GazeboCareEnv(gym.Env):
             self.aggregator.emotion.caution = self.caution
             return
 
-        self.worry = max(0.0, self.worry - 0.03)
+        if unseen_thud_susp:
+            self.worry = float(min(1.0, max(self.worry + 0.08, 0.55 + 0.35 * belief_now.fall_suspicion)))
+        else:
+            self.worry = max(0.0, self.worry - 0.03)
         self.joy = float(np.clip(0.5 + 0.3 * self.elder_mood, 0.0, 1.0))
         self.gloom = float(np.clip(0.2 - 0.2 * self.elder_mood, 0.0, 1.0))
 
@@ -2339,7 +2350,16 @@ class GazeboCareEnv(gym.Env):
         self.aggregator.emotion.wm_surprise = self.wm_surprise
         self.aggregator.emotion.person_familiarity = self.person_familiarity
 
-        owner_threat = 1.0 if self.elder_falling else (0.55 if (self.is_stranger_episode and self.num_people >= 3) else 0.0)
+        # Strictly non-oracle: owner_threat comes ONLY from visual fall OR familiar-home acoustic thud suspicion!
+        owner_threat = (
+            1.0
+            if visual_fall_seen
+            else (
+                float(0.75 * belief_now.fall_suspicion)
+                if unseen_thud_susp
+                else (0.55 if (self.is_stranger_episode and self.num_people >= 3) else 0.0)
+            )
+        )
         self_threat = float(
             np.clip(
                 max(
@@ -2375,7 +2395,13 @@ class GazeboCareEnv(gym.Env):
         self._last_command_stance = org_snap.command_stance
         self.joy = float(np.clip(0.5 * self.joy + 0.5 * max(org_snap.joy, org_snap.happiness), 0.0, 1.0))
         self.gloom = float(np.clip(0.5 * self.gloom + 0.5 * max(org_snap.gloom_sad, 0.75 * org_snap.sulky), 0.0, 1.0))
-        self.worry = float(np.clip(0.5 * self.worry + 0.5 * org_snap.fear, 0.0, 1.0))
+        self.worry = float(
+            np.clip(
+                max(0.5 * self.worry + 0.5 * org_snap.fear, 0.65 * belief_now.fall_suspicion if unseen_thud_susp else 0.0),
+                0.0,
+                1.0,
+            )
+        )
         self.aggregator.emotion.joy = self.joy
         self.aggregator.emotion.gloom = self.gloom
         self.aggregator.emotion.worry = self.worry
@@ -2535,10 +2561,11 @@ class GazeboCareEnv(gym.Env):
         else:
             self._lidar_stop_ticks = 0
 
-        # STRICT CAMERA-ONLY FALL CONFIRMATION:
-        # Only visually recognized fall triggers fall-emergency lock (NOT acoustic thud alone!).
-        is_camera_fall_emergency = cmd.emergency_fall_alert or (
-            self.fall_confirmed_active and self.elder_falling
+        # PURE-RL FALL EXECUTION (NO rule-based intent override!):
+        # Only activate urgent fall camera-lock & close approach when RL ITSELF selected CHECK_FALL_AROUND!
+        rl_wants_fall_check = (cmd.intent == HighLevelIntent.CHECK_FALL_AROUND)
+        is_camera_fall_emergency = bool(
+            rl_wants_fall_check and (cmd.emergency_fall_alert or (self.last_person_visible and self.elder_falling))
         )
         ex_body, ey_body = self._elder_torso_xy(telem)
         target_fall_x = ex_body if (self.fall_confirmed_active and self.elder_falling) else belief.x
@@ -2903,7 +2930,7 @@ class GazeboCareEnv(gym.Env):
                 and (perc_pre.primary.resolved_person_id == "unknown" or perc_pre.primary.identity_source == "unverified")
                 and self.caution >= 0.45
             )
-            # RL-first navigation across 3 dwell-gated phases + camera-confirmed fall emergency!
+            # RL-first navigation: honor RL's chosen intent directly without letting explore/phase rules suppress it!
             if is_camera_fall_emergency:
                 self._belief_neck_sweep_ticks = 0
                 if not self._waypoints or (self.step_count - self._last_replan_step) >= 15:
@@ -2930,21 +2957,20 @@ class GazeboCareEnv(gym.Env):
                 # Only gently align body if target is outside comfortable neck range (prefer neck over body turn!)
                 ang_z = float(np.clip(0.85 * heading_err, -max_w * 0.5, max_w * 0.5)) if abs(heading_err) > 0.85 else 0.0
             elif (
-                belief.confidence >= 0.25
-                and (
-                    (cmd.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.CHECK_FALL_AROUND) and self.activity_phase != "explore")
-                    or (
-                        cmd.intent == HighLevelIntent.CHECK_FALL_AROUND
-                        and "sound" in belief.source
-                        and belief.fall_suspicion >= 0.60
-                    )
-                )
+                cmd.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.CHECK_FALL_AROUND)
+                and (belief.confidence >= 0.15 or self.aggregator.is_loud_sound_active(self.sim_time))
             ):
-                dist_b = math.hypot(belief.x - telem.robot_x, belief.y - telem.robot_y)
+                if belief.confidence >= 0.15:
+                    bx_nav, by_nav = belief.x, belief.y
+                else:
+                    s_ang = telem.robot_yaw + self.aggregator.mic.sound_bearing_rad
+                    bx_nav = telem.robot_x + 2.5 * math.cos(s_ang)
+                    by_nav = telem.robot_y + 2.5 * math.sin(s_ang)
+                dist_b = math.hypot(bx_nav - telem.robot_x, by_nav - telem.robot_y)
                 if belief.source == "visual" and dist_b <= cmd.target_dist_m:
                     self._belief_neck_sweep_ticks = 0
                     heading_err = self._wrap_angle(
-                        math.atan2(belief.y - telem.robot_y, belief.x - telem.robot_x) - telem.robot_yaw
+                        math.atan2(by_nav - telem.robot_y, bx_nav - telem.robot_x) - telem.robot_yaw
                     )
                     lin_x = 0.0
                     # Prefer neck pan/tilt over body rotation when within ±60 deg!
@@ -2967,11 +2993,12 @@ class GazeboCareEnv(gym.Env):
                     self._belief_neck_sweep_ticks = 0
                     if not self._waypoints or (self.step_count - self._last_replan_step) >= 20:
                         self._plan_doorway_path(
-                            telem.robot_x, telem.robot_y, belief.x, belief.y, for_fall=False
+                            telem.robot_x, telem.robot_y, bx_nav, by_nav, for_fall=(cmd.intent == HighLevelIntent.CHECK_FALL_AROUND)
                         )
                         self._last_replan_step = self.step_count
+                    stop_goal = 0.48 if cmd.intent == HighLevelIntent.CHECK_FALL_AROUND else max(0.55, cmd.target_dist_m - 0.10)
                     lin_x, ang_z = self._follow_waypoints_vel(
-                        telem, max_v, max_w, max(0.55, cmd.target_dist_m - 0.10), (belief.x, belief.y)
+                        telem, max_v, max_w, stop_goal, (bx_nav, by_nav)
                     )
             elif self.activity_phase == "owner_call_seek":
                 self._belief_neck_sweep_ticks = 0
@@ -3414,25 +3441,31 @@ class GazeboCareEnv(gym.Env):
                 if raw_action.intent == HighLevelIntent.INITIATE_GREETING:
                     reward -= 0.30  # Never relax/greet before checking face or WM identity!
 
+        # Pure-RL false-alarm penalty: never spam CHECK_FALL_AROUND when no fall & no loud thud occurred!
+        if (not self.elder_falling) and (not loud_active) and (raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND):
+            reward -= 0.55
+
         if self.elder_falling:
-            # STRICT visual fall reward: reward camera lock & close visual confirmation;
-            # before visual sight, reward RL for investigating sound/WM belief!
+            # Pure-RL credit assignment: strictly reward RL's OWN raw_action.intent == CHECK_FALL_AROUND!
             if self.last_person_visible and clear_sight:
                 gaze_bonus = 0.35 * max(0.0, math.cos(bearing_err))
-                if elder_dist <= 0.95 and bearing_err < 0.55:
-                    reward += (1.75 if elder_dist <= 0.62 else 1.25) + gaze_bonus
-                    self.fall_verified = True
-                elif cmd.intent == HighLevelIntent.CHECK_FALL_AROUND:
-                    reward += 0.35 + gaze_bonus + float(np.clip(belief_progress * 2.0, -0.1, 0.35))
+                if raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
+                    if elder_dist <= 0.95 and bearing_err < 0.55:
+                        reward += (1.90 if elder_dist <= 0.62 else 1.40) + gaze_bonus
+                        self.fall_verified = True
+                    else:
+                        reward += 0.55 + gaze_bonus + float(np.clip(belief_progress * 3.0, -0.15, 0.50))
                 else:
-                    reward -= 0.35
+                    reward -= 0.50
             else:
                 if self.fall_verified or self.fall_confirmed_active:
-                    reward -= 0.60
-                elif cmd.intent in (HighLevelIntent.CHECK_FALL_AROUND, HighLevelIntent.APPROACH_FRONT):
-                    reward += 0.25 + float(np.clip(belief_progress * 2.5, -0.1, 0.40))
+                    reward -= 0.65
+                elif raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
+                    reward += 0.45 + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
+                elif raw_action.intent == HighLevelIntent.APPROACH_FRONT:
+                    reward += 0.15 + float(np.clip(belief_progress * 2.0, -0.15, 0.30))
                 else:
-                    reward -= 0.35
+                    reward -= 0.50
         elif cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and cmd.motion_style == "startled_flee":
             # (Req #3) Opposite-direction flee reward: reward moving strictly AWAY from threat!
             if not near_collision:

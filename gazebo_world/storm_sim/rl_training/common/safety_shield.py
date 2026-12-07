@@ -52,9 +52,18 @@ class SafetyShield:
     NECK_PITCH_MAX_SLEW_RAD = 0.18
     DRIVE_FLOOR_SCAN_PITCH_RAD = -0.18  # -10.3 deg downward tilt while driving to spot low obstacles below LiDAR
 
-    def __init__(self, delegate_confirmed_fall: bool = False, seed: int | None = None) -> None:
+    def __init__(
+        self,
+        delegate_confirmed_fall: bool = False,
+        seed: int | None = None,
+        physical_safety_only: bool = True,
+    ) -> None:
         self.delegate_confirmed_fall = delegate_confirmed_fall
-        # Committed panic state with hysteresis so Mobi decisively flees to cover OR firmly covers eyes
+        # Default True: pure RL owns ALL high-level intent decisions (fall check, flee/cower, greet, wait).
+        # SafetyShield strictly enforces ONLY physical safety (LiDAR collision stop, lift/tilt >= 21 deg,
+        # and STS3215 CAD joint/slew limits)!
+        self.physical_safety_only = bool(physical_safety_only)
+        # Committed panic state with hysteresis (used only when RL chooses SEEK_COVER_OR_COWER or legacy mode)
         self._panic_mode: str = "none"  # "none" | "flee_to_cover" | "cover_eyes_cower"
         self._panic_until_sec: float = -10.0
         self._last_stamp: float = -10.0
@@ -190,8 +199,10 @@ class SafetyShield:
         tremble_intensity = 0.0
         startle_reaction = "none"
 
-        # Release committed panic cleanly when fear genuinely subsides and minimum hold elapsed
-        if self._panic_mode != "none" and now_t >= self._panic_until_sec and caution < 0.62 and not loud_active:
+        # Release committed panic cleanly when fear genuinely subsides or RL exits SEEK_COVER_OR_COWER
+        if self.physical_safety_only and intent != HighLevelIntent.SEEK_COVER_OR_COWER:
+            self._panic_mode = "none"
+        elif self._panic_mode != "none" and now_t >= self._panic_until_sec and caution < 0.62 and not loud_active:
             self._panic_mode = "none"
         # Also release panic smoothly if caution dropped very low (< 0.35) & owner/soothing restored calm
         elif self._panic_mode != "none" and caution < 0.35 and not loud_active:
@@ -225,24 +236,37 @@ class SafetyShield:
             and not (caution >= 0.88 and escape_blocked)
         )
 
-        if (not happy_inertia_block) and loud_active and caution >= 0.55:
-            if caution >= 0.84 or escape_blocked:
+        if self.physical_safety_only:
+            # Pure-RL mode: NEVER hijack RL's intent into flee/cower! Only map RL's OWN SEEK_COVER_OR_COWER
+            # choice into physical flee_to_cover vs cover_eyes_cower execution!
+            if intent == HighLevelIntent.SEEK_COVER_OR_COWER and not happy_inertia_block:
+                if escape_blocked or caution >= 0.84:
+                    self._panic_mode = "cover_eyes_cower"
+                    self._panic_until_sec = max(self._panic_until_sec, now_t + 1.5)
+                elif self._panic_mode == "none":
+                    self._panic_mode = _choose_panic_mode()
+                    self._panic_until_sec = max(self._panic_until_sec, now_t + 1.5)
+            else:
+                self._panic_mode = "none"
+        else:
+            if (not happy_inertia_block) and loud_active and caution >= 0.55:
+                if caution >= 0.84 or escape_blocked:
+                    self._panic_mode = "cover_eyes_cower"
+                    self._panic_until_sec = max(self._panic_until_sec, now_t + 2.5)
+                elif self._panic_mode == "none":
+                    self._panic_mode = _choose_panic_mode()
+                    self._panic_until_sec = max(self._panic_until_sec, now_t + 2.8)
+            elif (not happy_inertia_block) and (caution >= 0.85 or (caution >= 0.80 and escape_blocked)):
+                # Overwhelming fear (e.g. 3~4 strangers crowding or cornered) -> firmly cover eyes & cower
                 self._panic_mode = "cover_eyes_cower"
-                self._panic_until_sec = max(self._panic_until_sec, now_t + 2.5)
-            elif self._panic_mode == "none":
+                self._panic_until_sec = max(self._panic_until_sec, now_t + 2.2)
+            elif (not happy_inertia_block) and (
+                (caution >= 0.76 and intent == HighLevelIntent.SEEK_COVER_OR_COWER)
+                or (caution >= 0.82 and not escape_blocked and self._panic_mode == "none")
+            ):
+                # High ambient panic -> probabilistically & decisively commit to cover or cower!
                 self._panic_mode = _choose_panic_mode()
-                self._panic_until_sec = max(self._panic_until_sec, now_t + 2.8)
-        elif (not happy_inertia_block) and (caution >= 0.85 or (caution >= 0.80 and escape_blocked)):
-            # Overwhelming fear (e.g. 3~4 strangers crowding or cornered) -> firmly cover eyes & cower
-            self._panic_mode = "cover_eyes_cower"
-            self._panic_until_sec = max(self._panic_until_sec, now_t + 2.2)
-        elif (not happy_inertia_block) and (
-            (caution >= 0.76 and intent == HighLevelIntent.SEEK_COVER_OR_COWER)
-            or (caution >= 0.82 and not escape_blocked and self._panic_mode == "none")
-        ):
-            # High ambient panic -> probabilistically & decisively commit to cover or cower!
-            self._panic_mode = _choose_panic_mode()
-            self._panic_until_sec = max(self._panic_until_sec, now_t + 2.5)
+                self._panic_until_sec = max(self._panic_until_sec, now_t + 2.5)
 
         if self._panic_mode == "cover_eyes_cower":
             # Decisive eye-covering cower: hold eyes firmly covered, tuck head down, visibly tremble
@@ -260,7 +284,7 @@ class SafetyShield:
             desired_pitch = emo.neck_pitch_rad + float(
                 np.clip(-0.55 - emo.neck_pitch_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
             )
-            if loud_active:
+            if loud_active and not self.physical_safety_only:
                 overrides.append("EXTREME_FEAR_COWER")
         elif self._panic_mode == "flee_to_cover":
             # Decisive escape to shelter: brisk uninterrupted retreat to hide behind furniture/wall!
@@ -283,7 +307,7 @@ class SafetyShield:
                 desired_yaw = emo.neck_yaw_rad + float(
                     np.clip(scan_target - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
                 )
-            if loud_active:
+            if loud_active and not self.physical_safety_only:
                 overrides.append("LOUD_SOUND_SEEK_COVER")
         elif loud_active:
             if caution < 0.28:
@@ -353,28 +377,28 @@ class SafetyShield:
                 speed_scale = max(speed_scale, 0.86)
 
         # Lookalike mistaken-identity reaction correction:
-        # If Mobi approached thinking it was a known person from appearance, and face check proved otherwise!
+        # In pure-RL mode (physical_safety_only=True), keep RL's chosen intent intact and only update visual expression!
         if cam.identity_mismatch and self._panic_mode == "none":
-            trigger_kanana = False
-            if intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING):
-                intent = (
-                    HighLevelIntent.SEEK_COVER_OR_COWER
-                    if caution >= 0.72
-                    else HighLevelIntent.KEEP_DISTANCE_OBSERVE
-                )
-            stop_wheels = False
-            target_dist_m = max(target_dist_m, 1.85)
-            speed_scale = float(np.clip(speed_scale, 0.42, 0.68))
+            if not self.physical_safety_only:
+                trigger_kanana = False
+                if intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING):
+                    intent = (
+                        HighLevelIntent.SEEK_COVER_OR_COWER
+                        if caution >= 0.72
+                        else HighLevelIntent.KEEP_DISTANCE_OBSERVE
+                    )
+                stop_wheels = False
+                target_dist_m = max(target_dist_m, 1.85)
+                speed_scale = float(np.clip(speed_scale, 0.42, 0.68))
+                overrides.append("IDENTITY_MISMATCH_CORRECTION")
             motion_style = "hesitant" if caution >= 0.50 else "cautious"
             mood, intensity = "worried", max(intensity, 0.72)
             face = "surprised" if caution >= 0.55 else "confused"
             gesture = "flinch"
             gaze = "follow"
-            overrides.append("IDENTITY_MISMATCH_CORRECTION")
         elif agg.is_name_call_active(now_t) and self._panic_mode == "none" and not loud_active:
-            # Organic relationship-conditioned response to hearing Mobi's name ("모비야")!
+            # Organic relationship-conditioned expression to hearing Mobi's name ("모비야")!
             if not cam.person_detected:
-                # Orient neck toward acoustic DOA bearing while searching for caller
                 call_step = float(
                     np.clip(
                         mic.name_call_bearing_rad - emo.neck_yaw_rad,
@@ -387,7 +411,6 @@ class SafetyShield:
                 motion_style = "calm"
                 speed_scale = max(speed_scale, 0.70)
             elif (not is_stranger) and emo.intimacy >= 0.65:
-                # High-intimacy owner/family calling -> warm eager approach (preserve richer touch expressions like 'love'!)
                 motion_style = "eager"
                 speed_scale = max(speed_scale, 0.84)
                 target_dist_m = min(target_dist_m, 0.88)
@@ -396,38 +419,35 @@ class SafetyShield:
                     face = "excited" if emo.intimacy >= 0.75 else "happy"
                 gaze = "follow"
             elif (not is_stranger) and emo.intimacy >= 0.35:
-                # Moderate-intimacy acquaintance -> polite calm response at respectful distance
                 motion_style = "calm"
                 speed_scale = float(np.clip(speed_scale, 0.52, 0.72))
                 target_dist_m = float(np.clip(target_dist_m, 1.20, 1.55))
                 gaze = "follow"
             else:
-                # Low-intimacy / unverified / stranger calling -> cautious verification, do NOT rush close!
-                if intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING):
-                    intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
-                trigger_kanana = False
-                target_dist_m = max(target_dist_m, 1.85)
+                if not self.physical_safety_only:
+                    if intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING):
+                        intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
+                    trigger_kanana = False
+                    target_dist_m = max(target_dist_m, 1.85)
                 motion_style = "hesitant" if caution >= 0.50 else "cautious"
                 speed_scale = min(speed_scale, 0.55)
                 face = "confused" if caution < 0.55 else "worried"
                 gaze = "follow"
 
-        # Priority 0: STM32 MPU-6050 lift or excessive tilt
+        # Priority 0: STM32 MPU-6050 lift or excessive tilt (HARD PHYSICAL SAFETY — ALWAYS ACTIVE!)
         is_body_hazard = (
             stm32.is_lifted
             or stm32.body_event_kind in ("lifted", "tilted")
             or abs(stm32.tilt_deg) >= self.MAX_TILT_DEG
         )
-        # STRICT camera-only fall confirmation:
-        # A fall emergency is judged ONLY when the camera visually recognizes the person & fall!
-        # Acoustic thuds / world-model suspicion behind walls are fed to the RL policy for investigation,
-        # NOT rule-based fall confirmation.
         visual_fall = cam.person_detected and (
             cam.fall_level in ("suspect", "confirmed")
             or cam.fall_prob >= self.FALL_PROB_THRESH
             or cam.fall_hold_sec >= self.FALL_HOLD_THRESH_SEC
         )
-        is_emergency = visual_fall
+        # In pure-RL mode (physical_safety_only=True): RL itself chooses CHECK_FALL_AROUND (NO forced intent override!).
+        rl_fall_check = (intent == HighLevelIntent.CHECK_FALL_AROUND)
+        is_emergency = visual_fall if (not self.physical_safety_only) else (visual_fall and rl_fall_check)
 
         if is_body_hazard:
             self._panic_mode = "none"
@@ -443,38 +463,48 @@ class SafetyShield:
             motion_style, speed_scale = "calm", 0.25
             overrides.append("STM32_LIFT_OR_TILT")
 
-        # Priority 1: Camera-Confirmed Fall Emergency Override (100% overrides all hesitation/fear/cover-eyes!)
-        elif is_emergency:
+        # Priority 1: Fall response execution
+        # - If ROS 2 bridge delegates confirmed falls (`delegate_confirmed_fall=True`), yield cleanly to fall_response.py
+        #   so two ROS 2 nodes never fight over /cmd_vel.
+        # - Legacy mode (physical_safety_only=False): rule-based CAMERA_FALL_ALERT overrides intent.
+        # - Pure-RL mode (physical_safety_only=True): ONLY activates urgent motion when RL ITSELF chose CHECK_FALL_AROUND!
+        elif self.delegate_confirmed_fall and visual_fall and cam.fall_level == "confirmed":
             self._panic_mode = "none"
             self._hes_pause_until = -10.0
             hesitation_pause = False
             tremble_intensity = 0.0
             startle_reaction = "none"
             motion_style = "urgent"
-            speed_scale = 1.0  # Full urgent speed, zero hesitation!
+            speed_scale = 1.0
             activity_confidence = 1.0
-            target_dist_m = 0.48  # Approach right up in front of the fallen person!
-            if self.delegate_confirmed_fall and cam.fall_level == "confirmed":
-                yielded_to_fall_response = True
-                stop_wheels = True
-                trigger_kanana = False
-                intent = HighLevelIntent.CHECK_FALL_AROUND
-                mood, intensity = "worried", 1.0
-                face, gesture, gaze = "worried", "none", "follow"
-                overrides.append("YIELD_TO_FALL_RESPONSE")
-            else:
-                intent = HighLevelIntent.CHECK_FALL_AROUND
-                emergency_fall_alert = True
-                stop_wheels = rpi.min_lidar_dist_m < self.EMERGENCY_LIDAR_STOP_M
-                trigger_kanana = False
+            target_dist_m = 0.48
+            yielded_to_fall_response = True
+            stop_wheels = True
+            trigger_kanana = False
+            intent = HighLevelIntent.CHECK_FALL_AROUND
+            mood, intensity = "worried", 1.0
+            face, gesture, gaze = "worried", "none", "follow"
+            overrides.append("YIELD_TO_FALL_RESPONSE")
+        elif is_emergency or (self.physical_safety_only and rl_fall_check):
+            self._panic_mode = "none"
+            self._hes_pause_until = -10.0
+            hesitation_pause = False
+            tremble_intensity = 0.0
+            startle_reaction = "none"
+            motion_style = "urgent"
+            speed_scale = 1.0
+            activity_confidence = 1.0
+            target_dist_m = 0.48
+            intent = HighLevelIntent.CHECK_FALL_AROUND
+            emergency_fall_alert = bool(visual_fall)
+            stop_wheels = rpi.min_lidar_dist_m < self.EMERGENCY_LIDAR_STOP_M
+            trigger_kanana = False
+            if visual_fall:
                 mood, intensity = "worried", 0.98
                 face, gesture = "worried", "none"
                 gaze = "follow"
                 if cam.person_detected:
-                    # Faster camera lock slew (0.28 rad/tick) so camera continuously keeps fallen person centered
-                    yaw_step = float(
-                        np.clip(cam.bearing_rad - emo.neck_yaw_rad, -0.28, 0.28)
-                    )
+                    yaw_step = float(np.clip(cam.bearing_rad - emo.neck_yaw_rad, -0.28, 0.28))
                     desired_yaw = emo.neck_yaw_rad + yaw_step
                 fall_target_pitch = float(
                     np.clip(
@@ -490,35 +520,42 @@ class SafetyShield:
                         self.NECK_PITCH_MAX_SLEW_RAD,
                     )
                 )
-                overrides.append("CAMERA_FALL_ALERT")
+                if not self.physical_safety_only:
+                    overrides.append("CAMERA_FALL_ALERT")
 
-        # Priority 2: RPi TurtleBot3 LiDAR minimum safety stop (tighter physical margin during urgent emergency)
-        lidar_thresh = self.EMERGENCY_LIDAR_STOP_M if is_emergency else self.MIN_LIDAR_STOP_M
+        # Priority 2: RPi TurtleBot3 LiDAR minimum safety stop (HARD PHYSICAL SAFETY — ALWAYS ACTIVE!)
+        lidar_thresh = self.EMERGENCY_LIDAR_STOP_M if (is_emergency or rl_fall_check) else self.MIN_LIDAR_STOP_M
         if rpi.min_lidar_dist_m < lidar_thresh:
             stop_wheels = True
             if intent == HighLevelIntent.APPROACH_FRONT:
                 intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
             overrides.append("RPI_LIDAR_MIN_DIST")
 
-        # Priority 3: Mic / Kanana speaking, listening, thinking lock, cooldown, sleepy, or wary person
+        # Priority 3: Mic speech-turn lock (keep audio hardware lock; behavior holds only in legacy mode!)
         mic_busy = (
             mic.is_speaking
             or mic.is_listening
             or mic.interaction_state in ("speaking", "listening", "thinking")
         )
-        if trigger_kanana and cam.person_detected and cam.qwen_action == "sleepy":
-            trigger_kanana = False
-            intent = HighLevelIntent.WAIT
-            overrides.append("ELDER_SLEEPY_QUIET")
-        elif trigger_kanana and (is_stranger or low_intimacy_person) and caution >= 0.60 and cam.qwen_action not in ("wave", "smile"):
-            trigger_kanana = False
-            intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
-            overrides.append("STRANGER_CAUTIOUS_HOLD")
-        elif trigger_kanana and (mic_busy or mic.since_last_chat_min < self.CHAT_COOLDOWN_MIN):
-            trigger_kanana = False
-            if intent == HighLevelIntent.INITIATE_GREETING:
+        if not self.physical_safety_only:
+            if trigger_kanana and cam.person_detected and cam.qwen_action == "sleepy":
+                trigger_kanana = False
+                intent = HighLevelIntent.WAIT
+                overrides.append("ELDER_SLEEPY_QUIET")
+            elif trigger_kanana and (is_stranger or low_intimacy_person) and caution >= 0.60 and cam.qwen_action not in ("wave", "smile"):
+                trigger_kanana = False
                 intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
-            overrides.append("MIC_SPEECH_LOCK_OR_COOLDOWN")
+                overrides.append("STRANGER_CAUTIOUS_HOLD")
+            elif trigger_kanana and (mic_busy or mic.since_last_chat_min < self.CHAT_COOLDOWN_MIN):
+                trigger_kanana = False
+                if intent == HighLevelIntent.INITIATE_GREETING:
+                    intent = HighLevelIntent.KEEP_DISTANCE_OBSERVE
+                overrides.append("MIC_SPEECH_LOCK_OR_COOLDOWN")
+        else:
+            # Pure-RL mode: preserve RL's intent; only mute double-speech audio trigger if speaker is physically busy
+            if trigger_kanana and (mic_busy or mic.since_last_chat_min < self.CHAT_COOLDOWN_MIN):
+                trigger_kanana = False
+                overrides.append("MIC_SPEECH_LOCK_OR_COOLDOWN")
 
         # Smooth tremble ramp when organic emotion engine is active so Mobi never snaps abruptly from 0.0
         # to violent shaking in 1 tick (preserves instant 0.0 reset on emergency/hazard and stateless unit tests!).

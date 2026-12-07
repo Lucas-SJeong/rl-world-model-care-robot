@@ -113,7 +113,7 @@ class PerceivedPeopleTracker:
     HFOV_HALF_RAD = math.radians(34.7)  # D435 RGB HFOV 69.4 deg
     VFOV_HALF_RAD = math.radians(29.0)  # D435 vertical FOV 58 deg half-angle
     MIN_DEPTH_RANGE_M = MOBI_D435_MIN_DEPTH_M  # 0.28m minimum stereo depth range
-    MAX_DETECT_RANGE_M = 4.6
+    MAX_DETECT_RANGE_M = 7.5  # Realistic D435 RGB (640x480) + YOLO human/fall visual detection range
     MAX_FACE_VERIFY_RANGE_M = 3.6
     FACE_YAW_TOL_RAD = 0.36
     FACE_PITCH_TOL_RAD = 0.34

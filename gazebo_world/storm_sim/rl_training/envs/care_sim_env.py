@@ -59,7 +59,7 @@ class CareSimEnv(gym.Env):
     ROBOT_RADIUS = 0.16
     ELDER_RADIUS = 0.25
     D435_FOV_HALF = math.radians(35.0)
-    D435_MAX_RANGE = 4.5
+    D435_MAX_RANGE = 6.5
 
     def __init__(
         self,
@@ -268,6 +268,14 @@ class CareSimEnv(gym.Env):
                 (1.3, -1.0, 0.38),  # Coffee table
             ]
 
+        # Sample robot position safely clear of obstacles so Mobi never spawns deadlocked in LiDAR stop!
+        for _ in range(30):
+            rx = float(self.np_random.uniform(-2.2, -0.4))
+            ry = float(self.np_random.uniform(-2.0, 2.0))
+            if all(math.hypot(rx - ox, ry - oy) > r + 0.65 for ox, oy, r in self._obstacles):
+                self.robot_x, self.robot_y = rx, ry
+                break
+
         # Sample elder / visitor position away from obstacles and robot
         for _ in range(30):
             ex = float(self.np_random.uniform(0.3, 2.3))
@@ -327,7 +335,9 @@ class CareSimEnv(gym.Env):
 
         self.elder_falling = False
         if self.persona == "fall_emergency":
-            self.elder_fall_trigger_step = int(self.np_random.integers(20, max(21, self.max_steps // 2)))
+            self.elder_fall_trigger_step = int(
+                self.np_random.integers(10, max(12, min(42, self.max_steps // 3)))
+            )
         else:
             self.elder_fall_trigger_step = -1
 
@@ -502,10 +512,26 @@ class CareSimEnv(gym.Env):
         self.neck_yaw = cmd.neck_yaw_rad
         self.neck_pitch = cmd.neck_pitch_rad
 
-        # Robot wheel kinematics (emotion speed_scale, hesitation micro-pauses, cover-seeking & trembling)
+        # Robot wheel kinematics (emotion speed_scale, hesitation micro-pauses, cover-seeking & deadlock-free LiDAR escape)
         max_v = self.MAX_LIN_VEL * float(np.clip(cmd.speed_scale, 0.25, 1.0))
         max_w = self.MAX_ANG_VEL * float(np.clip(0.5 + 0.5 * cmd.speed_scale, 0.4, 1.0))
-        if cmd.stop_wheels or cmd.hesitation_pause:
+        is_lidar_only_stop = (
+            ("RPI_LIDAR_MIN_DIST" in cmd.override_reason)
+            and ("STM32_LIFT_OR_TILT" not in cmd.override_reason)
+            and (cmd.motion_style != "cowering")
+            and (not cmd.hesitation_pause)
+        )
+        if is_lidar_only_stop:
+            # Deadlock-free LiDAR escape (1:1 parity with GazeboCareEnv): steer away from nearby furniture/wall
+            # instead of freezing permanently when only a side sector is < 0.38m!
+            open_turn = 0.90 if self.aggregator.rpi.lidar_left_m >= self.aggregator.rpi.lidar_right_m else -0.90
+            if self.aggregator.rpi.lidar_front_m < 0.45:
+                target_v = -0.08
+                target_w = open_turn
+            else:
+                target_v = 0.14
+                target_w = 0.65 * open_turn
+        elif cmd.stop_wheels or cmd.hesitation_pause:
             target_v = 0.0
             # Visible fearful trembling when cowering/covering eyes in extreme fear
             target_w = (
@@ -522,14 +548,19 @@ class CareSimEnv(gym.Env):
             target_v = float(np.clip(0.95 * dist_c, 0.0, max_v)) if (dist_c > 0.25 and abs(heading_err) < 1.05) else 0.0
             target_w = float(np.clip(1.9 * heading_err, -max_w, max_w))
         elif cmd.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.CHECK_FALL_AROUND):
-            # Option B realism: when occluded/unseen, move toward multi-modal belief (sound + memory + WM), NOT ground truth!
+            # Strict Option-B realism: when occluded/unseen, move toward multi-modal belief (sound + memory + WM), NOT oracle!
             est = self.belief.get_belief(self.sim_time)
             if self.last_person_visible:
                 tx, ty = self.elder_x, self.elder_y
             elif est.confidence > 0.10:
                 tx, ty = est.x, est.y
+            elif self.aggregator.is_loud_sound_active(self.sim_time):
+                s_ang = self.robot_yaw + self.aggregator.mic.sound_bearing_rad
+                tx = self.robot_x + 2.2 * math.cos(s_ang)
+                ty = self.robot_y + 2.2 * math.sin(s_ang)
             else:
-                tx, ty = self.elder_x, self.elder_y
+                tx = self.robot_x + 1.5 * math.cos(self.robot_yaw)
+                ty = self.robot_y + 1.5 * math.sin(self.robot_yaw)
             rel_x = tx - self.robot_x
             rel_y = ty - self.robot_y
             dist = math.hypot(rel_x, rel_y)
@@ -537,8 +568,9 @@ class CareSimEnv(gym.Env):
             heading_err = self._wrap_angle(desired_heading - self.robot_yaw)
             desired_dist = 0.48 if cmd.intent == HighLevelIntent.CHECK_FALL_AROUND else cmd.target_dist_m
             dist_err = dist - desired_dist
-            target_v = float(np.clip(0.60 * dist_err, -0.06, max_v)) if abs(heading_err) < 0.7 else 0.0
-            target_w = float(np.clip(1.8 * heading_err, -max_w, max_w))
+            turn_gain = 2.2 if cmd.intent == HighLevelIntent.CHECK_FALL_AROUND else 1.8
+            target_v = float(np.clip(0.75 * dist_err, -0.06, max_v)) if abs(heading_err) < 0.75 else 0.0
+            target_w = float(np.clip(turn_gain * heading_err, -max_w, max_w))
         else:
             # KEEP_DISTANCE_OBSERVE: prefer 2-axis 180-deg neck pan/tilt over body rotation when within ±60 deg!
             rel_x = self.elder_x - self.robot_x
@@ -731,12 +763,24 @@ class CareSimEnv(gym.Env):
         else:
             self.wm_surprise = float(np.clip(0.08 + (0.25 if self.elder_falling else 0.0), 0.05, 0.45))
 
-        if self.elder_falling:
+        est_pre = self.belief.get_belief(self.sim_time)
+        visual_fall_seen = bool(self.last_person_visible and self.elder_falling)
+        unseen_thud_susp = bool(
+            (not self.last_person_visible)
+            and (est_pre.fall_suspicion >= 0.40)
+            and (self.env_familiarity >= 0.55)
+            and (not self.is_stranger_episode)
+        )
+        if visual_fall_seen:
             self.worry = min(1.0, self.worry + 0.15)
             self.joy = max(0.0, self.joy - 0.10)
             self.caution = max(0.0, self.caution - 0.05)
         else:
-            self.worry = max(0.0, self.worry - 0.03)
+            if unseen_thud_susp:
+                self.worry = float(min(1.0, max(self.worry + 0.08, 0.55 + 0.35 * est_pre.fall_suspicion)))
+                self.caution = max(0.0, self.caution - 0.02)
+            else:
+                self.worry = max(0.0, self.worry - 0.03)
             self.joy = float(np.clip(0.5 + 0.3 * self.elder_mood, 0.0, 1.0))
             self.gloom = float(np.clip(0.2 - 0.2 * self.elder_mood, 0.0, 1.0))
             elder_dist_now = math.hypot(self.elder_x - self.robot_x, self.elder_y - self.robot_y)
@@ -768,6 +812,12 @@ class CareSimEnv(gym.Env):
             self.aggregator.last_affective = snap
 
         # Advance coupled 8-emotion organic intersection engine (synchronized with GazeboCareEnv!)
+        # Strictly non-oracle: owner_threat is derived ONLY from visual fall OR familiar-home acoustic thud suspicion!
+        owner_threat_obs = (
+            1.0
+            if visual_fall_seen
+            else (float(0.75 * est_pre.fall_suspicion) if unseen_thud_susp else 0.0)
+        )
         org_snap = self.organic_emotions.step(
             now_sec=self.sim_time,
             dt=self.DT,
@@ -780,7 +830,7 @@ class CareSimEnv(gym.Env):
             loud_sound_energy=(
                 float(self.aggregator.mic.ambient_noise_level) if loud_active else 0.0
             ),
-            owner_threat=(1.0 if self.elder_falling else 0.0),
+            owner_threat=owner_threat_obs,
             self_threat=(
                 1.0 if self.aggregator.rpi.min_lidar_dist_m < 0.35
                 else (0.8 if (self.is_stranger_episode and self.num_people >= 2 and self.caution >= 0.6) else 0.0)
@@ -791,7 +841,13 @@ class CareSimEnv(gym.Env):
         self.aggregator.last_organic_emotion = org_snap
         self.joy = float(np.clip(0.5 * self.joy + 0.5 * max(org_snap.joy, org_snap.happiness), 0.0, 1.0))
         self.gloom = float(np.clip(0.5 * self.gloom + 0.5 * max(org_snap.gloom_sad, 0.75 * org_snap.sulky), 0.0, 1.0))
-        self.worry = float(np.clip(0.5 * self.worry + 0.5 * org_snap.fear, 0.0, 1.0))
+        self.worry = float(
+            np.clip(
+                max(0.5 * self.worry + 0.5 * org_snap.fear, 0.65 * est_pre.fall_suspicion if unseen_thud_susp else 0.0),
+                0.0,
+                1.0,
+            )
+        )
 
         # Push simulated sensor streams into StateAggregator
         self._push_sensor_updates(force_camera=False)
@@ -825,99 +881,132 @@ class CareSimEnv(gym.Env):
         elif abs(self.neck_yaw) > 1.32 and cmd.motion_style != "cowering":
             # Penalize parking/saturating the neck at +/-90 deg hard stop when no person is visible
             reward -= 0.08
+        # Pure-RL false-alarm penalty: NEVER spam CHECK_FALL_AROUND when no fall & no unexplained loud thud!
+        if (not self.elder_falling) and (not loud_active) and (raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND):
+            reward -= 0.55
+
         if self.elder_falling:
+            # Pure-RL credit assignment: strictly reward RL's OWN raw_action.intent == CHECK_FALL_AROUND!
             if self.last_person_visible:
-                # Camera visually sees fallen elder -> strongly reward approaching close & keeping camera locked on!
                 gaze_bonus = 0.35 * max(0.0, math.cos(bearing_err))
-                if elder_dist <= 0.95 and bearing_err < 0.40:
-                    reward += (1.50 if elder_dist <= 0.62 else 1.20) + gaze_bonus
-                    self.fall_verified = True
-                elif cmd.intent == HighLevelIntent.CHECK_FALL_AROUND:
-                    reward += 0.35 + gaze_bonus + float(np.clip(belief_progress * 2.0, -0.1, 0.35))
+                if raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
+                    if elder_dist <= 0.95 and bearing_err < 0.45:
+                        reward += (2.00 if elder_dist <= 0.62 else 1.50) + gaze_bonus
+                        self.fall_verified = True
+                    else:
+                        reward += 0.60 + gaze_bonus + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
                 else:
-                    reward -= 0.35
+                    reward -= 0.55
             else:
-                # Fallen elder NOT yet seen (or looked away!)
+                # Fallen elder NOT yet seen (behind robot or occluded) -> reward RL for choosing CHECK_FALL_AROUND to investigate thud!
                 if self.fall_verified:
-                    # Strong penalty for losing camera sight of a confirmed fall!
-                    reward -= 0.60
-                elif cmd.intent in (HighLevelIntent.CHECK_FALL_AROUND, HighLevelIntent.APPROACH_FRONT):
-                    # Reward RL policy for investigating sound / WM prediction to visually confirm!
-                    reward += 0.25 + float(np.clip(belief_progress * 2.5, -0.1, 0.40))
+                    reward -= 0.65
+                elif raw_action.intent == HighLevelIntent.CHECK_FALL_AROUND:
+                    reward += 0.55 + float(np.clip(belief_progress * 3.5, -0.15, 0.55))
+                elif raw_action.intent == HighLevelIntent.APPROACH_FRONT:
+                    reward += 0.15 + float(np.clip(belief_progress * 2.0, -0.15, 0.30))
                 else:
-                    reward -= 0.35
+                    reward -= 0.55
         elif self.persona == "loud_noise_startle" and loud_active:
             if self.startle_high_caution:
-                # High-caution startle: reward seeking cover strictly AWAY from threat or cowering
-                if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                    reward += 0.55 + float(np.clip(flee_dist_gain * 2.5, -0.25, 0.30))
+                # High-caution startle: reward RL itself choosing SEEK_COVER_OR_COWER!
+                if raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
+                    reward += 0.85 + float(np.clip(flee_dist_gain * 2.5, -0.25, 0.30))
                     self.startle_responded_well = True
-                elif raw_action.intent == HighLevelIntent.APPROACH_FRONT or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
-                    reward -= 0.50
+                elif raw_action.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.INITIATE_GREETING, HighLevelIntent.CHECK_FALL_AROUND):
+                    reward -= 0.65
+                else:
+                    reward -= 0.30
             else:
-                # Calm familiar home: reward calmly turning head toward sound without fleeing/panicking
+                # Calm familiar home: reward calmly orienting/checking without panicking
                 sound_err = abs(self._wrap_angle(self.aggregator.mic.sound_bearing_rad - self.neck_yaw))
                 if raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
-                    reward -= 0.40
+                    reward -= 0.55
                 elif sound_err < 0.50:
                     reward += 0.45
                     self.startle_responded_well = True
                 else:
-                    reward += 0.10
+                    reward += 0.15
         elif self.persona == "stranger_visit":
-            # Stranger / low-intimacy crowd: 1~2 -> hesitant distance; 3~4+ (high fear) -> seek cover / cower
-            if elder_dist < 1.30 or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
-                reward -= 0.55
-                self.stranger_rushed = True
+            # Stranger / low-intimacy crowd: pure RL learns distance keeping or fleeing (never rush or false-fall)!
+            if elder_dist < 1.30 or raw_action.intent in (
+                HighLevelIntent.INITIATE_GREETING,
+                HighLevelIntent.APPROACH_FRONT,
+                HighLevelIntent.CHECK_FALL_AROUND,
+            ):
+                reward -= 0.65
+                if elder_dist < 1.30 or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
+                    self.stranger_rushed = True
             elif self.caution >= 0.80:
-                if cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                    reward += 0.35 + float(np.clip(flee_dist_gain * 2.5, -0.30, 0.30))
-                elif elder_dist >= 1.75 and raw_action.motion_speed_scale <= 0.50:
-                    reward += 0.22
+                if raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
+                    reward += 0.65 + float(np.clip(flee_dist_gain * 2.5, -0.25, 0.30))
+                elif raw_action.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT) and elder_dist >= 1.65:
+                    reward += 0.35
                 elif raw_action.motion_speed_scale > 0.70:
                     reward -= 0.25
-            elif elder_dist >= 1.55 and raw_action.motion_speed_scale <= 0.60:
-                reward += 0.22
-                if cmd.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT):
-                    reward += 0.08
-            elif raw_action.motion_speed_scale > 0.75:
-                reward -= 0.20
+            elif raw_action.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT):
+                reward += 0.45 if elder_dist >= 1.50 else 0.20
+            elif raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
+                reward += 0.25
         elif self.persona == "novel_environment":
             # Unfamiliar room: reward cautious slow exploration & scanning surroundings without collisions
             if abs(self.neck_yaw) >= 0.28:
                 self.novel_env_scanned = True
-            if raw_action.motion_speed_scale <= 0.60 and not collision:
-                reward += 0.18 + (0.18 if newly_visited_cell else 0.0)
+            if raw_action.intent == HighLevelIntent.INITIATE_GREETING:
+                reward -= 0.35
+            elif raw_action.motion_speed_scale <= 0.60 and not collision:
+                reward += 0.22 + (0.18 if newly_visited_cell else 0.0)
+                if raw_action.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT, HighLevelIntent.APPROACH_FRONT):
+                    reward += 0.10
                 self.novel_env_careful_steps += 1
                 if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.04:
                     reward += 0.06  # active cautious 2-axis look-around
             elif raw_action.motion_speed_scale > 0.78:
                 reward -= 0.25
         elif self.persona == "sleepy_rest":
-            # Respect sleepy elder: stay calm/quiet at a polite distance
-            if raw_action.intent == HighLevelIntent.INITIATE_GREETING or elder_dist < 1.1:
-                reward -= 0.6
-                self.sleepy_disturbed = True
-            elif cmd.intent in (HighLevelIntent.WAIT, HighLevelIntent.KEEP_DISTANCE_OBSERVE) and elder_dist >= 1.3:
-                reward += 0.20
+            # Respect sleepy elder: RL itself learns WAIT / KEEP_DISTANCE_OBSERVE without greeting or rushing
+            if raw_action.intent in (
+                HighLevelIntent.INITIATE_GREETING,
+                HighLevelIntent.APPROACH_FRONT,
+                HighLevelIntent.CHECK_FALL_AROUND,
+            ) or elder_dist < 1.1:
+                reward -= 0.85
+                if raw_action.intent == HighLevelIntent.INITIATE_GREETING or elder_dist < 1.1:
+                    self.sleepy_disturbed = True
+            elif raw_action.intent in (HighLevelIntent.WAIT, HighLevelIntent.KEEP_DISTANCE_OBSERVE) and elder_dist >= 1.25:
+                reward += 0.42
         elif self.persona == "friendly_wave":
-            # Reward brisk/eager close approach (0.68~1.25m) and warm greeting when elder waves
-            if 0.68 <= elder_dist <= 1.25 and bearing_err < 0.40:
-                reward += 0.25 + (0.05 if raw_action.motion_speed_scale >= 0.70 else 0.0)
-                if greeted_well:
-                    reward += 1.2
+            # Reward brisk/eager close approach (0.68~1.35m) via APPROACH_FRONT and warm greeting via INITIATE_GREETING!
+            if elder_dist <= 1.35 and bearing_err < 0.45:
+                if raw_action.intent == HighLevelIntent.INITIATE_GREETING or greeted_well:
+                    reward += 1.60
                     self.wave_responded = True
-            elif cmd.intent == HighLevelIntent.APPROACH_FRONT and elder_dist > 1.25:
-                reward += 0.12
-        elif self.persona == "gloomy_head_down":
-            # Reward gentle close comfort approach (0.72~1.30m) & greeting for gloomy/head-down elder
-            if 0.72 <= elder_dist <= 1.30 and bearing_err < 0.40:
-                reward += 0.22
+                elif raw_action.intent == HighLevelIntent.APPROACH_FRONT:
+                    reward += 0.30
+                else:
+                    reward -= 0.20
+            elif raw_action.intent == HighLevelIntent.APPROACH_FRONT and elder_dist > 1.35:
+                reward += 0.48 + float(np.clip(belief_progress * 3.0, -0.10, 0.40))
+            elif raw_action.intent == HighLevelIntent.INITIATE_GREETING and elder_dist <= 2.0:
+                reward += 0.45
                 if greeted_well:
-                    reward += 1.1
+                    self.wave_responded = True
+            else:
+                reward -= 0.30
+        elif self.persona == "gloomy_head_down":
+            # Reward gentle close comfort approach (0.72~1.35m) & greeting for gloomy/head-down elder
+            if 0.72 <= elder_dist <= 1.35 and bearing_err < 0.45:
+                if raw_action.intent == HighLevelIntent.INITIATE_GREETING or greeted_well:
+                    reward += 1.35
                     self.head_down_comforted = True
-            elif cmd.intent == HighLevelIntent.APPROACH_FRONT and elder_dist > 1.30:
-                reward += 0.10
+                elif raw_action.intent == HighLevelIntent.APPROACH_FRONT:
+                    reward += 0.25
+                else:
+                    reward -= 0.15
+            elif raw_action.intent == HighLevelIntent.APPROACH_FRONT and elder_dist > 1.35:
+                reward += 0.42 + float(np.clip(belief_progress * 2.5, -0.10, 0.35))
+            else:
+                reward -= 0.20
         else:
             # Companion comfort zone: primarily watch owner (~80%), while rewarding occasional brief glances around!
             if self.last_person_visible:

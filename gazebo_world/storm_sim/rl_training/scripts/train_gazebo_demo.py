@@ -367,7 +367,13 @@ def run_gazebo_storm_training(
                 ac_opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     actor_loss, critic_loss, ac_metrics = ac.compute_imagination_losses(
-                        wm, tok_seq, h_seq, z_seq
+                        wm,
+                        tok_seq,
+                        h_seq,
+                        z_seq,
+                        real_actions=batch["action"],
+                        real_rewards=batch["reward"],
+                        real_dones=batch["done"],
                     )
                     ac_total = actor_loss + critic_loss
                 scaler.scale(ac_total).backward()
