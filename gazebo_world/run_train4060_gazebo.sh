@@ -160,7 +160,11 @@ export CARE_ROBOT_RL_DIR="${STORM_SIM_DIR}"
 export LIDAR_WANDER_DIR="${LIDAR_PKG_DIR}"
 export STORM_MODEL_DIR="${STORM_MODEL_DIR:-${LIDAR_PKG_DIR}/models/storm}"
 export TURTLEBOT3_MODEL="${TURTLEBOT3_MODEL:-waffle}"
-export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
+# Bind ROS 2 & Gazebo gz-transport strictly to loopback (127.0.0.1) so WSL2 / Wi-Fi drops / VPN changes
+# NEVER trigger "Exception sending a multicast message: Network is unreachable"!
+export ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST"
+export GZ_IP="${GZ_IP:-127.0.0.1}"
+export IGN_IP="${IGN_IP:-127.0.0.1}"
 export GZ_PARTITION="${GZ_PARTITION:-mobi_gz_$(date +%s)_$$}"
 
 PGIDS=()
