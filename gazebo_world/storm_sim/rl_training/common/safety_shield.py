@@ -559,11 +559,20 @@ class SafetyShield:
 
         # Smooth tremble ramp when organic emotion engine is active so Mobi never snaps abruptly from 0.0
         # to violent shaking in 1 tick (preserves instant 0.0 reset on emergency/hazard and stateless unit tests!).
-        # Also embody high organic fear (e.g. seeing scary strangers without an owner fall) visibly via
-        # protective arm-raise (`cover_eyes`), worried/cry face, and smooth trembling WITHOUT overriding RL intent!
+        # STRICT EXTREME-FEAR GATING:
+        # - Initial stranger sighting / non-extreme fear: KEEP existing expressive arm motion (NO cover_eyes,
+        #   NO floor-staring tremble!) while Mobi actively searches for its owner.
+        # - ONLY when `extreme_fear` is True (fear escalated exponentially >= 0.82 without finding owner):
+        #   bow head down staring at floor + visible trembling + protective cover_eyes huddle!
+        # - Beside owner: `extreme_fear` is ALWAYS False!
         org_fear_val = float(getattr(org_pre, "fear", 0.0)) if org_pre is not None else 0.0
         org_happy_val = float(getattr(org_pre, "happiness", 0.0)) if org_pre is not None else 0.0
         org_joy_val = float(getattr(org_pre, "joy", 0.0)) if org_pre is not None else 0.0
+        is_extreme_fear = (
+            bool(getattr(org_pre, "extreme_fear", False))
+            if org_pre is not None
+            else False
+        )
         if (
             org_pre is not None
             and (not is_emergency)
@@ -571,29 +580,31 @@ class SafetyShield:
             and (not is_body_hazard)
             and (not happy_inertia_block)
             and self._panic_mode == "none"
-            and org_fear_val >= 0.52
-            and org_fear_val > max(org_happy_val, org_joy_val)
         ):
-            if org_fear_val >= 0.70 or (org_fear_val >= 0.58 and caution >= 0.76):
+            if is_extreme_fear and org_fear_val > max(org_happy_val, org_joy_val):
                 mood = "worried"
-                intensity = max(intensity, float(np.clip(org_fear_val, 0.75, 1.0)))
-                face = "cry" if (org_fear_val >= 0.80 or caution >= 0.88) else "worried"
+                intensity = max(intensity, float(np.clip(org_fear_val, 0.84, 1.0)))
+                face = "cry" if org_fear_val >= 0.88 else "worried"
                 gesture = "cover_eyes"
                 tremble_intensity = max(
                     tremble_intensity,
-                    float(np.clip((org_fear_val - 0.40) * 1.15, 0.45, 0.92)),
+                    float(np.clip(0.58 + 0.42 * (org_fear_val - 0.82) / 0.18, 0.58, 0.98)),
                 )
-            else:
+                desired_pitch = emo.neck_pitch_rad + float(
+                    np.clip(-0.56 - emo.neck_pitch_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
+                )
+            elif org_fear_val >= 0.48 and org_fear_val > max(org_happy_val, org_joy_val):
+                # Moderate/initial stranger fear: worried face, EXISTING expressive arm motion, ZERO floor-staring tremble!
                 mood = "worried"
-                intensity = max(intensity, float(np.clip(org_fear_val, 0.55, 0.90)))
+                intensity = max(intensity, float(np.clip(org_fear_val, 0.50, 0.82)))
                 if face in ("neutral", "smile", "happy", "love"):
                     face = "worried"
-                if gesture in ("none", "nod", "wave"):
+                if gesture == "cover_eyes":
                     gesture = "flinch"
-                tremble_intensity = max(
-                    tremble_intensity,
-                    float(np.clip((org_fear_val - 0.45) * 0.95, 0.22, 0.52)),
-                )
+                tremble_intensity = 0.0
+            else:
+                # Non-extreme fear (calm/happy/mild wariness) -> never tremble on floor!
+                tremble_intensity = 0.0
 
         if is_emergency or is_body_hazard:
             tremble_intensity = 0.0

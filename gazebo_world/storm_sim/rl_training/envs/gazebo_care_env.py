@@ -999,15 +999,26 @@ class GazeboCareEnv(gym.Env):
         self._last_tremble_intensity = 0.0
         self._last_robot_gesture = "none"
 
-        # Smooth non-teleporting human walking state (elder + visitor_1..3)
+        # Smooth non-teleporting human walking state (elder + visitor_1..3, independent multi-room routines)
         self._elder_walk_wps: list[tuple[float, float]] = []
         self._elder_walk_idx = 0
+        self._elder_dwell_until: float = 0.0
         self._elder_fall_anim = 0.0  # 0.0 (upright) -> 1.0 (lying flat), smooth 0.5s fall animation
         self._visitor_states: list[dict[str, Any]] = [
-            {"name": vname, "x": px, "y": py, "yaw": math.pi, "active": False, "wps": [], "idx": 0}
+            {"name": vname, "x": px, "y": py, "yaw": math.pi, "active": False, "wps": [], "idx": 0, "dwell_until": 0.0, "room": ""}
             for vname, (px, py) in zip(VISITOR_MODELS, self._visitor_park_poses)
         ]
         self._cover_target: tuple[float, float] | None = None
+        # Exponential stranger-fear, owner safe-base & intermittent courage-burst state
+        self._stranger_unfound_sec: float = 0.0
+        self._stranger_alert_active: bool = False
+        self._owner_beside_safe: bool = False
+        self._owner_found_under_fear_rewarded: bool = False
+        self._courage_burst_active: bool = False
+        self._courage_burst_until: float = -10.0
+        self._next_courage_burst_at: float = -10.0
+        self._courage_burst_count: int = 0
+        self._owner_search_goal: tuple[float, float] | None = None
 
         # Multi-room doorway-routing waypoint state (used in plan_home)
         self._waypoints: list[tuple[float, float]] = []
@@ -1505,13 +1516,47 @@ class GazeboCareEnv(gym.Env):
         gx, gy = self.planner.world_to_grid(rx + 2.4 * away_dx, ry + 2.4 * away_dy)
         return self.planner.grid_to_world(gx, gy)
 
+    def _human_spot_clear(
+        self,
+        x: float,
+        y: float,
+        exclude_name: str,
+        min_human_dist: float = 1.05,
+        min_robot_dist: float = 0.65,
+    ) -> bool:
+        """Return True iff (x, y) is collision-free and safely spaced from other humans & robot."""
+        if self.planner is not None:
+            gx, gy = self.planner.world_to_grid(x, y)
+            if self.planner.blocked[self.planner.to_idx(gx, gy)]:
+                return False
+        telem_c = self.backend.get_telemetry()
+        if math.hypot(x - telem_c.robot_x, y - telem_c.robot_y) < min_robot_dist:
+            return False
+        if exclude_name != self.elder_model_name:
+            if math.hypot(x - self.elder_x, y - self.elder_y) < min_human_dist:
+                return False
+        for ov in self._visitor_states:
+            if ov["active"] and ov["name"] != exclude_name:
+                if math.hypot(x - float(ov["x"]), y - float(ov["y"])) < min_human_dist:
+                    return False
+        return True
+
     def _assign_elder_walk_goal(self) -> None:
-        """Pick a new doorway-routed destination room for the elder to walk smoothly toward."""
+        """Pick a new doorway-routed destination room for the elder across ALL rooms (no center clumping!)."""
         if self.planner is None:
             return
-        for _ in range(10):
-            rname, gx, gy = self.active_rooms[int(self.np_random.integers(0, len(self.active_rooms)))]
-            if math.hypot(gx - self.elder_x, gy - self.elder_y) < 1.8:
+        occupied_rooms = {str(v.get("room", "")) for v in self._visitor_states if v["active"]}
+        order = list(range(len(self.active_rooms)))
+        self.np_random.shuffle(order)
+        # Prefer rooms not currently occupied by visitors and at least 2.4m away for realistic house wandering
+        order.sort(key=lambda idx: (1 if self.active_rooms[idx][0] in occupied_rooms else 0))
+        for idx in order:
+            rname, rx0, ry0 = self.active_rooms[idx]
+            gx = rx0 + float(self.np_random.uniform(-0.45, 0.45))
+            gy = ry0 + float(self.np_random.uniform(-0.45, 0.45))
+            if not self._human_spot_clear(gx, gy, self.elder_model_name, min_human_dist=1.0, min_robot_dist=0.55):
+                gx, gy = rx0, ry0
+            if math.hypot(gx - self.elder_x, gy - self.elder_y) < 2.2:
                 continue
             wps = self.planner.plan_path(self.elder_x, self.elder_y, gx, gy, for_fall=False)
             if len(wps) >= 2:
@@ -1520,9 +1565,33 @@ class GazeboCareEnv(gym.Env):
                 self.elder_room = rname
                 return
 
+    def _assign_visitor_walk_goal(self, vst: dict[str, Any]) -> None:
+        """Assign an independent multi-room destination for one visitor (spread across house, never clumped!)."""
+        if self.planner is None:
+            return
+        taken_rooms = {self.elder_room} | {
+            str(ov.get("room", "")) for ov in self._visitor_states if ov["active"] and ov["name"] != vst["name"]
+        }
+        order = list(range(len(self.active_rooms)))
+        self.np_random.shuffle(order)
+        order.sort(key=lambda idx: (1 if self.active_rooms[idx][0] in taken_rooms else 0))
+        for idx in order:
+            rname, rx0, ry0 = self.active_rooms[idx]
+            gx = rx0 + float(self.np_random.uniform(-0.50, 0.50))
+            gy = ry0 + float(self.np_random.uniform(-0.50, 0.50))
+            if not self._human_spot_clear(gx, gy, str(vst["name"]), min_human_dist=1.10, min_robot_dist=0.65):
+                gx, gy = rx0, ry0
+            if math.hypot(gx - float(vst["x"]), gy - float(vst["y"])) < 2.0:
+                continue
+            wps = self.planner.plan_path(float(vst["x"]), float(vst["y"]), gx, gy, for_fall=False)
+            if len(wps) >= 2:
+                vst["wps"], vst["idx"] = wps, 1
+                vst["room"] = rname
+                return
+
     def _step_humans_smoothly(self) -> None:
-        """Advance elder & active visitors smoothly along A* doorway paths (zero teleportation!)."""
-        # 1) Elder locomotion, smooth stand-up, or smooth fall-tilt animation (zero teleportation!)
+        """Advance elder & active visitors smoothly along independent multi-room A* paths with strict Z=0 floor pinning."""
+        # 1) Elder locomotion, smooth stand-up, or smooth fall-tilt animation (zero teleportation, zero sky-floating!)
         if self.elder_falling:
             self._elder_standing_up = False
             if self._elder_fall_anim < 1.0:
@@ -1536,8 +1605,8 @@ class GazeboCareEnv(gym.Env):
                     self.backend.set_entity_pose(
                         self.elder_model_name, self.elder_x, self.elder_y, 0.22 * a, 0.0, 1.52 * a, self.elder_yaw
                     )
-            elif self.step_count % 15 == 0:
-                # Periodically re-pin fallen pose so Gazebo 3D model and Python coords stay 100% locked
+            elif self.step_count % 3 == 0:
+                # Frequently re-pin fallen pose so Gazebo 3D model stays 100% locked to the floor
                 if self.is_plan_home:
                     self.backend.set_entity_pose(
                         self.elder_model_name, self.elder_x, self.elder_y, 0.14, 1.5708, 0.0, self.elder_yaw
@@ -1566,16 +1635,17 @@ class GazeboCareEnv(gym.Env):
             # Keep owner facing Mobi when conversing, calling Mobi's name, or running composite showcase!
             telem_s = self.backend.get_telemetry()
             self.elder_yaw = math.atan2(telem_s.robot_y - self.elder_y, telem_s.robot_x - self.elder_x)
-            if self.step_count % 10 == 0:
+            if self.step_count % 2 == 0:
                 self.backend.set_entity_pose(
                     self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw
                 )
         else:
-            walk_speed = 0.48 if self.active_scenario == "moving_owner_wm" else 0.36  # Realistic walking speed (m/s)
+            walk_speed = 0.48 if self.active_scenario == "moving_owner_wm" else 0.38  # Natural indoor walking speed
             step_dist = walk_speed * self.DT
             if self.is_plan_home and self.planner is not None:
+                moved_elder = False
                 if not self._elder_walk_wps or self._elder_walk_idx >= len(self._elder_walk_wps):
-                    if self.persona != "stranger_visit" or self.step_count % 25 == 0:
+                    if self.sim_time >= self._elder_dwell_until:
                         self._assign_elder_walk_goal()
                 if self._elder_walk_wps and self._elder_walk_idx < len(self._elder_walk_wps):
                     tx, ty = self._elder_walk_wps[self._elder_walk_idx]
@@ -1583,14 +1653,27 @@ class GazeboCareEnv(gym.Env):
                     d = math.hypot(dx, dy)
                     if d < 0.25:
                         self._elder_walk_idx += 1
+                        if self._elder_walk_idx >= len(self._elder_walk_wps):
+                            # Natural pause in arrived room (2.5-5.5s) before walking to another room
+                            self._elder_dwell_until = self.sim_time + float(self.np_random.uniform(2.5, 5.5))
                     else:
                         mv = min(step_dist, d)
-                        self.elder_x += mv * (dx / d)
-                        self.elder_y += mv * (dy / d)
-                        self.elder_yaw = math.atan2(dy, dx)
-                        self.backend.set_entity_pose(
-                            self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw
-                        )
+                        nx = self.elder_x + mv * (dx / d)
+                        ny = self.elder_y + mv * (dy / d)
+                        if self._human_spot_clear(nx, ny, self.elder_model_name, min_human_dist=0.80, min_robot_dist=0.52):
+                            self.elder_x, self.elder_y = nx, ny
+                            self.elder_yaw = math.atan2(dy, dx)
+                            self.backend.set_entity_pose(
+                                self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw
+                            )
+                            moved_elder = True
+                        elif self.step_count % 12 == 0:
+                            # Politely pick another clear destination if path temporarily occupied
+                            self._assign_elder_walk_goal()
+                if (not moved_elder) and self.step_count % 2 == 0:
+                    self.backend.set_entity_pose(
+                        self.elder_model_name, self.elder_x, self.elder_y, 0.0, 0.0, 0.0, self.elder_yaw
+                    )
             else:
                 # Single-room gentle continuous walking (never teleporting)
                 if self.step_count % 15 == 0 and self.np_random.random() < 0.5:
@@ -1608,40 +1691,60 @@ class GazeboCareEnv(gym.Env):
                 else:
                     self.elder_yaw = self._wrap_angle(self.elder_yaw + 1.8)
 
-        # 2) Smooth visitor walking in plan_home (visitors walk through hallway/entrance — no sudden teleporting!)
+        # 2) Independent multi-room visitor walking in plan_home (NEVER clumping in center, NEVER floating in Z!)
         if self.is_plan_home and self.planner is not None:
-            v_step = 0.42 * self.DT
+            v_step = 0.40 * self.DT
             for vst in self._visitor_states:
-                if not vst["wps"] or vst["idx"] >= len(vst["wps"]):
-                    if vst["active"] and self.step_count % 30 == 0:
-                        # Visitors gently stroll around the primary visitor / living-hall area
-                        gx = self.elder_x + float(self.np_random.uniform(-1.0, 1.0))
-                        gy = self.elder_y + float(self.np_random.uniform(-1.0, 1.0))
-                        wps = self.planner.plan_path(vst["x"], vst["y"], gx, gy, for_fall=False)
-                        if len(wps) >= 2:
-                            vst["wps"], vst["idx"] = wps, 1
+                if not vst["active"]:
+                    # Allow departing visitors to finish walking smoothly out to entrance
+                    if vst["wps"] and vst["idx"] < len(vst["wps"]):
+                        tx, ty = vst["wps"][vst["idx"]]
+                        dx, dy = tx - vst["x"], ty - vst["y"]
+                        d = math.hypot(dx, dy)
+                        if d < 0.25:
+                            vst["idx"] += 1
+                        else:
+                            mv = min(v_step, d)
+                            vst["x"] += mv * (dx / d)
+                            vst["y"] += mv * (dy / d)
+                            vst["yaw"] = math.atan2(dy, dx)
+                            self.backend.set_entity_pose(vst["name"], vst["x"], vst["y"], 0.0, 0.0, 0.0, vst["yaw"])
                     continue
-                tx, ty = vst["wps"][vst["idx"]]
-                dx, dy = tx - vst["x"], ty - vst["y"]
-                d = math.hypot(dx, dy)
-                if d < 0.25:
-                    vst["idx"] += 1
-                else:
-                    mv = min(v_step, d)
-                    vst["x"] += mv * (dx / d)
-                    vst["y"] += mv * (dy / d)
-                    vst["yaw"] = math.atan2(dy, dx)
-                    self.backend.set_entity_pose(
-                        vst["name"], vst["x"], vst["y"], 0.0, 0.0, 0.0, vst["yaw"]
-                    )
+
+                moved_v = False
+                if not vst["wps"] or vst["idx"] >= len(vst["wps"]):
+                    if self.sim_time >= float(vst.get("dwell_until", 0.0)) and self.active_scenario != "fear_and_owner_rescue":
+                        self._assign_visitor_walk_goal(vst)
+                if vst["wps"] and vst["idx"] < len(vst["wps"]):
+                    tx, ty = vst["wps"][vst["idx"]]
+                    dx, dy = tx - vst["x"], ty - vst["y"]
+                    d = math.hypot(dx, dy)
+                    if d < 0.25:
+                        vst["idx"] += 1
+                        if vst["idx"] >= len(vst["wps"]):
+                            vst["dwell_until"] = self.sim_time + float(self.np_random.uniform(2.2, 5.2))
+                    else:
+                        mv = min(v_step, d)
+                        nx = float(vst["x"]) + mv * (dx / d)
+                        ny = float(vst["y"]) + mv * (dy / d)
+                        if self._human_spot_clear(nx, ny, str(vst["name"]), min_human_dist=0.85, min_robot_dist=0.55):
+                            vst["x"], vst["y"] = nx, ny
+                            vst["yaw"] = math.atan2(dy, dx)
+                            self.backend.set_entity_pose(vst["name"], vst["x"], vst["y"], 0.0, 0.0, 0.0, vst["yaw"])
+                            moved_v = True
+                        elif self.step_count % 14 == 0:
+                            self._assign_visitor_walk_goal(vst)
+                if (not moved_v) and self.step_count % 2 == 0:
+                    # Strictly re-pin stationary visitors to Z=0.0 so DART never floats them!
+                    self.backend.set_entity_pose(vst["name"], vst["x"], vst["y"], 0.0, 0.0, 0.0, vst["yaw"])
 
     def _place_3d_visitors(self, base_x: float, base_y: float, base_yaw: float, walk_in: bool = False) -> None:
-        """Configure (num_people - 1) additional 3D visitor mannequins in plan_home.world.
-        When `walk_in=True` (continuous sim), visitors walk naturally from the front entrance hallway
-        instead of teleporting into the room!"""
+        """Configure (num_people - 1) additional 3D visitor mannequins distributed across rooms (ZERO clumping!)."""
         if not self.is_plan_home:
             return
-        offsets = ((0.65, 0.45), (-0.65, 0.45), (0.0, 0.85))
+        # Non-overlapping personal-space offsets ONLY for explicit stranger-crowd scenarios;
+        # ordinary multi-room episodes scatter visitors across COMPLETELY DISTINCT rooms!
+        crowd_offsets = ((0.88, 0.48), (-0.88, 0.48), (0.0, 0.98))
         entrance_spots = (
             ((-4.60, -4.10), (-3.80, -4.10), (-4.20, -3.60))
             if self.is_unseen_studio
@@ -1649,16 +1752,44 @@ class GazeboCareEnv(gym.Env):
         )
         park_x_thresh = 7.2 if self.is_unseen_studio else 8.0
         active_extra = max(0, min(len(VISITOR_MODELS), self.num_people - 1))
+        keep_grouped = (
+            self.active_scenario in ("stranger_crowd", "face_id_and_flee")
+            or (self.persona == "stranger_visit" and self.person_id_label == "unknown")
+        )
+
+        used_rooms = {self.elder_room}
+        room_candidates = [r for r in self.active_rooms if r[0] != self.elder_room]
+        if (not keep_grouped) and active_extra > 0:
+            self.np_random.shuffle(room_candidates)
+
         for i, vst in enumerate(self._visitor_states):
             if i < active_extra:
-                tx = base_x + offsets[i][0]
-                ty = base_y + offsets[i][1]
-                if self.planner is not None:
-                    gx, gy = self.planner.world_to_grid(tx, ty)
-                    if self.planner.blocked[self.planner.to_idx(gx, gy)] or not self.planner.has_clear_wall_sight(
-                        base_x, base_y, tx, ty
-                    ):
-                        tx, ty = base_x + offsets[i][0] * 0.45, base_y + offsets[i][1] * 0.45
+                chosen_room = ""
+                if keep_grouped:
+                    tx = base_x + crowd_offsets[i][0]
+                    ty = base_y + crowd_offsets[i][1]
+                    if self.planner is not None:
+                        gx, gy = self.planner.world_to_grid(tx, ty)
+                        if self.planner.blocked[self.planner.to_idx(gx, gy)] or not self.planner.has_clear_wall_sight(
+                            base_x, base_y, tx, ty
+                        ):
+                            tx = base_x + crowd_offsets[i][0] * 0.60
+                            ty = base_y + crowd_offsets[i][1] * 0.60
+                else:
+                    # Distribute each active visitor into a DIFFERENT room across the house!
+                    tx, ty = base_x + crowd_offsets[i][0], base_y + crowd_offsets[i][1]
+                    for rname, rx0, ry0 in room_candidates:
+                        if rname in used_rooms:
+                            continue
+                        if math.hypot(rx0 - base_x, ry0 - base_y) < 1.6:
+                            continue
+                        tx, ty = rx0, ry0
+                        chosen_room = rname
+                        used_rooms.add(rname)
+                        break
+
+                vst["room"] = chosen_room
+                vst["dwell_until"] = self.sim_time + (2.0 + 0.75 * i)
                 if walk_in and self.planner is not None:
                     # Start at entrance only if currently parked outside; otherwise walk smoothly from current pos!
                     if vst["x"] > park_x_thresh:
@@ -1674,6 +1805,7 @@ class GazeboCareEnv(gym.Env):
                     vst["wps"], vst["idx"] = [], 0
                     self.backend.set_entity_pose(vst["name"], tx, ty, 0.0, 0.0, 0.0, base_yaw)
             else:
+                vst["room"] = ""
                 if walk_in and vst["active"] and self.planner is not None:
                     # Walk smoothly back toward the front entrance instead of vanishing instantly
                     vst["active"] = False
@@ -1764,8 +1896,19 @@ class GazeboCareEnv(gym.Env):
         self._online_wm_surprise = None
         self._elder_walk_wps = []
         self._elder_walk_idx = 0
+        self._elder_dwell_until = 0.0
         was_fallen = self.elder_falling or self._elder_fall_anim > 0.0
         self._cover_target = None
+        self._stranger_unfound_sec = 0.0
+        self._stranger_alert_active = False
+        self._owner_beside_safe = False
+        self._last_owner_seen_sec = -999.0
+        self._owner_found_under_fear_rewarded = False
+        self._courage_burst_active = False
+        self._courage_burst_until = -10.0
+        self._next_courage_burst_at = -10.0
+        self._courage_burst_count = 0
+        self._owner_search_goal = None
         self._lidar_stop_ticks = 0
         self._prev_person_visible = False
         self._prev_belief_dist = None
@@ -1889,6 +2032,21 @@ class GazeboCareEnv(gym.Env):
             self.elder_mood = 0.45
         else:
             self.elder_mood = float(self.np_random.uniform(-0.4, 0.6))
+            req_n_other = eff_opts.get("num_people")
+            if req_n_other is not None:
+                self.num_people = int(np.clip(int(req_n_other), 1, 4))
+                self.person_id_label = "elder_01"
+            # In automatic multi-room episodes (not explicit 1-person unit-test personas), roam 1~2 independent
+            # visitors in OTHER rooms while keeping elder_01 as trusted owner (is_stranger_episode stays False)!
+            elif (
+                self.is_plan_home
+                and scenario == "auto"
+                and (req_persona is None or self.continuous_sim)
+                and self.persona in ("fall_emergency", "normal_chat")
+                and float(self.np_random.random()) < 0.45
+            ):
+                self.num_people = int(self.np_random.choice([2, 3]))
+                self.person_id_label = "elder_01"
 
         # Continuous non-teleporting mode (live Gazebo): NEVER teleport robot or elder — even on Episode 1!
         # Start directly from wherever TurtleBot3 Waffle and elderly_person spawned in the world.
@@ -2041,8 +2199,8 @@ class GazeboCareEnv(gym.Env):
                     self.backend.set_entity_pose(vst["name"], sx, sy, 0.0, 0.0, 0.0, syaw)
                 else:
                     vst["active"] = False
-            self.elder_fall_trigger_step = 125
-            self._showcase_caption = "[1/4 외부인 공포] 낯선 사람 2명 대면 → 공포(눈 가림·떨림)"
+            self.elder_fall_trigger_step = 150
+            self._showcase_caption = "[1/4 외부인 대면→주인탐색→극단공포] 처음엔 기존 팔 모션+주인탐색 → 못찾으면 지수적 공포(바닥+떨림+용기)"
         elif self.persona == "fall_emergency":
             hi = max(16, min(40, self.max_steps // 3))
             self.elder_fall_trigger_step = int(self.np_random.integers(12, max(13, hi)))
@@ -2094,7 +2252,7 @@ class GazeboCareEnv(gym.Env):
             "주인 옆 안정 상태 — 행복/평온"
             if scenario == "emotion_showcase"
             else (
-                "[1/4 외부인 공포] 낯선 사람 2명 대면 → 공포(눈 가림·떨림)"
+                "[1/4 외부인 대면→주인탐색→극단공포] 처음엔 기존 팔 모션+주인탐색 → 못찾으면 지수적 공포(바닥+떨림+용기)"
                 if scenario == "fear_and_owner_rescue"
                 else ""
             )
@@ -2454,15 +2612,65 @@ class GazeboCareEnv(gym.Env):
                 ):
                     spotted_strangers += 1
         soc_buf_emo = float(getattr(self.aggregator.last_affective, "social_buffer", 0.0))
+
+        # Safe-base owner presence check (strictly vision-memory based — NO oracle!):
+        # - Beside owner (NOT fallen) -> NEVER extreme fear; finding owner immediately breaks extreme fear!
+        # - Brief sideways glance (<= 4.0s after visually seeing owner within 2.6m) keeps safe-base intact!
+        # - Stranger spotted WITHOUT owner beside -> accumulate `stranger_unfound_sec` so fear escalates exponentially!
+        owner_is_elder = (self.person_id_label == "elder_01")
+        elder_dist_emo = math.hypot(self.elder_x - telem.robot_x, self.elder_y - telem.robot_y)
+        if owner_is_elder and (not self.elder_falling) and self._last_elder_visible:
+            self._last_owner_seen_sec = self.sim_time
+        owner_recently_seen_beside = bool(
+            owner_is_elder
+            and (not self.elder_falling)
+            and elder_dist_emo <= 2.6
+            and (self.sim_time - self._last_owner_seen_sec) <= 4.0
+        )
+        owner_seen_safe = bool(
+            owner_is_elder
+            and (not self.elder_falling)
+            and self._last_elder_visible
+            and elder_dist_emo <= 3.0
+        )
+        owner_beside_safe = bool(
+            owner_seen_safe
+            or owner_recently_seen_beside
+            or ((not self.elder_falling) and soc_buf_emo >= 0.55 and (not self.is_stranger_episode or owner_is_elder))
+        )
+        self._owner_beside_safe = owner_beside_safe
+        if owner_beside_safe:
+            was_scared_without_owner = (
+                self._stranger_unfound_sec >= 0.5
+                or self.organic_emotions.last_snapshot.extreme_fear
+                or float(self.organic_emotions.last_snapshot.fear) >= 0.62
+            )
+            if was_scared_without_owner:
+                self.organic_emotions.break_extreme_fear_on_owner_found()
+            if self.caution > 0.52:
+                self.caution = 0.52
+                self.affective.reset(init_caution=self.caution, init_confidence=max(self.last_activity_confidence, 0.55))
+            self._stranger_unfound_sec = 0.0
+            self._stranger_alert_active = False
+            self._courage_burst_active = False
+        elif spotted_strangers >= 1:
+            self._stranger_alert_active = True
+            self._stranger_unfound_sec += self.DT
+        elif self._stranger_alert_active and (self.is_stranger_episode or self.num_people >= 2):
+            # Already encountered stranger and still searching house without finding owner -> fear keeps building!
+            self._stranger_unfound_sec += 0.90 * self.DT
+        else:
+            self._stranger_unfound_sec = max(0.0, self._stranger_unfound_sec - 0.50 * self.DT)
+
         stranger_self_threat = 0.0
-        if (not visual_fall_seen) and (
+        if (not visual_fall_seen) and (not owner_beside_safe) and (
             spotted_strangers >= 1
+            or self._stranger_alert_active
             or ((self.is_stranger_episode or (self.persona == "stranger_visit" and self.intimacy < 0.35)) and self.caution >= 0.48)
         ):
             eff_n = max(spotted_strangers, self.num_people if self.is_stranger_episode else 1)
             base_st = 0.58 if eff_n <= 1 else (0.82 if eff_n == 2 else 0.95)
-            # Only escalate stranger self_threat when caution/unfamiliarity warrants wariness (social_buffer soothes!)
-            if self.caution >= 0.48 or spotted_strangers >= 1:
+            if self.caution >= 0.48 or spotted_strangers >= 1 or self._stranger_alert_active:
                 stranger_self_threat = float(np.clip(base_st * (1.0 - 0.68 * soc_buf_emo), 0.0, 1.0))
 
         owner_threat = (
@@ -2471,7 +2679,7 @@ class GazeboCareEnv(gym.Env):
             else (
                 float(0.75 * belief_now.fall_suspicion)
                 if unseen_thud_susp
-                else (0.55 if (self.is_stranger_episode and self.num_people >= 3) else 0.0)
+                else (0.40 if (self.is_stranger_episode and self.num_people >= 3 and not owner_beside_safe) else 0.0)
             )
         )
         self_threat = float(
@@ -2503,6 +2711,8 @@ class GazeboCareEnv(gym.Env):
             self_threat=self_threat,
             identity_mismatch=bool(self.aggregator.camera.identity_mismatch),
             call_idle_sec=self._owner_call_idle_sec if (self._owner_call_stage == "interacting" and not self._owner_call_followup_received) else 0.0,
+            stranger_unfound_sec=self._stranger_unfound_sec,
+            owner_beside_safe=owner_beside_safe,
             stochastic=True,
         )
         self.aggregator.last_organic_emotion = org_snap
@@ -2534,11 +2744,42 @@ class GazeboCareEnv(gym.Env):
         telem = self.backend.get_telemetry()
         self.neck_yaw = cmd.neck_yaw_rad
         self.neck_pitch = cmd.neck_pitch_rad
-        cover_eyes_now = (cmd.robot_gesture == "cover_eyes") or (cmd.motion_style == "cowering")
-        tremble_now = float(cmd.tremble_intensity)
+
+        # Intermittent courage bursts during EXTREME fear so Mobi lifts head & keeps searching for its owner!
+        org_step = self.organic_emotions.last_snapshot
+        is_extreme_fear_now = bool(
+            org_step.extreme_fear
+            and (not self._owner_beside_safe)
+            and not (self.elder_falling and cmd.intent == HighLevelIntent.CHECK_FALL_AROUND)
+        )
+        if not is_extreme_fear_now:
+            self._courage_burst_active = False
+            self._next_courage_burst_at = self.sim_time + float(self.np_random.uniform(1.8, 2.6))
+        else:
+            if self._courage_burst_active:
+                if self.sim_time >= self._courage_burst_until:
+                    self._courage_burst_active = False
+                    self._next_courage_burst_at = self.sim_time + float(self.np_random.uniform(2.4, 3.4))
+            elif self.sim_time >= self._next_courage_burst_at:
+                self._courage_burst_active = True
+                self._courage_burst_count += 1
+                self._courage_burst_until = self.sim_time + float(self.np_random.uniform(2.2, 3.2))
+
+        # Floor-staring & cover_eyes tremble ONLY in extreme fear (and paused during courage bursts so Mobi looks up!)
+        cover_eyes_now = bool(
+            ((cmd.robot_gesture == "cover_eyes") or (cmd.motion_style == "cowering") or is_extreme_fear_now)
+            and (not self._courage_burst_active)
+            and (not self._owner_beside_safe)
+            and not (self.elder_falling and cmd.intent == HighLevelIntent.CHECK_FALL_AROUND)
+        )
+        tremble_now = (
+            float(cmd.tremble_intensity) * (0.35 if self._courage_burst_active else 1.0)
+            if (is_extreme_fear_now or cmd.motion_style == "cowering")
+            else 0.0
+        )
         self._last_cover_eyes = cover_eyes_now
         self._last_tremble_intensity = tremble_now
-        self._last_robot_gesture = cmd.robot_gesture
+        self._last_robot_gesture = "none" if (self._courage_burst_active and cmd.robot_gesture == "cover_eyes") else cmd.robot_gesture
         shiver_yaw = (
             float(0.12 * tremble_now * math.sin(self.sim_time * 24.0)) if tremble_now >= 0.14 else 0.0
         )
@@ -2736,7 +2977,7 @@ class GazeboCareEnv(gym.Env):
                         self._explore_left_count += 1
                     else:
                         self._explore_right_count += 1
-                    self._explore_scan_target_yaw = float(side * self.np_random.uniform(0.32, 1.05))
+                    self._explore_scan_target_yaw = float(side * self.np_random.uniform(0.28, 0.82))
                 self._explore_scan_target_pitch = float(self.np_random.uniform(-0.14, 0.10))
                 self._explore_scan_hold_until = self.sim_time + float(self.np_random.uniform(1.6, 3.0))
             scan_step_y = float(np.clip(self._explore_scan_target_yaw - self.neck_yaw, -0.22, 0.22))
@@ -2803,7 +3044,12 @@ class GazeboCareEnv(gym.Env):
                         NECK_YAW_LIMIT_RAD,
                     )
                 )
-        elif unverified_spotted and not cover_eyes_now and perc_pre is not None:
+        elif (
+            unverified_spotted
+            and not cover_eyes_now
+            and perc_pre is not None
+            and not (self._stranger_alert_active and self._stranger_unfound_sec >= 1.2 and not self._owner_beside_safe)
+        ):
             self._companion_glance_until_sec = -10.0
             self._last_gaze_behavior = "face_check"
             # Prefer moving 2-axis neck servos (yaw +/-90, pitch -35..+30 deg CAD) rather than spinning chassis!
@@ -2933,6 +3179,12 @@ class GazeboCareEnv(gym.Env):
                 # Neither owner visible nor WM belief confident -> balanced 50/50 L/R search scan!
                 self._last_gaze_behavior = "explore_scan"
                 _apply_balanced_explore_scan()
+        elif self._courage_burst_active:
+            # Summoning courage in extreme fear: LIFT head off the floor & actively scan rooms for owner!
+            self._last_gaze_behavior = "courage_scan"
+            _apply_balanced_explore_scan()
+            lift_step = float(np.clip(0.08 - self.neck_pitch, -0.22, 0.22))
+            self.neck_pitch = float(np.clip(self.neck_pitch + lift_step, NECK_PITCH_MIN_RAD, NECK_PITCH_MAX_RAD))
         elif cover_eyes_now:
             # Cowering huddle: smoothly center head forward & deeply bowed (NEVER twisted -90 deg right!)
             self._last_gaze_behavior = "cower_tuck"
@@ -2968,15 +3220,28 @@ class GazeboCareEnv(gym.Env):
             )
         )
         # In multi-room plan_home, calm WAIT allows RL-paced roaming/tracking within the active phase
-        allow_phase_motion = (
+        # Also allow movement during a courage burst in extreme fear so Mobi actively searches for its owner!
+        courage_override_move = (
             self.is_plan_home
-            and cmd.intent == HighLevelIntent.WAIT
-            and not cmd.override_reason
-            and not cmd.hesitation_pause
-            and cmd.motion_style != "cowering"
-            and (
-                self.activity_phase in ("explore", "return_to_owner", "owner_call_seek", "owner_call_interact")
-                or (self.activity_phase == "companion" and not self.last_person_visible)
+            and self._courage_burst_active
+            and self._stranger_alert_active
+            and (not self._owner_beside_safe)
+            and ("RPI_LIDAR_MIN_DIST" not in cmd.override_reason)
+            and ("STM32_LIFT_OR_TILT" not in cmd.override_reason)
+        )
+        allow_phase_motion = (
+            courage_override_move
+            or (
+                self.is_plan_home
+                and cmd.intent == HighLevelIntent.WAIT
+                and not cmd.override_reason
+                and not cmd.hesitation_pause
+                and cmd.motion_style != "cowering"
+                and (
+                    self.activity_phase in ("explore", "return_to_owner", "owner_call_seek", "owner_call_interact")
+                    or (self.activity_phase == "companion" and not self.last_person_visible)
+                    or (self._stranger_alert_active and not self._owner_beside_safe)
+                )
             )
         )
 
@@ -3008,7 +3273,7 @@ class GazeboCareEnv(gym.Env):
                 ang_z = 0.65 * open_turn
             self._last_replan_step = -100
             self._belief_neck_sweep_ticks = 0
-        elif (cmd.stop_wheels and not allow_phase_motion) or cmd.hesitation_pause:
+        elif (cmd.stop_wheels and not allow_phase_motion) or (cmd.hesitation_pause and not courage_override_move):
             lin_x = 0.0
             ang_z = (
                 float(0.32 * cmd.tremble_intensity * math.sin(self.sim_time * 18.0))
@@ -3016,7 +3281,7 @@ class GazeboCareEnv(gym.Env):
                 else 0.0
             )
             self._belief_neck_sweep_ticks = 0
-        elif cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER:
+        elif cmd.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not courage_override_move:
             # Flee STRICTLY in the opposite direction away from the perceived threat (or acoustic bang)!
             if perc_pre is not None and perc_pre.primary is not None:
                 threat_x, threat_y = perc_pre.primary.x, perc_pre.primary.y
@@ -3092,6 +3357,7 @@ class GazeboCareEnv(gym.Env):
                 and perc_pre.primary is not None
                 and self.activity_phase not in ("owner_call_seek", "owner_call_interact")
                 and not (cmd.intent == HighLevelIntent.CHECK_FALL_AROUND and (self.elder_falling or belief.fall_suspicion >= 0.45))
+                and not (self._stranger_alert_active and not self._owner_beside_safe)
             ):
                 # Non-oracle wary observation: keep safe distance while 2-axis neck inspects face (NO spinning!)
                 self._belief_neck_sweep_ticks = 0
@@ -3103,6 +3369,57 @@ class GazeboCareEnv(gym.Env):
                     lin_x = 0.0
                 # Only gently align body if target is outside comfortable neck range (prefer neck over body turn!)
                 ang_z = float(np.clip(0.85 * heading_err, -max_w * 0.5, max_w * 0.5)) if abs(heading_err) > 0.85 else 0.0
+            elif (
+                self._stranger_alert_active
+                and (not self._owner_beside_safe)
+                and self.activity_phase not in ("owner_call_seek", "owner_call_interact")
+                and not (cmd.intent == HighLevelIntent.CHECK_FALL_AROUND and (self.elder_falling or belief.fall_suspicion >= 0.45))
+            ):
+                # Upon recognizing a stranger without owner nearby: actively seek the owner across the house!
+                # - Initial moderate fear OR extreme-fear courage burst -> brisk owner search with normal expressive arms!
+                # - Extreme fear (between courage bursts) -> bow head & tremble while STILL creeping toward owner's direction!
+                self._belief_neck_sweep_ticks = 0
+                if (
+                    self._owner_search_goal is None
+                    or math.hypot(self._owner_search_goal[0] - telem.robot_x, self._owner_search_goal[1] - telem.robot_y) < 0.65
+                    or (self.step_count - self._last_replan_step) >= 24
+                ):
+                    if belief.confidence >= 0.25 and (
+                        perc_pre is None
+                        or perc_pre.primary is None
+                        or math.hypot(belief.x - perc_pre.primary.x, belief.y - perc_pre.primary.y) >= 1.2
+                    ):
+                        self._owner_search_goal = (belief.x, belief.y)
+                    else:
+                        # Pick least-recently-visited room away from any visible stranger!
+                        str_x = perc_pre.primary.x if (perc_pre is not None and perc_pre.primary is not None) else telem.robot_x
+                        str_y = perc_pre.primary.y if (perc_pre is not None and perc_pre.primary is not None) else telem.robot_y
+                        best_rm = max(
+                            self.active_rooms,
+                            key=lambda r: (
+                                (self.sim_time - self._room_last_visit.get(r[0], -999.0))
+                                + 2.5 * math.hypot(r[1] - str_x, r[2] - str_y)
+                            ),
+                        )
+                        self._owner_search_goal = (best_rm[1], best_rm[2])
+                    self._plan_doorway_path(
+                        telem.robot_x, telem.robot_y, self._owner_search_goal[0], self._owner_search_goal[1], for_fall=False
+                    )
+                    self._last_replan_step = self.step_count
+                seek_v = (
+                    0.22
+                    if (not is_extreme_fear_now or self._courage_burst_active)
+                    else 0.08
+                )
+                lin_x, ang_z = self._follow_waypoints_vel(
+                    telem, min(max_v, seek_v) if is_extreme_fear_now and not self._courage_burst_active else seek_v,
+                    max_w, 0.55, self._owner_search_goal,
+                )
+                self._last_patrol_mode = (
+                    "courage_seek_owner"
+                    if self._courage_burst_active
+                    else ("extreme_fear_seek_owner" if is_extreme_fear_now else "stranger_seek_owner")
+                )
             elif (
                 cmd.intent in (HighLevelIntent.APPROACH_FRONT, HighLevelIntent.CHECK_FALL_AROUND)
                 and (belief.confidence >= 0.15 or self.aggregator.is_loud_sound_active(self.sim_time))
@@ -3325,6 +3642,9 @@ class GazeboCareEnv(gym.Env):
                 expr_y_scale, expr_p_scale = 0.85, 0.90
             else:
                 expr_y_scale, expr_p_scale = 0.55, 0.65
+        elif self._courage_burst_active:
+            # Keep head lifted off floor during courage burst so fear pitch doesn't pull it back down to -35 deg!
+            expr_y_scale, expr_p_scale = 0.50, 0.15
         elif cover_eyes_now:
             expr_y_scale, expr_p_scale = 0.25, 0.45
         elif self.activity_phase in ("owner_call_seek", "owner_call_interact"):
@@ -3452,6 +3772,7 @@ class GazeboCareEnv(gym.Env):
                 self._online_wm_surprise = 0.92
                 self.num_people = 3
                 self.is_stranger_episode = True
+                self.person_id_label = "unknown"
                 if cyc == 194:
                     snd_side = 1.0 if float(self.np_random.random()) < 0.5 else -1.0
                     self.aggregator.record_loud_sound(
@@ -3468,6 +3789,7 @@ class GazeboCareEnv(gym.Env):
                 # Stage 8: Strangers depart + warm soothing -> natural smooth de-escalation back into joy + happiness
                 self.num_people = 1
                 self.is_stranger_episode = False
+                self.person_id_label = "elder_01"
                 self._online_wm_surprise = None
                 self.wm_surprise = 0.06
                 self.aggregator.mic.sudden_loud_sound = False
@@ -3483,14 +3805,15 @@ class GazeboCareEnv(gym.Env):
                 self._last_social_event = "petting"
                 self._showcase_caption = "[9/9 행복 회복] 쓰다듬음·위로 → 점진적 진정·기쁨+행복 복귀"
 
-        # Composite 4-stage demo: Stranger Fear -> Owner Calls "모비야!" -> Owner Falls near Strangers -> Recovery!
+        # Composite 4-stage demo: Stranger Fear (initial seek -> exponential extreme fear + courage burst) ->
+        # Owner Calls "모비야!" (breaks extreme fear!) -> Owner Falls near Strangers -> Recovery!
         if self.active_scenario == "fear_and_owner_rescue":
-            if self.step_count == 56:
+            if self.step_count == 88:
                 self.trigger_name_call(text="모비야! 괜찮아 이리 와!", caller_hint_id="elder_01")
-                self._showcase_caption = "[2/4 공포 중 주인 호명] '모비야! 괜찮아 이리 와!' → 공포 완화·주인 찾아가기"
-            elif self.step_count == 125:
+                self._showcase_caption = "[2/4 극단공포 중 주인 호명] '모비야! 이리 와!' → 극단공포 해제·주인 찾아가기"
+            elif self.step_count == 150:
                 self._showcase_caption = "[3/4 외부인 동반 주인 낙상] 낯선 사람 앞에서도 쓰러진 주인 최우선 확인!"
-            elif self.step_count == 200:
+            elif self.step_count == 215:
                 self.elder_falling = False
                 self._elder_standing_up = True
                 self.fall_confirmed_active = False
@@ -3806,6 +4129,20 @@ class GazeboCareEnv(gym.Env):
             ):
                 reward -= 0.55
 
+        # Reward finding owner during stranger fear (escaping extreme fear into owner safe-base!)
+        if (
+            self._owner_beside_safe
+            and self.is_stranger_episode
+            and (not self.elder_falling)
+            and (not self._owner_found_under_fear_rewarded)
+            and self.step_count >= 5
+        ):
+            reward += 2.20
+            self._owner_found_under_fear_rewarded = True
+        elif self._stranger_alert_active and (not self._owner_beside_safe) and (not self.elder_falling):
+            if belief_progress > 0.015:
+                reward += float(np.clip(belief_progress * 2.2, 0.0, 0.35))
+
         self._prev_person_visible = self.last_person_visible
         self._prev_belief_dist = belief_dist
         self._prev_threat_dist = threat_dist_now
@@ -3864,18 +4201,19 @@ class GazeboCareEnv(gym.Env):
             )
         if self.is_plan_home:
             park_x_lim = 7.2 if self.is_unseen_studio else 8.0
+            visitor_is_stranger = bool(self.is_stranger_episode or self.person_id_label == "elder_01")
             for idx, vst in enumerate(self._visitor_states):
                 if not vst["active"] or vst["x"] > park_x_lim:
                     continue
                 scene_people.append(
                     ScenePersonTruth(
                         slot_key=str(vst["name"]),
-                        true_person_id=("unknown" if self.is_stranger_episode else f"visitor_0{idx + 1}"),
+                        true_person_id=("unknown" if visitor_is_stranger else f"visitor_0{idx + 1}"),
                         x=float(vst["x"]),
                         y=float(vst["y"]),
                         yaw=float(vst["yaw"]),
                         is_falling=False,
-                        is_stranger=self.is_stranger_episode,
+                        is_stranger=visitor_is_stranger,
                         active=True,
                     )
                 )
@@ -4132,6 +4470,11 @@ class GazeboCareEnv(gym.Env):
             "robot_gesture": self._last_robot_gesture,
             "cover_eyes": self._last_cover_eyes,
             "tremble_intensity": round(self._last_tremble_intensity, 3),
+            "extreme_fear": bool(self.organic_emotions.last_snapshot.extreme_fear),
+            "courage_burst_active": bool(self._courage_burst_active),
+            "courage_burst_count": int(self._courage_burst_count),
+            "stranger_unfound_sec": round(self._stranger_unfound_sec, 2),
+            "owner_beside_safe": bool(self._owner_beside_safe),
             "neck_yaw_deg": round(math.degrees(neck_yaw_eff), 1),
             "neck_pitch_deg": round(math.degrees(neck_pitch_eff), 1),
             "arm_pose_deg": [round(math.degrees(a), 1) for a in self._last_arm_pose],

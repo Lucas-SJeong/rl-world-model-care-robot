@@ -366,30 +366,31 @@
       <link name="body">
         <kinematic>true</kinematic>
         <gravity>false</gravity>
+        <velocity_decay><linear>1.0</linear><angular>1.0</angular></velocity_decay>
         <inertial>
           <pose>0 0 0.78 0 0 0</pose>
-          <mass>60.0</mass>
+          <mass>80.0</mass>
           <inertia>
-            <ixx>12.0</ixx><iyy>12.0</iyy><izz>2.0</izz>
+            <ixx>16.0</ixx><iyy>16.0</iyy><izz>3.0</izz>
             <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
           </inertia>
         </inertial>
-        <!-- 발(안정적인 기립 지지) -->
-        <collision name="feet_c"><pose>0 0 0.04 0 0 0</pose><geometry><box><size>0.28 0.36 0.08</size></box></geometry></collision>
+        <!-- 발(안정적인 기립 지지, collide_without_contact로 물리 튕김/부유 원천 차단 + LiDAR 감지 유지) -->
+        <collision name="feet_c"><pose>0 0 0.04 0 0 0</pose><geometry><box><size>0.28 0.36 0.08</size></box></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="feet_v"><pose>0 0 0.04 0 0 0</pose><geometry><box><size>0.26 0.34 0.08</size></box></geometry><material><ambient>0.22 0.22 0.25 1</ambient><diffuse>0.22 0.22 0.25 1</diffuse></material></visual>
         <!-- 다리 -->
-        <collision name="leg_l_c"><pose>0 0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry></collision>
+        <collision name="leg_l_c"><pose>0 0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="leg_l_v"><pose>0 0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry><material><ambient>0.24 0.30 0.42 1</ambient><diffuse>0.24 0.30 0.42 1</diffuse></material></visual>
-        <collision name="leg_r_c"><pose>0 -0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry></collision>
+        <collision name="leg_r_c"><pose>0 -0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="leg_r_v"><pose>0 -0.09 0.44 0 0 0</pose><geometry><cylinder><radius>0.065</radius><length>0.74</length></cylinder></geometry><material><ambient>0.24 0.30 0.42 1</ambient><diffuse>0.24 0.30 0.42 1</diffuse></material></visual>
         <!-- 상체(붉은 계열 조끼로 시인성 확보) -->
-        <collision name="torso_c"><pose>0 0 1.10 0 0 0</pose><geometry><box><size>0.22 0.36 0.58</size></box></geometry></collision>
+        <collision name="torso_c"><pose>0 0 1.10 0 0 0</pose><geometry><box><size>0.22 0.36 0.58</size></box></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="torso_v"><pose>0 0 1.10 0 0 0</pose><geometry><box><size>0.22 0.36 0.58</size></box></geometry><material><ambient>0.78 0.30 0.26 1</ambient><diffuse>0.78 0.30 0.26 1</diffuse></material></visual>
         <!-- 양팔 -->
         <visual name="arm_l_v"><pose>0 0.23 1.05 0 0 0</pose><geometry><cylinder><radius>0.045</radius><length>0.52</length></cylinder></geometry><material><ambient>0.82 0.78 0.72 1</ambient><diffuse>0.82 0.78 0.72 1</diffuse></material></visual>
         <visual name="arm_r_v"><pose>0 -0.23 1.05 0 0 0</pose><geometry><cylinder><radius>0.045</radius><length>0.52</length></cylinder></geometry><material><ambient>0.82 0.78 0.72 1</ambient><diffuse>0.82 0.78 0.72 1</diffuse></material></visual>
         <!-- 머리 -->
-        <collision name="head_c"><pose>0 0 1.52 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry></collision>
+        <collision name="head_c"><pose>0 0 1.52 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="head_v"><pose>0 0 1.52 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.92 0.78 0.66 1</ambient><diffuse>0.92 0.78 0.66 1</diffuse></material></visual>
         <!-- [가족/어르신 식별 명찰 + 머리 위 초록 원형 배지] (앞/뒤 가슴 명찰판 + 상단 녹색 발광 마커) -->
         <visual name="nametag_front_bg"><pose>0.125 0 1.18 0 0 0</pose><geometry><box><size>0.02 0.24 0.11</size></box></geometry><material><ambient>0.96 0.98 0.96 1</ambient><diffuse>0.96 0.98 0.96 1</diffuse><emissive>0.18 0.30 0.20 1</emissive></material></visual>
@@ -408,7 +409,9 @@
       <link name="body">
         <kinematic>true</kinematic>
         <gravity>false</gravity>
-        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry></collision>
+        <velocity_decay><linear>1.0</linear><angular>1.0</angular></velocity_decay>
+        <inertial><pose>0 0 0.78 0 0 0</pose><mass>80.0</mass><inertia><ixx>16.0</ixx><iyy>16.0</iyy><izz>3.0</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="legs_v"><pose>0 0 0.42 0 0 0</pose><geometry><cylinder><radius>0.13</radius><length>0.84</length></cylinder></geometry><material><ambient>0.18 0.20 0.26 1</ambient><diffuse>0.18 0.20 0.26 1</diffuse></material></visual>
         <visual name="torso_v"><pose>0 0 1.08 0 0 0</pose><geometry><box><size>0.24 0.38 0.56</size></box></geometry><material><ambient>0.20 0.42 0.72 1</ambient><diffuse>0.20 0.42 0.72 1</diffuse></material></visual>
         <visual name="head_v"><pose>0 0 1.50 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.90 0.76 0.64 1</ambient><diffuse>0.90 0.76 0.64 1</diffuse></material></visual>
@@ -427,7 +430,9 @@
       <link name="body">
         <kinematic>true</kinematic>
         <gravity>false</gravity>
-        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry></collision>
+        <velocity_decay><linear>1.0</linear><angular>1.0</angular></velocity_decay>
+        <inertial><pose>0 0 0.78 0 0 0</pose><mass>80.0</mass><inertia><ixx>16.0</ixx><iyy>16.0</iyy><izz>3.0</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="legs_v"><pose>0 0 0.42 0 0 0</pose><geometry><cylinder><radius>0.13</radius><length>0.84</length></cylinder></geometry><material><ambient>0.22 0.22 0.24 1</ambient><diffuse>0.22 0.22 0.24 1</diffuse></material></visual>
         <visual name="torso_v"><pose>0 0 1.08 0 0 0</pose><geometry><box><size>0.24 0.38 0.56</size></box></geometry><material><ambient>0.48 0.28 0.66 1</ambient><diffuse>0.48 0.28 0.66 1</diffuse></material></visual>
         <visual name="head_v"><pose>0 0 1.50 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.90 0.76 0.64 1</ambient><diffuse>0.90 0.76 0.64 1</diffuse></material></visual>
@@ -446,7 +451,9 @@
       <link name="body">
         <kinematic>true</kinematic>
         <gravity>false</gravity>
-        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry></collision>
+        <velocity_decay><linear>1.0</linear><angular>1.0</angular></velocity_decay>
+        <inertial><pose>0 0 0.78 0 0 0</pose><mass>80.0</mass><inertia><ixx>16.0</ixx><iyy>16.0</iyy><izz>3.0</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+        <collision name="body_c"><pose>0 0 0.78 0 0 0</pose><geometry><cylinder><radius>0.22</radius><length>1.50</length></cylinder></geometry><surface><contact><collide_without_contact>true</collide_without_contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
         <visual name="legs_v"><pose>0 0 0.42 0 0 0</pose><geometry><cylinder><radius>0.13</radius><length>0.84</length></cylinder></geometry><material><ambient>0.20 0.24 0.22 1</ambient><diffuse>0.20 0.24 0.22 1</diffuse></material></visual>
         <visual name="torso_v"><pose>0 0 1.08 0 0 0</pose><geometry><box><size>0.24 0.38 0.56</size></box></geometry><material><ambient>0.32 0.38 0.42 1</ambient><diffuse>0.32 0.38 0.42 1</diffuse></material></visual>
         <visual name="head_v"><pose>0 0 1.50 0 0 0</pose><geometry><sphere><radius>0.11</radius></sphere></geometry><material><ambient>0.90 0.76 0.64 1</ambient><diffuse>0.90 0.76 0.64 1</diffuse></material></visual>

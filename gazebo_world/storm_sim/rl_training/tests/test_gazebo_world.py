@@ -667,14 +667,68 @@ def test_pure_rl_physical_safety_only_and_distant_fall_approach() -> None:
             max_nc_r = max(max_nc_r, float(r_nc))
         assert env._name_call_found_rewarded and max_nc_r >= 2.5
 
+        # 6) Staged stranger fear: initial existing arms -> exponential extreme fear floor-stare + tremble ->
+        #    periodic courage bursts -> immediate relief on finding owner -> beside owner NEVER extreme fear,
+        #    PLUS multi-room visitor dispersion & anti-flying SDF human physics!
+        for wname in ("plan_home.world", "unseen_studio.world"):
+            wtxt = (LIDAR_PKG_DIR / "worlds" / wname).read_text(encoding="utf-8")
+            assert "<collide_without_contact>true</collide_without_contact>" in wtxt
+            assert "<velocity_decay>" in wtxt
+
+        env.max_steps = 220
         env.reset(seed=93, options={"scenario": "stranger_crowd"})
         act_obs = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
         act_obs[HighLevelIntent.KEEP_DISTANCE_OBSERVE] = 1.0
-        saw_cov, max_tr = False, 0.0
-        for _ in range(35):
+        early_cover, saw_extreme_floor, saw_courage_burst = False, False, False
+        max_tr = 0.0
+        fear_t40, fear_t95 = 0.0, 0.0
+        for step_k in range(1, 150):
             _, _, _, _, inf_sc = env.step(act_obs)
-            saw_cov = saw_cov or bool(inf_sc["cover_eyes"])
-            max_tr = max(max_tr, float(inf_sc["tremble_intensity"]))
-        assert saw_cov and max_tr >= 0.40
+            f_k = float(env.organic_emotions.last_snapshot.fear)
+            if step_k <= 20 and inf_sc["cover_eyes"]:
+                early_cover = True
+            if step_k == 40:
+                fear_t40 = f_k
+            elif step_k == 95:
+                fear_t95 = f_k
+            if inf_sc["extreme_fear"] and inf_sc["cover_eyes"] and float(inf_sc["neck_pitch_deg"]) <= -24.0:
+                saw_extreme_floor = True
+                max_tr = max(max_tr, float(inf_sc["tremble_intensity"]))
+            if inf_sc["courage_burst_active"]:
+                saw_courage_burst = True
+        assert not early_cover
+        assert fear_t95 > fear_t40 and saw_extreme_floor and max_tr >= 0.45
+        assert saw_courage_burst
+
+        # Finding owner immediately breaks extreme fear; beside owner NEVER re-enters extreme fear!
+        env.person_id_label = "elder_01"
+        t_cur = mock.get_telemetry()
+        env.elder_x = t_cur.robot_x + 1.45 * math.cos(t_cur.robot_yaw)
+        env.elder_y = t_cur.robot_y + 1.45 * math.sin(t_cur.robot_yaw)
+        env.elder_yaw = env._wrap_angle(t_cur.robot_yaw + math.pi)
+        env._elder_walk_wps = []
+        env.neck_yaw = 0.0
+        env.neck_pitch = 0.10
+        env._sync_sensors()
+        _, _, _, _, inf_rel = env.step(act_obs)
+        assert not inf_rel["extreme_fear"] and float(env.organic_emotions.last_snapshot.fear) <= 0.56
+        for _ in range(60):
+            t_cur = mock.get_telemetry()
+            env.elder_x = t_cur.robot_x + 1.35 * math.cos(t_cur.robot_yaw)
+            env.elder_y = t_cur.robot_y + 1.35 * math.sin(t_cur.robot_yaw)
+            _, _, _, _, inf_sb = env.step(act_obs)
+            assert not inf_sb["extreme_fear"] and float(env.organic_emotions.last_snapshot.fear) <= 0.58
+
+        # Multi-room dispersion check (ordinary 3-person episode spreads visitors across rooms, zero clumping!)
+        env.reset(seed=97, options={"persona": "normal_chat", "num_people": 3})
+        pts = [(env.elder_x, env.elder_y)] + [
+            (float(v["x"]), float(v["y"])) for v in env._visitor_states if v["active"]
+        ]
+        assert len(pts) == 3
+        assert min(
+            math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1])
+            for i in range(len(pts))
+            for j in range(i + 1, len(pts))
+        ) >= 1.30
     finally:
         env.close()

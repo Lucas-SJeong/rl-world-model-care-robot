@@ -52,7 +52,7 @@ class CareSimEnv(gym.Env):
 
     metadata = {"render_modes": ["rgb_array"]}
 
-    ROOM_HALF_EXTENT = 3.0
+    ROOM_HALF_EXTENT = 4.2
     DT = 0.1  # 10 Hz control tick
     MAX_LIN_VEL = 0.26
     MAX_ANG_VEL = 1.60
@@ -168,6 +168,8 @@ class CareSimEnv(gym.Env):
         self._prev_belief_dist: float | None = None
         self.shield_overrides = 0
         self.collisions = 0
+        self._stranger_unfound_sec: float = 0.0
+        self._owner_beside_safe: bool = False
 
         # Interactive / telemetry state
         self.last_cmd: RobotCommand | None = None
@@ -252,17 +254,22 @@ class CareSimEnv(gym.Env):
             self.persona == "loud_noise_startle" and self.startle_high_caution
         )
 
-        # Familiar living room layout vs randomized unfamiliar room layout
-        if is_novel_room:
+        # Diverse multi-zone home layout (prevents trivial center-only falls and generalizes to multi-room Gazebo!)
+        if is_novel_room or self.persona == "fall_emergency":
             self._obstacles = [
                 (
-                    float(self.np_random.uniform(-1.6, -0.3)),
-                    float(self.np_random.uniform(0.6, 1.8)),
-                    float(self.np_random.uniform(0.35, 0.50)),
+                    float(self.np_random.uniform(-2.6, -0.5)),
+                    float(self.np_random.uniform(0.6, 2.6)),
+                    float(self.np_random.uniform(0.38, 0.55)),
                 ),
                 (
-                    float(self.np_random.uniform(0.3, 1.7)),
-                    float(self.np_random.uniform(-1.7, -0.5)),
+                    float(self.np_random.uniform(0.5, 2.6)),
+                    float(self.np_random.uniform(-2.6, -0.5)),
+                    float(self.np_random.uniform(0.38, 0.55)),
+                ),
+                (
+                    float(self.np_random.uniform(-1.0, 1.0)),
+                    float(self.np_random.uniform(-0.8, 0.8)),
                     float(self.np_random.uniform(0.32, 0.48)),
                 ),
             ]
@@ -272,21 +279,40 @@ class CareSimEnv(gym.Env):
                 (1.3, -1.0, 0.38),  # Coffee table
             ]
 
-        # Sample robot position safely clear of obstacles so Mobi never spawns deadlocked in LiDAR stop!
-        for _ in range(30):
-            rx = float(self.np_random.uniform(-2.2, -0.4))
-            ry = float(self.np_random.uniform(-2.0, 2.0))
+        # Sample robot position across ALL 4 quadrants (clear of obstacles so Mobi never spawns deadlocked!)
+        for _ in range(40):
+            rx = float(self.np_random.uniform(-3.3, 3.3))
+            ry = float(self.np_random.uniform(-3.3, 3.3))
             if all(math.hypot(rx - ox, ry - oy) > r + 0.65 for ox, oy, r in self._obstacles):
                 self.robot_x, self.robot_y = rx, ry
                 break
 
-        # Sample elder / visitor position away from obstacles and robot
-        for _ in range(30):
-            ex = float(self.np_random.uniform(0.3, 2.3))
-            ey = float(self.np_random.uniform(-2.2, 2.2))
+        # Sample elder / visitor position across ALL 4 quadrants:
+        # - fall_emergency: far/occluded 2.2..6.2m across the whole 8.4x8.4m space (never trivial center falls!)
+        # - stranger_visit: realistic 1.5..2.7m encounter distance anywhere in the room (so stranger is visible!)
+        # - other personas: wide 1.5..6.2m across all 4 quadrants!
+        min_spawn_sep = 2.2 if self.persona == "fall_emergency" else (2.4 if is_novel_room else 1.5)
+        max_spawn_sep = 2.75 if self.persona == "stranger_visit" else 9.0
+        placed_elder = False
+        for _ in range(60):
+            if self.persona == "stranger_visit":
+                ang_s = float(self.np_random.uniform(-math.pi, math.pi))
+                dist_s = float(self.np_random.uniform(1.55, 2.65))
+                ex = float(np.clip(self.robot_x + dist_s * math.cos(ang_s), -3.5, 3.5))
+                ey = float(np.clip(self.robot_y + dist_s * math.sin(ang_s), -3.5, 3.5))
+            else:
+                ex = float(self.np_random.uniform(-3.4, 3.4))
+                ey = float(self.np_random.uniform(-3.4, 3.4))
+            d_se = math.hypot(ex - self.robot_x, ey - self.robot_y)
+            if d_se < min_spawn_sep or d_se > max_spawn_sep:
+                continue
             if all(math.hypot(ex - ox, ey - oy) > r + 0.55 for ox, oy, r in self._obstacles):
                 self.elder_x, self.elder_y = ex, ey
+                placed_elder = True
                 break
+        if not placed_elder:
+            self.elder_x = float(np.clip(self.robot_x + 2.0, -3.2, 3.2))
+            self.elder_y = float(np.clip(self.robot_y + 0.4, -3.2, 3.2))
         self.elder_yaw = float(self.np_random.uniform(-math.pi, math.pi))
         if self.persona == "stranger_visit":
             self.robot_yaw = math.atan2(self.elder_y - self.robot_y, self.elder_x - self.robot_x)
@@ -429,6 +455,8 @@ class CareSimEnv(gym.Env):
         self._spin_accum_rad = 0.0
         self._inplace_spin_ticks = 0
         self._pending_caution_impulse = 0.0
+        self._stranger_unfound_sec = 0.0
+        self._owner_beside_safe = False
         self.people_tracker.reset()
         self._last_perception = None
         if self.lookalike_of_pid:
@@ -485,6 +513,8 @@ class CareSimEnv(gym.Env):
         self.belief.reset()
         self.shield_overrides = 0
         self.collisions = 0
+        self._stranger_unfound_sec: float = 0.0
+        self._owner_beside_safe: bool = False
 
         # Interactive / telemetry state reset
         self.last_cmd = None
@@ -842,10 +872,29 @@ class CareSimEnv(gym.Env):
             if visual_fall_seen
             else (float(0.75 * est_pre.fall_suspicion) if unseen_thud_susp else 0.0)
         )
+        elder_dist_emo = math.hypot(self.elder_x - self.robot_x, self.elder_y - self.robot_y)
+        soc_buf = float(getattr(self.aggregator.last_affective, "social_buffer", 0.0))
+        owner_beside_safe = bool(
+            (not self.elder_falling)
+            and (not self.is_stranger_episode)
+            and self.person_id_label == "elder_01"
+            and ((self.last_person_visible and elder_dist_emo <= 3.0) or soc_buf >= 0.55)
+        )
+        self._owner_beside_safe = owner_beside_safe
+        if owner_beside_safe:
+            if self._stranger_unfound_sec >= 0.5 or self.organic_emotions.last_snapshot.extreme_fear:
+                self.organic_emotions.break_extreme_fear_on_owner_found()
+            self._stranger_unfound_sec = 0.0
+        elif (self.is_stranger_episode or (self.persona == "stranger_visit" and self.intimacy < 0.35)) and (
+            self.last_person_visible or self._stranger_unfound_sec > 0.0
+        ):
+            self._stranger_unfound_sec += self.DT
+        else:
+            self._stranger_unfound_sec = max(0.0, self._stranger_unfound_sec - 0.50 * self.DT)
+
         stranger_self_threat = 0.0
-        if (self.is_stranger_episode or (self.persona == "stranger_visit" and self.intimacy < 0.35)) and self.caution >= 0.48:
+        if (not owner_beside_safe) and (self.is_stranger_episode or (self.persona == "stranger_visit" and self.intimacy < 0.35)) and self.caution >= 0.48:
             base_st = 0.55 if self.num_people <= 1 else (0.80 if self.num_people == 2 else 0.94)
-            soc_buf = float(getattr(self.aggregator.last_affective, "social_buffer", 0.0))
             stranger_self_threat = float(np.clip(base_st * (1.0 - 0.65 * soc_buf), 0.0, 1.0))
         org_snap = self.organic_emotions.step(
             now_sec=self.sim_time,
@@ -866,6 +915,8 @@ class CareSimEnv(gym.Env):
                 0.75 if (loud_active and self.caution >= 0.55) else 0.0,
             ),
             identity_mismatch=bool(self.aggregator.camera.identity_mismatch),
+            stranger_unfound_sec=self._stranger_unfound_sec,
+            owner_beside_safe=owner_beside_safe,
             stochastic=True,
         )
         self.aggregator.last_organic_emotion = org_snap
