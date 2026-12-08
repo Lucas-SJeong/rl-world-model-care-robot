@@ -732,3 +732,174 @@ def test_pure_rl_physical_safety_only_and_distant_fall_approach() -> None:
         ) >= 1.30
     finally:
         env.close()
+
+
+def test_mixed_crowd_recognition_emotion_links_habituation_confidence_and_smoothness() -> None:
+    """Verify portable mixed-crowd owner recognition (0% misclassification), 12-way emotion links,
+    raised extreme-fear bar, triadic owner-visitor endorsement, confident-vs-tense gaze/hesitation,
+    C1 motion smoothness, and zero reward-dominance contradictions."""
+    from rl_training.common.organic_emotions import OrganicEmotionEngine
+    from rl_training.envs.care_sim_env import CareSimEnv
+
+    act_obs = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+    act_obs[HighLevelIntent.KEEP_DISTANCE_OBSERVE] = 1.0
+
+    mock = MockGazeboBackend(initial_min_lidar=2.5, robot_model_name="waffle")
+    env = GazeboCareEnv(
+        backend=mock,
+        max_steps=160,
+        fall_episode_prob=0.0,
+        step_dt=0.10,
+        world_profile="plan_home",
+        world_file=LIDAR_PKG_DIR / "worlds" / "plan_home.world",
+    )
+    try:
+        # 1) Mixed crowd with closer strangers + is_stranger_episode=True -> owner recognized, 0% misclassified
+        env.reset(seed=201, options={"persona": "normal_chat", "room": "hall", "num_people": 3})
+        mock.set_entity_pose("waffle", 0.30, -2.00, 0.02, 0.0, 0.0, 1.5708)
+        env.elder_x, env.elder_y, env.elder_yaw = 0.30, 0.50, -1.5708
+        env._elder_walk_wps = []
+        env._visitor_states[0].update({"x": -0.25, "y": -0.60, "yaw": -1.57, "active": True, "wps": [], "idx": 0})
+        env._visitor_states[1].update({"x": 0.85, "y": -0.35, "yaw": -1.57, "active": True, "wps": [], "idx": 0})
+        env.is_stranger_episode = True
+        env.person_id_label = "elder_01"
+        env.neck_yaw, env.neck_pitch = 0.0, 0.15
+        env._sync_sensors()
+        saw_owner = False
+        for _ in range(15):
+            _, _, _, _, inf = env.step(act_obs)
+            if inf["owner_visible"]:
+                saw_owner = True
+            e_tr = env.people_tracker.tracks.get(env.elder_model_name)
+            assert not (e_tr is not None and e_tr.face_verified and e_tr.resolved_person_id == "unknown")
+        assert saw_owner
+
+        # 2) Emotion -> expression links (moderate fear NEVER bows head; extreme fear bows + trembles)
+        sh = SafetyShield(seed=7)
+        agg = StateAggregator()
+        agg.reset(now_sec=0.0)
+        agg.seed_familiar_room()
+        agg.update_rpi(RpiBasePacket(stamp=1.0, min_lidar_dist_m=2.0))
+        for emo_idx, stance, is_ext, caut, exp_face, exp_gest, expect_bow in (
+            (0, "none", False, 0.08, "neutral", "none", False),
+            (6, "none", False, 0.10, "excited", "flap", False),
+            (7, "none", False, 0.62, "worried", "droop", False),
+            (7, "none", True, 0.88, "cry", "cover_eyes", True),
+            (8, "none", False, 0.08, "happy", "none", False),
+            (6, "affirm", False, 0.10, "excited", "wave", False),
+            (3, "refuse", False, 0.25, "sad", "shake", False),
+        ):
+            eng = OrganicEmotionEngine(seed=7)
+            eng.emo[:] = 0.05
+            if emo_idx > 0:
+                eng.emo[emo_idx - 1] = 0.92 if is_ext else 0.72
+            eng._extreme_fear_active = is_ext
+            eng.command_stance = stance
+            eng.command_stance_until = 99.0 if stance != "none" else -1.0
+            agg.last_organic_emotion = eng._make_snapshot()
+            agg.update_camera(CameraPerceptionPacket(stamp=2.0, person_detected=(emo_idx != 8), person_id="elder_01", face_match_conf=0.9))
+            sh.reset(seed=7)
+            cur_p = 0.0
+            for tk in range(6):
+                agg.update_emotion(EmotionInternalState(stamp=2.0 + tk * 0.1, caution=caut, env_familiarity=0.90, neck_pitch_rad=cur_p))
+                cmd = sh.filter(PolicyAction(intent=HighLevelIntent.WAIT), agg)
+                cur_p = cmd.neck_pitch_rad
+            assert cmd.esp32_expression == exp_face and cmd.robot_gesture == exp_gest
+            if expect_bow:
+                assert math.degrees(cmd.neck_pitch_rad) <= -15.0 and cmd.tremble_intensity >= 0.45
+            else:
+                assert math.degrees(cmd.neck_pitch_rad) >= -5.0 and cmd.tremble_intensity == 0.0
+
+        # 3) Mild single stranger in familiar home NEVER triggers extreme fear; triadic endorsement lowers wariness
+        env.reset(seed=31, options={"persona": "stranger_visit", "is_stranger": True, "num_people": 1})
+        env.aggregator.seed_familiar_room(half_extent=6.0, visit_sec=12.0)
+        env.env_familiarity = 1.0
+        env.elder_x, env.elder_y = 0.60, 1.10
+        env._elder_walk_wps = []
+        for _ in range(70):
+            _, _, _, _, inf_m = env.step(act_obs)
+            assert not inf_m["extreme_fear"] and float(inf_m["neck_pitch_deg"]) >= -8.0 and float(inf_m["tremble_intensity"]) == 0.0
+
+        env.reset(seed=44, options={"persona": "normal_chat", "room": "hall", "num_people": 3})
+        mock.set_entity_pose("waffle", 0.30, -1.60, 0.02, 0.0, 0.0, 1.5708)
+        env.elder_x, env.elder_y, env.elder_yaw = 0.05, 0.40, -1.57
+        env.elder_mood = 0.65
+        env._elder_walk_wps = []
+        env._visitor_states[0].update({"x": 0.90, "y": 0.45, "yaw": -1.57, "active": True, "wps": [], "idx": 0})
+        env._visitor_states[1].update({"x": 4.45, "y": 5.10, "yaw": 0.0, "active": True, "wps": [], "idx": 0})
+        env.neck_yaw, env.neck_pitch = 0.0, 0.25
+        env._sync_sensors()
+        for _ in range(50):
+            env.elder_x, env.elder_y = 0.05, 0.40
+            env._visitor_states[0]["x"], env._visitor_states[0]["y"] = 0.90, 0.45
+            env._visitor_states[0]["wps"] = []
+            env._elder_walk_wps = []
+            env.step(act_obs)
+        v1_tr = env.people_tracker.tracks.get("visitor_1")
+        assert v1_tr is not None and v1_tr.owner_endorsed is True
+        env.people_tracker.tracks.pop(env.elder_model_name, None)
+        _, m_end, _ = env.affective.compute_social_field(env.people_tracker.build_social_cues(0.30, -1.60, env.aggregator))
+        _, m_fresh, _ = env.affective.compute_social_field([PersonCue(0.15, 0.0, 2.14, True)])
+        assert m_end < m_fresh * 0.68
+
+        # 4) Confident vs tense explore + C1 smoothness + reward dominance
+        act_w = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+        env.reset(seed=71, options={"persona": "normal_chat", "room": "bedroom1"})
+        env.aggregator.seed_familiar_room(half_extent=6.5, visit_sec=12.0)
+        env.env_familiarity = 1.0
+        env.caution = 0.08
+        env.affective.reset(init_caution=0.08, init_confidence=0.88, seed=71)
+        env.activity_phase = "explore"
+        env._phase_dwell_target_sec = 99.0
+        env.elder_x, env.elder_y = 4.45, 5.10
+        c_yaws, c_hes = [], 0
+        for _ in range(55):
+            _, _, _, _, inf_c = env.step(act_w)
+            c_yaws.append(abs(float(inf_c["neck_yaw_deg"])))
+            if env.shield._hes_pause_until > env.sim_time - 0.05:
+                c_hes += 1
+
+        env.reset(seed=71, options={"persona": "novel_environment", "room": "bedroom1"})
+        env.caution = 0.68
+        env.affective.reset(init_caution=0.68, init_confidence=0.28, seed=71)
+        env.activity_phase = "explore"
+        env._phase_dwell_target_sec = 99.0
+        env.elder_x, env.elder_y = 4.45, 5.10
+        t_yaws, t_hes = [], 0
+        for _ in range(55):
+            env.caution = max(env.caution, 0.65)
+            _, _, _, _, inf_t = env.step(act_w)
+            t_yaws.append(abs(float(inf_t["neck_yaw_deg"])))
+            if env.shield._hes_pause_until > env.sim_time - 0.05:
+                t_hes += 1
+        assert c_hes == 0 and t_hes >= 1 and float(np.mean(t_yaws)) > float(np.mean(c_yaws)) * 1.5
+
+        env.reset(seed=42, options={"scenario": "emotion_showcase"})
+        pitches, vels = [], []
+        for _ in range(120):
+            _, _, _, _, inf_s = env.step(act_w)
+            pitches.append(float(inf_s["neck_pitch_deg"]))
+            vels.append(float(mock.get_telemetry().lin_vel))
+        assert float(np.max(np.abs(np.diff(pitches)))) <= 14.5
+        assert float(np.max(np.abs(np.diff(vels)))) <= 0.135
+
+        def _r(extreme: bool, intent: HighLevelIntent) -> float:
+            ce = CareSimEnv(use_depth_cnn=False, max_steps=60, fall_episode_prob=0.0)
+            ce.reset(seed=4, options={"persona": "stranger_visit", "is_stranger": True, "num_people": 4 if extreme else 1})
+            ce.robot_x, ce.robot_y, ce.robot_yaw = 0.0, 0.0, 0.0
+            ce.elder_x, ce.elder_y = 2.0, 0.0
+            ce.caution = 0.90 if extreme else 0.62
+            ce.affective.reset(ce.caution, 0.15 if extreme else 0.35, seed=4)
+            ce.organic_emotions.reset(init_fear=0.92 if extreme else 0.50, init_happiness=0.10, seed=4)
+            ce.organic_emotions._extreme_fear_active = extreme
+            ce._push_sensor_updates(force_camera=True)
+            a = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+            a[intent] = 1.0
+            _, rew, _, _, _ = ce.step(a)
+            return float(rew)
+
+        assert _r(False, HighLevelIntent.KEEP_DISTANCE_OBSERVE) > _r(False, HighLevelIntent.SEEK_COVER_OR_COWER)
+        assert _r(True, HighLevelIntent.SEEK_COVER_OR_COWER) > _r(True, HighLevelIntent.KEEP_DISTANCE_OBSERVE)
+    finally:
+        env.close()
+

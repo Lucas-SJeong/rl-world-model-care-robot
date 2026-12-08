@@ -444,10 +444,28 @@ def run_gazebo_storm_training(
                 phase_map = {"companion": "주인동행", "explore": "자유탐험", "return_to_owner": "주인복귀"}
                 phase_tag = phase_map.get(str(info.get("activity_phase", "")), str(info.get("activity_phase", "")))
                 vis_tag = "시야감지" if info.get("person_visible") else f"가림({info.get('belief_source', 'none')})"
-                id_map = {"face_verified": "얼굴확인", "wm_inferred": "WM추정", "unverified": "미확인", "none": "없음"}
+                id_map = {
+                    "face_verified": "얼굴확인",
+                    "appearance_inferred": "외형인식",
+                    "wm_inferred": "WM추정",
+                    "unverified": "미확인",
+                    "none": "없음",
+                }
                 id_tag = id_map.get(str(info.get("identity_source", "none")), str(info.get("identity_source", "")))
                 n_perc = int(info.get("perceived_num_people", info.get("num_people", 0)))
-                crowd_tag = f"인지{n_perc}명({id_tag}|{'외부' if info.get('is_stranger') else '가족'})"
+                own_vis = bool(info.get("owner_visible", False))
+                n_unend = int(info.get("unendorsed_strangers", 0))
+                n_end = int(info.get("endorsed_visitors", 0))
+                if own_vis and (n_unend + n_end) > 0:
+                    who_tag = f"주인+외부{n_unend}(친숙{n_end})"
+                elif own_vis or not info.get("is_stranger"):
+                    who_tag = "주인/가족"
+                elif n_end > 0:
+                    who_tag = f"외부{n_unend}(친숙{n_end})"
+                else:
+                    who_tag = "외부"
+                crowd_tag = f"인지{n_perc}명({id_tag}|{who_tag})"
+                face_tag = f"{info.get('esp32_expression', 'neutral')}/{info.get('robot_gesture', 'none')}"
                 neck_y = float(info.get("neck_yaw_deg", 0.0))
                 neck_p = float(info.get("neck_pitch_deg", 0.0))
                 caut = info.get("caution", 0.0)
@@ -474,7 +492,7 @@ def run_gazebo_storm_training(
                 cap_str = f" | {info['showcase_caption']}" if info.get("showcase_caption") else ""
                 print(
                     f"[Ep {ep_idx:02d} | Step {step:04d}] [{info.get('persona', ''):<16}] "
-                    f"의도={info['intent']:<20} | {crowd_tag} 경계={caut:.2f}({style}) 감정={emo_tag} "
+                    f"의도={info['intent']:<20} | {crowd_tag} 경계={caut:.2f}({style}) 감정={emo_tag}({face_tag}) "
                     f"| 목(Y:{neck_y:+.0f}°/P:{neck_p:+.0f}°,{gaze_b}) | 친숙={fam:.2f}/확신={conf:.2f}/완충={buf:.2f} | [{phase_tag}]{pmode}(ε={eps:.2f}) "
                     f"| {vis_tag} | 거리={info['elder_dist_m']:.2f}m "
                     f"| 상태={fall_tag} | WM놀람={info.get('wm_surprise', 0.0):.2f}{td_str} | Shield={shield_tag}{cap_str}",

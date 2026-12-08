@@ -60,14 +60,18 @@ class TrackedPerson:
     y: float
     vx: float = 0.0
     vy: float = 0.0
+    pred_x: float = 0.0
+    pred_y: float = 0.0
     first_seen_t: float = 0.0
     last_seen_t: float = 0.0
     currently_visible: bool = True
     body_in_fov: bool = True
     face_in_fov: bool = False
     face_verified: bool = False
+    face_evidence_sec: float = 0.0
     identity_source: str = "unverified"  # "unverified" | "appearance_inferred" | "wm_inferred" | "face_verified"
     resolved_person_id: str = "unknown"
+    social_mem_id: str = ""  # persistent per-person memory handle ("elder_01" or "guest_<slot>")
     face_match_conf: float = 0.15
     appearance_sig: tuple[float, ...] | None = None
     appearance_match_sim: float = 0.0
@@ -79,6 +83,9 @@ class TrackedPerson:
     wm_absent_sec: float = 0.0
     prev_dist_m: float = 5.0
     closing_speed_mps: float = 0.0
+    owner_endorsed: bool = False
+    owner_co_presence_sec: float = 0.0
+    calm_interaction_sec: float = 0.0
 
 
 @dataclass
@@ -102,6 +109,16 @@ class PerceptionSummary:
     just_mismatched_identity: bool = False
     mismatched_from_pid: str = ""
     mismatch_active: bool = False
+    owner_track: TrackedPerson | None = None
+    owner_visible: bool = False
+    owner_dist_m: float = 9.9
+    owner_pred_xy: tuple[float, float] | None = None
+    unverified_track: TrackedPerson | None = None
+    unverified_bearing_rad: float = 0.0
+    unverified_face_pitch_rad: float = 0.0
+    unendorsed_stranger_count: int = 0
+    endorsed_visitor_count: int = 0
+    people_map: list[dict[str, Any]] = field(default_factory=list)
 
 
 class PerceivedPeopleTracker:
@@ -114,12 +131,13 @@ class PerceivedPeopleTracker:
     VFOV_HALF_RAD = math.radians(29.0)  # D435 vertical FOV 58 deg half-angle
     MIN_DEPTH_RANGE_M = MOBI_D435_MIN_DEPTH_M  # 0.28m minimum stereo depth range
     MAX_DETECT_RANGE_M = 7.5  # Realistic D435 RGB (640x480) + YOLO human/fall visual detection range
-    MAX_FACE_VERIFY_RANGE_M = 3.6
-    FACE_YAW_TOL_RAD = 0.36
-    FACE_PITCH_TOL_RAD = 0.34
+    MAX_FACE_VERIFY_RANGE_M = 4.6  # Realistic D435 RGB face recognition range (up to 4.6m)
+    FACE_YAW_TOL_RAD = 0.46  # ~26.4 deg within 69.4 deg HFOV
+    FACE_PITCH_TOL_RAD = 0.42  # ~24.1 deg within 58 deg VFOV (still requires neck tilt at 2m level!)
+    FACE_TEMPORAL_VERIFY_SEC = 0.40  # Multi-frame accumulation inside wider D435 frame
     EMPTY_SPOT_DEPART_SEC = 0.50
     WM_DEPART_UNSEEN_SEC = 3.50
-    MAX_UNSEEN_TIMEOUT_SEC = 18.0
+    MAX_UNSEEN_TIMEOUT_SEC = 26.0
     APPEARANCE_MATCH_THRESH = 0.86
     MISMATCH_REACT_WINDOW_SEC = 2.8
 
@@ -197,9 +215,45 @@ class PerceivedPeopleTracker:
 
         if best_pid and best_sim >= self.APPEARANCE_MATCH_THRESH:
             track.resolved_person_id = best_pid
+            track.social_mem_id = best_pid
             track.identity_source = "appearance_inferred"
             track.appearance_match_sim = float(best_sim)
-            track.face_match_conf = float(np.clip(0.55 + 0.23 * best_sim, 0.55, 0.78))
+            track.face_match_conf = float(np.clip(0.58 + 0.24 * best_sim, 0.58, 0.82))
+            return True
+        return False
+
+    def reinforce_owner_by_voice_doa(
+        self,
+        robot_x: float,
+        robot_y: float,
+        world_bearing_rad: float,
+        caller_pid: str,
+        now_sec: float,
+        max_angle_err_rad: float = 0.50,
+    ) -> bool:
+        """Cross-modal audio-visual confirmation: a trusted voice aligned with a visible/recent track
+        helps confirm who is speaking without oracle peeking."""
+        if not caller_pid or caller_pid == "unknown":
+            return False
+        best_tr: TrackedPerson | None = None
+        best_err = max_angle_err_rad
+        for tr in self.tracks.values():
+            if caller_pid in tr.rejected_pids:
+                continue
+            tx = tr.x if tr.currently_visible else tr.pred_x
+            ty = tr.y if tr.currently_visible else tr.pred_y
+            ang = math.atan2(ty - robot_y, tx - robot_x)
+            err = abs(_wrap_angle(ang - world_bearing_rad))
+            if err <= best_err:
+                best_err = err
+                best_tr = tr
+        if best_tr is not None and not best_tr.face_verified:
+            best_tr.resolved_person_id = caller_pid
+            best_tr.social_mem_id = caller_pid
+            if best_tr.identity_source == "unverified":
+                best_tr.identity_source = "wm_inferred"
+            best_tr.face_match_conf = max(best_tr.face_match_conf, 0.78)
+            self.last_verified_identity = (caller_pid, best_tr.x, best_tr.y, now_sec)
             return True
         return False
 
@@ -379,15 +433,26 @@ class PerceivedPeopleTracker:
                 continue
 
             seen_slots.add(sp.slot_key)
-            # Face verification requires aiming the camera (2-axis neck yaw + pitch!) at the person's head!
+            # Face verification: works cleanly across D435 frame (up to 4.6m, front/3/4 profile <= 123 deg,
+            # or close side-profile <= 2.0m & <= 146 deg — NEVER reads face through the back of a head at 180 deg!)
+            # PLUS multi-frame temporal evidence accumulation when head stays inside wider D435 optical FOV!
             ang_person_to_robot = math.atan2(robot_y - sp.y, robot_x - sp.x)
             person_facing_err = abs(_wrap_angle(ang_person_to_robot - sp.yaw))
-            # Face readable if person roughly faces robot (< 115 deg) OR robot gets close/side-profile (< 2.2m) or fallen
-            face_oriented = (person_facing_err <= 2.0) or (dist <= 2.2) or sp.is_falling
-            face_visible = (
+            face_oriented = (
+                (person_facing_err <= 2.15)
+                or (dist <= 2.0 and person_facing_err <= 2.55)
+                or sp.is_falling
+            )
+            face_centered = (
                 dist <= self.MAX_FACE_VERIFY_RANGE_M
                 and abs(face_yaw_err) <= self.FACE_YAW_TOL_RAD
                 and abs(face_pitch_err) <= self.FACE_PITCH_TOL_RAD
+                and face_oriented
+            )
+            face_in_wider_fov = (
+                dist <= (self.MAX_FACE_VERIFY_RANGE_M + 0.4)
+                and abs(face_yaw_err) <= self.HFOV_HALF_RAD * 0.94
+                and abs(face_pitch_err) <= self.VFOV_HALF_RAD * 0.94
                 and face_oriented
             )
 
@@ -397,9 +462,12 @@ class PerceivedPeopleTracker:
                     slot_key=sp.slot_key,
                     x=sp.x,
                     y=sp.y,
+                    pred_x=sp.x,
+                    pred_y=sp.y,
                     first_seen_t=now_sec,
                     last_seen_t=now_sec,
                     prev_dist_m=dist,
+                    social_mem_id=f"guest_{sp.slot_key}",
                 )
                 self.tracks[sp.slot_key] = tr
             else:
@@ -413,8 +481,15 @@ class PerceivedPeopleTracker:
                 else:
                     tr.closing_speed_mps = 0.0
                 tr.x, tr.y = sp.x, sp.y
+                tr.pred_x, tr.pred_y = sp.x, sp.y
                 tr.last_seen_t = now_sec
                 tr.prev_dist_m = dist
+
+            if face_in_wider_fov:
+                tr.face_evidence_sec += dt
+            else:
+                tr.face_evidence_sec = max(0.0, tr.face_evidence_sec - 0.5 * dt)
+            face_visible = face_centered or (face_in_wider_fov and tr.face_evidence_sec >= self.FACE_TEMPORAL_VERIFY_SEC)
 
             tr.currently_visible = True
             tr.body_in_fov = True
@@ -453,10 +528,12 @@ class PerceivedPeopleTracker:
                 tr.identity_source = "face_verified"
                 if actual_pid == "unknown":
                     tr.resolved_person_id = "unknown"
+                    tr.social_mem_id = f"guest_{sp.slot_key}"
                     tr.face_match_conf = 0.20
                 else:
                     tr.resolved_person_id = actual_pid
-                    tr.face_match_conf = 0.92
+                    tr.social_mem_id = actual_pid
+                    tr.face_match_conf = 0.94
                     self.last_verified_identity = (actual_pid, sp.x, sp.y, now_sec)
                     # Learn/update appearance signature ONLY after genuine face verification!
                     self.register_appearance(actual_pid, sp_sig)
@@ -467,6 +544,7 @@ class PerceivedPeopleTracker:
             elif tr.identity_source == "unverified":
                 # Priority: (2a) Fresh STORM WM expectation first, (2b) Appearance Re-ID continuous tracking!
                 if self._try_wm_identity_inference(tr, now_sec, aggregator):
+                    tr.social_mem_id = tr.resolved_person_id
                     just_inferred_by_wm = True
                 elif self._try_appearance_recognition(tr, sp_sig, aggregator):
                     just_inferred_by_appearance = True
@@ -488,10 +566,15 @@ class PerceivedPeopleTracker:
             tr.face_in_fov = False
             unseen_age = max(0.0, now_sec - tr.last_seen_t)
 
-            # Predicted expected location of unseen person
-            horizon = min(unseen_age, 4.0)
-            pred_x = tr.x + tr.vx * horizon * 0.65
-            pred_y = tr.y + tr.vy * horizon * 0.65
+            # Predicted expected location of unseen person (wall-clipped kinematic extrapolation!)
+            horizon = min(unseen_age, 4.5)
+            cand_px = tr.x + tr.vx * horizon * 0.65
+            cand_py = tr.y + tr.vy * horizon * 0.65
+            if has_clear_sight(tr.x, tr.y, cand_px, cand_py):
+                pred_x, pred_y = cand_px, cand_py
+            else:
+                pred_x, pred_y = tr.x, tr.y
+            tr.pred_x, tr.pred_y = pred_x, pred_y
 
             # (a) Exploration negative observation: robot looks directly at predicted spot and nobody is there!
             dist_p, yaw_err_p, pitch_err_p, _ = self._compute_frustum_angles(
@@ -523,14 +606,94 @@ class PerceivedPeopleTracker:
         for key in departed_keys:
             self.tracks.pop(key, None)
 
-        # Select primary perceived person: ALWAYS prioritize any visually falling person first,
-        # then prefer currently visible closest person, else most recent!
+        # Locate tracked owner (elder_01 / owner role) independently so closer strangers NEVER hide the owner!
+        owner_track: TrackedPerson | None = None
+        for tr in self.tracks.values():
+            if tr.resolved_person_id != "unknown" and tr.identity_source in ("face_verified", "wm_inferred", "appearance_inferred"):
+                role_t = aggregator.get_person_role(tr.resolved_person_id) if hasattr(aggregator, "get_person_role") else "visitor"
+                if role_t == "owner" or tr.resolved_person_id == "elder_01":
+                    if owner_track is None or (tr.currently_visible and not owner_track.currently_visible):
+                        owner_track = tr
+        owner_visible = bool(owner_track is not None and owner_track.currently_visible)
+        owner_pred_xy = (
+            (owner_track.x, owner_track.y)
+            if owner_visible and owner_track is not None
+            else ((owner_track.pred_x, owner_track.pred_y) if owner_track is not None else None)
+        )
+        owner_dist_m = (
+            math.hypot(owner_pred_xy[0] - robot_x, owner_pred_xy[1] - robot_y)
+            if owner_pred_xy is not None
+            else 9.9
+        )
+
+        # Build complete situational people map (WHO is around & WHERE they are/predicted to be)
+        # and count unendorsed strangers vs habituated/owner-endorsed visitors!
         visible_tracks = [t for t in self.tracks.values() if t.currently_visible]
+        unverified_vis = [t for t in visible_tracks if t.identity_source == "unverified"]
+        unverified_track = (
+            min(unverified_vis, key=lambda t: math.hypot(t.x - robot_x, t.y - robot_y))
+            if unverified_vis
+            else None
+        )
+        unver_bearing, unver_face_pitch = 0.0, 0.0
+        if unverified_track is not None:
+            z_u = 0.24 if unverified_track.is_falling_seen else 1.50
+            _, _, _, unver_face_pitch = self._compute_frustum_angles(
+                cam_x, cam_y, cam_yaw, cam_pitch, unverified_track.x, unverified_track.y, z_u
+            )
+            unver_bearing = _wrap_angle(math.atan2(unverified_track.y - robot_y, unverified_track.x - robot_x) - robot_yaw)
+
+        unendorsed_strangers = 0
+        endorsed_visitors = 0
+        people_map: list[dict[str, Any]] = []
+        for tr in self.tracks.values():
+            px_m = tr.x if tr.currently_visible else tr.pred_x
+            py_m = tr.y if tr.currently_visible else tr.pred_y
+            d_m = math.hypot(px_m - robot_x, py_m - robot_y)
+            mem_key = tr.resolved_person_id if tr.resolved_person_id != "unknown" else tr.social_mem_id
+            if mem_key and mem_key in aggregator.person_memory:
+                m_int, m_fam = aggregator.get_person_memory(mem_key, face_match_conf=1.0)
+            elif tr.resolved_person_id != "unknown" and tr.identity_source in ("face_verified", "wm_inferred", "appearance_inferred"):
+                m_int, m_fam = aggregator.get_person_memory(tr.resolved_person_id, face_match_conf=tr.face_match_conf)
+            else:
+                m_int, m_fam = 0.15, 0.0
+            is_owner_tr = (tr is owner_track)
+            if not is_owner_tr:
+                if tr.owner_endorsed or m_int >= 0.48:
+                    endorsed_visitors += 1
+                elif tr.resolved_person_id == "unknown" or tr.identity_source == "unverified" or m_int < 0.35:
+                    unendorsed_strangers += 1
+            people_map.append(
+                {
+                    "slot": tr.slot_key,
+                    "id": tr.resolved_person_id,
+                    "mem_id": mem_key,
+                    "source": tr.identity_source,
+                    "visible": bool(tr.currently_visible),
+                    "x": round(px_m, 2),
+                    "y": round(py_m, 2),
+                    "dist_m": round(d_m, 2),
+                    "unseen_sec": round(max(0.0, now_sec - tr.last_seen_t), 1),
+                    "intimacy": round(m_int, 2),
+                    "familiarity": round(m_fam, 2),
+                    "owner_endorsed": bool(tr.owner_endorsed),
+                    "falling": bool(tr.is_falling_seen),
+                }
+            )
+
+        # Select primary perceived person:
+        #   0) Visually falling person ALWAYS #1!
+        #   1) Recognized owner right nearby (<= 3.2m) NEVER hidden behind a bystander stranger!
+        #   2) Closest currently visible person, else most recently seen track!
         primary: TrackedPerson | None = None
         if visible_tracks:
             primary = min(
                 visible_tracks,
-                key=lambda t: (0 if t.is_falling_seen else 1, math.hypot(t.x - robot_x, t.y - robot_y)),
+                key=lambda t: (
+                    0 if t.is_falling_seen else 1,
+                    0 if (t is owner_track and math.hypot(t.x - robot_x, t.y - robot_y) <= 3.2) else 1,
+                    math.hypot(t.x - robot_x, t.y - robot_y),
+                ),
             )
         elif self.tracks:
             primary = max(self.tracks.values(), key=lambda t: (1 if t.is_falling_seen else 0, t.last_seen_t))
@@ -560,6 +723,16 @@ class PerceivedPeopleTracker:
                 just_mismatched_identity=just_mismatched_identity,
                 mismatched_from_pid=mismatched_from_pid or (self.last_mismatch_from_pid if mismatch_active else ""),
                 mismatch_active=mismatch_active,
+                owner_track=owner_track,
+                owner_visible=owner_visible,
+                owner_dist_m=owner_dist_m,
+                owner_pred_xy=owner_pred_xy,
+                unverified_track=unverified_track,
+                unverified_bearing_rad=unver_bearing,
+                unverified_face_pitch_rad=unver_face_pitch,
+                unendorsed_stranger_count=unendorsed_strangers,
+                endorsed_visitor_count=endorsed_visitors,
+                people_map=people_map,
             )
 
         return PerceptionSummary(
@@ -580,6 +753,16 @@ class PerceivedPeopleTracker:
             just_mismatched_identity=just_mismatched_identity,
             mismatched_from_pid=mismatched_from_pid or (self.last_mismatch_from_pid if mismatch_active else ""),
             mismatch_active=mismatch_active,
+            owner_track=None,
+            owner_visible=False,
+            owner_dist_m=9.9,
+            owner_pred_xy=None,
+            unverified_track=None,
+            unverified_bearing_rad=0.0,
+            unverified_face_pitch_rad=0.0,
+            unendorsed_stranger_count=0,
+            endorsed_visitor_count=0,
+            people_map=[],
         )
 
     def build_social_cues(
@@ -596,11 +779,15 @@ class PerceivedPeopleTracker:
         - `appearance_inferred` tentatively uses the matched person's memory (slightly discounted)
           so Mobi smoothly tracks known people from behind, yet immediately flips to wary stranger
           if subsequent face verification reveals a lookalike mismatch!
+        - `face_verified` unknown guests who have built calm-interaction familiarity OR owner-endorsement
+          use their learned local guest memory (`social_mem_id`) so wariness toward them drops naturally!
         - `unverified` people stay wary/unknown until identity is resolved.
         """
         cues: list[PersonCue] = []
         for tr in self.tracks.values():
-            dist = math.hypot(tr.x - robot_x, tr.y - robot_y)
+            px = tr.x if tr.currently_visible else tr.pred_x
+            py = tr.y if tr.currently_visible else tr.pred_y
+            dist = math.hypot(px - robot_x, py - robot_y)
             if tr.identity_source in ("face_verified", "wm_inferred") and tr.resolved_person_id != "unknown":
                 intimacy, fam = aggregator.get_person_memory(tr.resolved_person_id, face_match_conf=tr.face_match_conf)
                 is_stranger = False
@@ -614,9 +801,15 @@ class PerceivedPeopleTracker:
                 intimacy, fam = min(0.20, fallback_intimacy), 0.0
                 is_stranger = True
             else:
-                # Verified unknown stranger
-                intimacy, fam = 0.15, 0.0
-                is_stranger = True
+                # Verified stranger: check if repeated calm interaction or owner-endorsement lowered wariness!
+                mem_entry = aggregator.person_memory.get(tr.social_mem_id) if tr.social_mem_id else None
+                if isinstance(mem_entry, dict):
+                    intimacy = float(mem_entry.get("intimacy", 0.15))
+                    fam = float(mem_entry.get("familiarity", 0.0))
+                    is_stranger = bool(intimacy < 0.45 and not tr.owner_endorsed)
+                else:
+                    intimacy, fam = 0.15, 0.0
+                    is_stranger = True
             cues.append(
                 PersonCue(
                     intimacy=intimacy,

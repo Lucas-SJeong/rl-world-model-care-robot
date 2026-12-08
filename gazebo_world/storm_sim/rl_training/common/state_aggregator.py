@@ -250,7 +250,9 @@ class StateAggregator:
         Returns (intimacy, familiarity, caution_impulse):
           - 'plain_chat': neutral small talk alone barely improves intimacy (slight familiarity only).
           - 'calm_presence': cumulative safe acquaintance time gradually builds familiarity and,
-            once sufficient acquaintance time (>= 8s) accrues, slowly nurtures intimacy.
+            once sufficient acquaintance time accrues, smoothly lowers wariness & nurtures intimacy.
+          - 'owner_endorsed': triadic social referencing — seeing trusted owner calmly/warmly
+            interacting near this visitor raises trust, familiarity & intimacy, lowering wariness!
           - 'petting': affectionate head/body stroking strongly improves intimacy & lowers caution.
           - 'warm_talk': warm/affectionate dialogue improves intimacy, familiarity, and trust.
           - 'verbal_abuse': insults/profanity sharply degrade intimacy/trust and spike caution.
@@ -264,14 +266,30 @@ class StateAggregator:
                 return 0.08, 0.0, 0.24 * scale
             return 0.15, 0.0, 0.0
 
+        # Local persistent stranger handles ("guest_...") start at wary stranger baseline so habituation
+        # and owner-endorsement start realistically low (~0.15 intimacy, 0.05 familiarity) and rise smoothly!
+        if person_id.startswith("guest_") and person_id not in self.person_memory:
+            self.person_memory[person_id] = {
+                "role": "visitor",
+                "intimacy": 0.16,
+                "familiarity": 0.05,
+                "trust": 0.15,
+                "interaction_sec": 0.0,
+                "warm_events": 0.0,
+                "negative_events": 0.0,
+                "owner_endorsed_sec": 0.0,
+            }
+
         self.get_person_memory(person_id, face_match_conf=1.0)
         entry = self.person_memory[person_id]
         entry.setdefault("trust", float(entry["intimacy"]))
         entry.setdefault("interaction_sec", 0.0)
         entry.setdefault("warm_events", 0.0)
         entry.setdefault("negative_events", 0.0)
+        entry.setdefault("owner_endorsed_sec", 0.0)
         role = self.get_person_role(person_id)
         intimacy_floor = get_intimacy_floor(role)
+        is_local_guest = person_id.startswith("guest_")
         if role in ("owner", "family") and kind in ("petting", "warm_talk", "plain_chat"):
             self.last_owner_interaction_sec = max(self.last_owner_interaction_sec, float(self.emotion.stamp))
 
@@ -282,12 +300,28 @@ class StateAggregator:
             entry["familiarity"] = float(np.clip(entry["familiarity"] + 0.005 * scale, 0.0, 1.0))
             entry["intimacy"] = float(np.clip(entry["intimacy"] + 0.0015 * scale, 0.0, 1.0))
         elif kind == "calm_presence":
-            # Getting-to-know-you cumulative safe time slowly improves familiarity, then gentle intimacy
+            # Getting-to-know-you cumulative safe time improves familiarity, then nurtures trust/intimacy
             inc_t = max(0.0, float(dt))
             entry["interaction_sec"] += inc_t
-            entry["familiarity"] = float(np.clip(entry["familiarity"] + 0.0035 * inc_t * scale, 0.0, 1.0))
-            if entry["interaction_sec"] >= 8.0 and entry["negative_events"] <= entry["warm_events"] + 1.0:
-                entry["intimacy"] = float(np.clip(entry["intimacy"] + 0.0022 * inc_t * scale, 0.0, 1.0))
+            fam_rate = 0.016 if is_local_guest else 0.0035
+            int_thresh = 3.5 if is_local_guest else 8.0
+            int_rate = 0.011 if is_local_guest else 0.0022
+            int_cap = 0.64 if is_local_guest else 1.0
+            entry["familiarity"] = float(np.clip(entry["familiarity"] + fam_rate * inc_t * scale, 0.0, 1.0))
+            if entry["interaction_sec"] >= int_thresh and entry["negative_events"] <= entry["warm_events"] + 1.0:
+                entry["intimacy"] = float(np.clip(entry["intimacy"] + int_rate * inc_t * scale, 0.0, int_cap))
+                entry["trust"] = float(np.clip(entry["trust"] + 0.012 * inc_t * scale, 0.0, 0.72))
+            if is_local_guest and entry["interaction_sec"] >= 3.0:
+                caution_impulse = -0.012 * inc_t * scale
+        elif kind == "owner_endorsed":
+            # Triadic social referencing: seeing owner calmly/warmly with this visitor steadily lowers wariness!
+            inc_t = max(0.0, float(dt))
+            entry["interaction_sec"] += inc_t
+            entry["owner_endorsed_sec"] = float(entry.get("owner_endorsed_sec", 0.0)) + inc_t
+            entry["familiarity"] = float(np.clip(entry["familiarity"] + 0.032 * inc_t * scale, 0.0, 0.90))
+            entry["trust"] = float(np.clip(entry["trust"] + 0.036 * inc_t * scale, 0.0, 0.80))
+            entry["intimacy"] = float(np.clip(entry["intimacy"] + 0.026 * inc_t * scale, 0.0, 0.72))
+            caution_impulse = -0.028 * inc_t * scale
         elif kind == "petting":
             entry["interaction_sec"] += max(0.5, dt)
             entry["warm_events"] += 1.0

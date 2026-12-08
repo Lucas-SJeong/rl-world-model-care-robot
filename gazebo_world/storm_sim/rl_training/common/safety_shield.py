@@ -331,10 +331,10 @@ class SafetyShield:
                     np.clip(mic.sound_bearing_rad - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
                 )
                 desired_yaw = emo.neck_yaw_rad + sound_step
-        elif caution >= 0.58:
-            # Continuous probabilistic hesitation: brief 0.3s beat sampled smoothly from hesitation_prob
-            # (suppressed when activity_confidence is high in familiar rooms or beside trusted family!)
-            motion_style = "hesitant"
+        elif caution >= 0.48 and (caution >= 0.58 or activity_confidence < 0.54):
+            # Continuous probabilistic hesitation: ONLY fires when genuinely tense/fearful & low-confidence!
+            # (In calm/confident state, hesitation is cleanly 0 so Mobi drives decisively toward its goal.)
+            motion_style = "hesitant" if caution >= 0.56 else "cautious"
             cont_spd = (
                 float(aff.speed_scale)
                 if aff is not None
@@ -343,38 +343,40 @@ class SafetyShield:
             speed_scale = min(speed_scale, float(np.clip(cont_spd, 0.40, 0.68)))
             cont_dist = float(aff.target_dist_m) if aff is not None else (1.75 if is_stranger else 1.45)
             target_dist_m = max(target_dist_m, 1.75 if is_stranger else cont_dist)
-            tremble_intensity = float(np.clip((caution - 0.58) * 0.55 * (1.0 - 0.5 * social_buf), 0.0, 0.20))
+            tremble_intensity = 0.0  # Non-extreme fear NEVER trembles!
             if aff is not None:
                 if now_t < self._hes_pause_until:
                     hesitation_pause = True
                 elif now_t >= self._hes_cooldown_until and float(self._rng.random()) < float(aff.hesitation_prob):
                     hesitation_pause = True
                     self._hes_pause_until = now_t + 0.30
-                    self._hes_cooldown_until = now_t + 2.10
+                    self._hes_cooldown_until = now_t + 2.00
             else:
                 hesitation_pause = (env_fam < 0.72 or caution >= 0.70) and ((int(round(emo.stamp * 10.0)) % 30) >= 27)
             if hesitation_pause:
                 stop_wheels = True
             if rl_yaw_cmd < 0.05 and not (cam.person_detected and cam.face_match_conf < 0.45):
-                scan_target = 0.48 * math.sin(emo.stamp * 2.2)
+                # Vigilant scanning (두리번거림) scales up smoothly during tension/fear!
+                scan_amp = float(np.clip(0.35 + 0.45 * (caution - 0.45), 0.35, 0.68))
+                scan_target = scan_amp * math.sin(emo.stamp * 2.5)
                 scan_step = float(
                     np.clip(scan_target - emo.neck_yaw_rad, -self.NECK_MAX_SLEW_RAD, self.NECK_MAX_SLEW_RAD)
                 )
                 desired_yaw = 0.55 * desired_yaw + 0.45 * (emo.neck_yaw_rad + scan_step)
-        elif caution >= 0.30:
+        elif caution >= 0.32:
             motion_style = "cautious"
-            cont_spd = float(aff.speed_scale) if aff is not None else (0.55 + 0.20 * activity_confidence)
-            speed_scale = float(np.clip(min(max(speed_scale, cont_spd), 0.82), 0.45, 0.82))
+            cont_spd = float(aff.speed_scale) if aff is not None else (0.58 + 0.22 * activity_confidence)
+            speed_scale = float(np.clip(min(max(speed_scale, cont_spd), 0.85), 0.48, 0.85))
             cont_dist = float(aff.target_dist_m) if aff is not None else 1.20
             target_dist_m = max(target_dist_m, cont_dist)
         else:
-            # Continuous confidence-driven fluidity: familiar rooms OR beside trusted family -> confident brisk motion
-            cont_spd = float(aff.speed_scale) if aff is not None else (0.64 + 0.32 * activity_confidence)
+            # Confident & calm: brisk decisive goal-directed motion with ZERO hesitation!
+            cont_spd = float(aff.speed_scale) if aff is not None else (0.72 + 0.26 * activity_confidence)
             if activity_confidence >= 0.55 or env_fam >= 0.55:
-                speed_scale = max(speed_scale, float(np.clip(cont_spd, 0.65, 0.96)))
-            if mood == "excited" or (activity_confidence >= 0.72 and caution < 0.25):
+                speed_scale = max(speed_scale, float(np.clip(cont_spd, 0.74, 0.98)))
+            if mood == "excited" or (activity_confidence >= 0.68 and caution < 0.28):
                 motion_style = "eager"
-                speed_scale = max(speed_scale, 0.86)
+                speed_scale = max(speed_scale, 0.88)
 
         # Lookalike mistaken-identity reaction correction:
         # In pure-RL mode (physical_safety_only=True), keep RL's chosen intent intact and only update visual expression!
@@ -594,7 +596,8 @@ class SafetyShield:
                     np.clip(-0.56 - emo.neck_pitch_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
                 )
             elif org_fear_val >= 0.48 and org_fear_val > max(org_happy_val, org_joy_val):
-                # Moderate/initial stranger fear: worried face, EXISTING expressive arm motion, ZERO floor-staring tremble!
+                # Moderate/initial stranger fear: worried face, EXISTING expressive arm motion,
+                # ZERO floor-staring tremble & ZERO head-bowing (keep head upright monitoring surroundings!)
                 mood = "worried"
                 intensity = max(intensity, float(np.clip(org_fear_val, 0.50, 0.82)))
                 if face in ("neutral", "smile", "happy", "love"):
@@ -602,6 +605,10 @@ class SafetyShield:
                 if gesture == "cover_eyes":
                     gesture = "flinch"
                 tremble_intensity = 0.0
+                if desired_pitch < -0.05:
+                    desired_pitch = emo.neck_pitch_rad + float(
+                        np.clip(0.0 - emo.neck_pitch_rad, -self.NECK_PITCH_MAX_SLEW_RAD, self.NECK_PITCH_MAX_SLEW_RAD)
+                    )
             else:
                 # Non-extreme fear (calm/happy/mild wariness) -> never tremble on floor!
                 tremble_intensity = 0.0
@@ -641,26 +648,88 @@ class SafetyShield:
             if (org is not None and getattr(org, "emotion_vector", None) is not None)
             else None
         )
+        # Complete 1:1 linking of ALL 9 organic emotions & affirm/refuse stances -> mood, ESP32 face & gesture!
         if org is not None and not is_emergency and not is_body_hazard and self._panic_mode == "none":
+            o_tilt = float(getattr(org, "head_tilt", 0.0))
+            o_dizzy = float(getattr(org, "dizzy", 0.0))
+            o_sulky = float(getattr(org, "sulky", 0.0))
+            o_gloom = float(getattr(org, "gloom_sad", 0.0))
+            o_surp = float(getattr(org, "surprise", 0.0))
+            o_joy = float(getattr(org, "joy", 0.0))
+            o_fear = float(getattr(org, "fear", 0.0))
+            o_happy = float(getattr(org, "happiness", 0.0))
+            o_ext_fear = bool(getattr(org, "extreme_fear", False))
+
             if org_stance == "affirm":
-                gesture = "wave" if float(getattr(org, "joy", 0.0)) >= 0.55 else "nod"
+                gesture = "wave" if o_joy >= 0.45 else "nod"
+                if cam.qwen_action != "sleepy":
+                    face = "excited" if o_joy >= 0.55 else "happy"
+                    mood = "excited" if o_joy >= 0.55 else "happy"
             elif org_stance == "refuse":
                 gesture = "shake"
-                if float(getattr(org, "dizzy", 0.0)) >= 0.45:
-                    face = "confused"
-            elif float(getattr(org, "dizzy", 0.0)) >= 0.50:
+                if cam.qwen_action != "sleepy":
+                    if o_dizzy >= 0.42:
+                        face = "confused"
+                        mood = "worried"
+                    else:
+                        face = "sad" if o_sulky >= 0.45 else "confused"
+                        mood = "sulky" if o_sulky >= 0.45 else "worried"
+            elif o_ext_fear:
                 mood = "worried"
+                face = "cry" if o_fear >= 0.90 else "worried"
+                gesture = "cover_eyes"
+            elif org_regime == "dizzy" or o_dizzy >= 0.48:
+                mood = "worried"
+                intensity = max(intensity, float(np.clip(o_dizzy, 0.55, 1.0)))
                 face = "confused"
-            elif float(getattr(org, "head_tilt", 0.0)) >= 0.50 and face == "neutral":
+                gesture = "shake"
+            elif org_regime == "surprise" or (o_surp >= 0.48 and o_surp >= o_fear):
+                mood = "worried"
+                intensity = max(intensity, float(np.clip(o_surp, 0.55, 1.0)))
+                face = "surprised"
+                gesture = "flinch"
+            elif org_regime == "head_tilt" or (o_tilt >= 0.46 and o_tilt >= max(o_sulky, o_gloom, o_fear)):
+                intensity = max(intensity, float(np.clip(o_tilt, 0.45, 0.90)))
                 face = "confused"
-            elif float(getattr(org, "sulky", 0.0)) >= 0.48 and float(getattr(org, "sulky", 0.0)) >= float(getattr(org, "gloom_sad", 0.0)):
+                gesture = "nod"
+            elif (org_regime == "sulky" or o_sulky >= 0.46) and o_sulky >= o_gloom:
                 mood = "sulky"
+                intensity = max(intensity, float(np.clip(o_sulky, 0.50, 1.0)))
                 if face not in ("love", "worried", "surprised"):
-                    face = "sad" if float(getattr(org, "sulky", 0.0)) >= 0.70 else "confused"
-            elif float(getattr(org, "gloom_sad", 0.0)) >= 0.48:
+                    face = "sad" if o_sulky >= 0.68 else "confused"
+                gesture = "droop"
+            elif org_regime == "gloom_sad" or o_gloom >= 0.46:
                 mood = "sad"
+                intensity = max(intensity, float(np.clip(o_gloom, 0.50, 1.0)))
                 if face not in ("love", "worried", "surprised"):
-                    face = "cry" if float(getattr(org, "gloom_sad", 0.0)) >= 0.80 else "sad"
+                    face = "cry" if o_gloom >= 0.78 else "sad"
+                gesture = "droop"
+            elif org_regime == "fear" or (o_fear >= 0.48 and o_fear > max(o_joy, o_happy)):
+                mood = "worried"
+                intensity = max(intensity, float(np.clip(o_fear, 0.52, 0.85)))
+                face = "worried"
+                if gesture == "cover_eyes":
+                    gesture = "flinch"
+            elif org_regime == "joy" or (o_joy >= 0.48 and o_joy >= o_happy):
+                mood = "excited" if o_joy >= 0.62 else "happy"
+                intensity = max(intensity, float(np.clip(o_joy, 0.55, 1.0)))
+                if face not in ("love", "wink") and cam.qwen_action != "sleepy":
+                    face = "excited" if o_joy >= 0.62 else "happy"
+                if gesture in ("none", "droop"):
+                    gesture = "flap" if o_joy >= 0.60 else "wave"
+            elif org_regime == "happiness" or o_happy >= 0.48:
+                if mood != "excited":
+                    mood = "happy"
+                intensity = max(intensity, float(np.clip(o_happy, 0.48, 0.92)))
+                if face in ("neutral", "confused", "sleepy") and cam.qwen_action != "sleepy":
+                    face = "happy" if o_happy >= 0.62 else "smile"
+                if gesture == "droop":
+                    gesture = "none"
+            elif org_regime == "calm" and caution < 0.35:
+                if face in ("confused", "sleepy") and cam.qwen_action != "sleepy":
+                    face = "neutral"
+                if gesture == "droop":
+                    gesture = "none"
 
         return RobotCommand(
             intent=intent,
@@ -758,7 +827,7 @@ class SafetyShield:
             else:
                 face, gesture = "happy", ("nod" if exp_gain >= 0.5 else "none")
         else:
-            if emo.caution >= 0.35 or not cam.person_detected:
+            if emo.caution >= 0.42:
                 face, gesture = "confused", "none"
             elif mic.interaction_state == "thinking":
                 face, gesture = "working_hard", "none"
@@ -767,8 +836,9 @@ class SafetyShield:
             else:
                 face, gesture = "neutral", "none"
 
-        # 3) Gaze mode (follow, search, hold)
-        if action.intent == HighLevelIntent.CHECK_FALL_AROUND or emo.caution >= 0.55 or not cam.person_detected:
+        # 3) Gaze mode (follow, search, hold): confident calm locomotion focuses forward ("hold"/"follow"),
+        #    while tension/fear/fall-check activates vigilant "search"!
+        if action.intent == HighLevelIntent.CHECK_FALL_AROUND or emo.caution >= 0.45:
             gaze = "search"
         elif cam.person_detected and action.intent != HighLevelIntent.WAIT:
             gaze = "follow"

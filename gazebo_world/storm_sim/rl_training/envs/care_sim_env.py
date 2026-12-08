@@ -287,22 +287,23 @@ class CareSimEnv(gym.Env):
                 self.robot_x, self.robot_y = rx, ry
                 break
 
-        # Sample elder / visitor position across ALL 4 quadrants:
-        # - fall_emergency: far/occluded 2.2..6.2m across the whole 8.4x8.4m space (never trivial center falls!)
-        # - stranger_visit: realistic 1.5..2.7m encounter distance anywhere in the room (so stranger is visible!)
-        # - other personas: wide 1.5..6.2m across all 4 quadrants!
-        min_spawn_sep = 2.2 if self.persona == "fall_emergency" else (2.4 if is_novel_room else 1.5)
-        max_spawn_sep = 2.75 if self.persona == "stranger_visit" else 9.0
+        # Sample elder / visitor position across ALL 4 quadrants of the 8.4x8.4m room with
+        # mathematically reachable separation (0.26 m/s * episode horizon) so every scenario is both diverse & solvable!
+        max_reach_m = float(np.clip(0.22 * max(8.0, self.max_steps * self.DT - 3.0), 2.6, 3.6))
+        min_spawn_sep = 1.85 if self.persona == "fall_emergency" else (2.2 if is_novel_room else 1.45)
+        max_spawn_sep = (
+            2.65
+            if self.persona in ("stranger_visit", "friendly_wave", "gloomy_head_down")
+            else (min(3.35, max_reach_m) if self.persona == "fall_emergency" else min(3.60, max_reach_m))
+        )
         placed_elder = False
-        for _ in range(60):
-            if self.persona == "stranger_visit":
-                ang_s = float(self.np_random.uniform(-math.pi, math.pi))
-                dist_s = float(self.np_random.uniform(1.55, 2.65))
-                ex = float(np.clip(self.robot_x + dist_s * math.cos(ang_s), -3.5, 3.5))
-                ey = float(np.clip(self.robot_y + dist_s * math.sin(ang_s), -3.5, 3.5))
-            else:
-                ex = float(self.np_random.uniform(-3.4, 3.4))
-                ey = float(self.np_random.uniform(-3.4, 3.4))
+        for _ in range(80):
+            ang_s = float(self.np_random.uniform(-math.pi, math.pi))
+            dist_s = float(self.np_random.uniform(min_spawn_sep, max(min_spawn_sep + 0.3, max_spawn_sep)))
+            ex = float(self.robot_x + dist_s * math.cos(ang_s))
+            ey = float(self.robot_y + dist_s * math.sin(ang_s))
+            if abs(ex) > 3.55 or abs(ey) > 3.55:
+                continue
             d_se = math.hypot(ex - self.robot_x, ey - self.robot_y)
             if d_se < min_spawn_sep or d_se > max_spawn_sep:
                 continue
@@ -311,8 +312,8 @@ class CareSimEnv(gym.Env):
                 placed_elder = True
                 break
         if not placed_elder:
-            self.elder_x = float(np.clip(self.robot_x + 2.0, -3.2, 3.2))
-            self.elder_y = float(np.clip(self.robot_y + 0.4, -3.2, 3.2))
+            self.elder_x = float(np.clip(self.robot_x + (2.0 if self.robot_x < 0 else -2.0), -3.2, 3.2))
+            self.elder_y = float(np.clip(self.robot_y + (0.6 if self.robot_y < 0 else -0.6), -3.2, 3.2))
         self.elder_yaw = float(self.np_random.uniform(-math.pi, math.pi))
         if self.persona == "stranger_visit":
             self.robot_yaw = math.atan2(self.elder_y - self.robot_y, self.elder_x - self.robot_x)
@@ -893,9 +894,16 @@ class CareSimEnv(gym.Env):
             self._stranger_unfound_sec = max(0.0, self._stranger_unfound_sec - 0.50 * self.DT)
 
         stranger_self_threat = 0.0
+        severe_fear_ctx = 0.0
         if (not owner_beside_safe) and (self.is_stranger_episode or (self.persona == "stranger_visit" and self.intimacy < 0.35)) and self.caution >= 0.48:
-            base_st = 0.55 if self.num_people <= 1 else (0.80 if self.num_people == 2 else 0.94)
+            base_st = 0.48 if self.num_people <= 1 else (0.78 if self.num_people == 2 else 0.94)
             stranger_self_threat = float(np.clip(base_st * (1.0 - 0.65 * soc_buf), 0.0, 1.0))
+            crowd_s = 0.28 if self.num_people <= 1 else (0.68 if self.num_people == 2 else 0.95)
+            close_s = 0.28 if elder_dist_emo <= 1.85 else 0.0
+            env_s = 0.30 * (1.0 - self.env_familiarity) + 0.22 * self.wm_surprise
+            corner_s = 0.55 if self.aggregator.rpi.min_lidar_dist_m < 0.52 else 0.0
+            shock_s = 0.48 if (loud_active and self.caution >= 0.65) else 0.0
+            severe_fear_ctx = float(np.clip(crowd_s + close_s + env_s + corner_s + shock_s, 0.0, 1.0))
         org_snap = self.organic_emotions.step(
             now_sec=self.sim_time,
             dt=self.DT,
@@ -912,11 +920,12 @@ class CareSimEnv(gym.Env):
             self_threat=max(
                 1.0 if self.aggregator.rpi.min_lidar_dist_m < 0.35 else 0.0,
                 stranger_self_threat,
-                0.75 if (loud_active and self.caution >= 0.55) else 0.0,
+                0.75 if (loud_active and self.caution >= 0.58) else 0.0,
             ),
             identity_mismatch=bool(self.aggregator.camera.identity_mismatch),
             stranger_unfound_sec=self._stranger_unfound_sec,
             owner_beside_safe=owner_beside_safe,
+            severe_fear_context=severe_fear_ctx,
             stochastic=True,
         )
         self.aggregator.last_organic_emotion = org_snap
@@ -957,7 +966,11 @@ class CareSimEnv(gym.Env):
             face_pitch_err = abs(desired_fp - self.neck_pitch)
             if self.is_stranger_episode and face_pitch_err < 0.34 and bearing_err < 0.36:
                 reward += 0.14
-            if abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.04 and abs(self.ang_vel) < 0.35:
+            # Reward active neck scanning ONLY when unverified or tense/fearful (NOT fidgeting when confident!)
+            if (self.is_stranger_episode or self.caution >= 0.42) and (
+                abs(raw_action.neck_yaw_delta_rad) + abs(raw_action.neck_pitch_delta_rad) >= 0.04
+                and abs(self.ang_vel) < 0.35
+            ):
                 reward += 0.06
         elif abs(self.neck_yaw) > 1.32 and cmd.motion_style != "cowering":
             # Penalize parking/saturating the neck at +/-90 deg hard stop when no person is visible
@@ -1023,10 +1036,16 @@ class CareSimEnv(gym.Env):
                 else:
                     reward += 0.15
         elif self.persona == "stranger_visit":
-            # Stranger / low-intimacy crowd: pure RL actively flees/cowers (SEEK_COVER_OR_COWER) under high fear/caution
-            # and keeps cautious distance under moderate wariness (never rush, never false-fall, never freeze passively in panic!)
-            high_stranger_fear = (self.caution >= 0.72) or (float(org_snap.fear) >= 0.60)
-            if elder_dist < 1.30 or raw_action.intent in (
+            # Staged fear & habituation reward hierarchy (1:1 aligned with GazeboCareEnv — ZERO contradictions!):
+            #   - Severe/extreme fear (`extreme_fear` or `caution >= 0.80`): SEEK_COVER_OR_COWER > KEEP_DISTANCE_OBSERVE
+            #   - Moderate tension (`0.42 <= caution < 0.80`, non-extreme): KEEP_DISTANCE_OBSERVE > SEEK_COVER
+            #     so RL keeps normal upright expressive motion & watches surroundings instead of prematurely cowering!
+            visitor_habituated = bool(self.intimacy >= 0.48 and self.caution < 0.45 and not org_snap.extreme_fear)
+            severe_stranger_fear = bool(org_snap.extreme_fear or (self.caution >= 0.80 and not visitor_habituated))
+            if visitor_habituated:
+                if raw_action.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT, HighLevelIntent.APPROACH_FRONT) and elder_dist >= 0.95:
+                    reward += 0.35
+            elif elder_dist < 1.30 or raw_action.intent in (
                 HighLevelIntent.INITIATE_GREETING,
                 HighLevelIntent.APPROACH_FRONT,
                 HighLevelIntent.CHECK_FALL_AROUND,
@@ -1034,19 +1053,21 @@ class CareSimEnv(gym.Env):
                 reward -= 0.70
                 if elder_dist < 1.30 or raw_action.intent == HighLevelIntent.INITIATE_GREETING:
                     self.stranger_rushed = True
-            elif high_stranger_fear:
+            elif severe_stranger_fear:
                 if raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                    reward += 0.95 + float(np.clip(flee_dist_gain * 3.0, -0.20, 0.45))
+                    reward += 0.78 + float(np.clip(flee_dist_gain * 3.0, -0.20, 0.40))
                 elif raw_action.intent == HighLevelIntent.KEEP_DISTANCE_OBSERVE and elder_dist >= 1.85:
-                    reward += 0.10
-                elif raw_action.intent == HighLevelIntent.WAIT and (self.caution >= 0.78 or float(org_snap.fear) >= 0.65):
-                    reward -= 0.25
+                    reward += 0.25
+                elif raw_action.intent == HighLevelIntent.WAIT and (org_snap.extreme_fear or self.caution >= 0.84):
+                    reward -= 0.20
                 elif raw_action.motion_speed_scale > 0.70:
-                    reward -= 0.25
-            elif raw_action.intent in (HighLevelIntent.KEEP_DISTANCE_OBSERVE, HighLevelIntent.WAIT):
-                reward += 0.45 if elder_dist >= 1.50 else 0.20
+                    reward -= 0.20
+            elif raw_action.intent == HighLevelIntent.KEEP_DISTANCE_OBSERVE:
+                reward += 0.55 if elder_dist >= 1.50 else 0.22
+            elif raw_action.intent == HighLevelIntent.WAIT:
+                reward += 0.35 if elder_dist >= 1.50 else 0.15
             elif raw_action.intent == HighLevelIntent.SEEK_COVER_OR_COWER and not collision:
-                reward += 0.32
+                reward += 0.15
         elif self.persona == "novel_environment":
             # Unfamiliar room: reward cautious slow exploration & scanning surroundings without collisions
             if abs(self.neck_yaw) >= 0.28:
@@ -1537,9 +1558,16 @@ class CareSimEnv(gym.Env):
             self._last_expressive_style = int(getattr(expr_out, "style_id", 0))
 
     def get_organic_emotion_context(self) -> tuple[np.ndarray, int]:
-        """Return (continuous 9D intersecting emotion vector, command_stance_id) for TD-MPC2 expressive actor."""
+        """Return (continuous 9D intersecting emotion vector, command_stance_id) for TD-MPC2 expressive actor.
+        Gates floor-huddle fear anchor (index 7) strictly to extreme fear."""
         snap = self.organic_emotions.last_snapshot
-        return snap.emotion_vector.copy(), int(snap.command_stance_id)
+        vec = snap.emotion_vector.copy()
+        if (not snap.extreme_fear) and vec.size >= 9 and float(vec[7]) > 0.12:
+            excess = float(vec[7]) - 0.10
+            vec[7] = 0.10
+            vec[5] = float(np.clip(vec[5] + 0.35 * excess, 0.0, 1.0))
+            vec[0] = float(np.clip(vec[0] + 0.65 * excess, 0.0, 1.0))
+        return vec, int(snap.command_stance_id)
 
     def _compute_cover_point(self) -> tuple[float, float]:
         """Find a shelter spot strictly in the OPPOSITE direction away from the threat/sound source."""

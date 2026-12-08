@@ -149,11 +149,11 @@ class OrganicEmotionEngine:
         self.life_satisfaction = float(np.clip(self.life_satisfaction + 0.03 * w, 0.0, 1.0))
 
     def break_extreme_fear_on_owner_found(self) -> None:
-        """Immediately relieve extreme fear the instant Mobi finds its owner (safe-base recovery!)."""
+        """Immediately break extreme fear the instant Mobi finds its owner, while easing fear smoothly."""
         self._extreme_fear_active = False
         self._last_stranger_unfound_sec = 0.0
-        self.emo[self.IDX_FEAR] = float(min(float(self.emo[self.IDX_FEAR]) * 0.42, 0.45))
-        self.emo[self.IDX_SURPRISE] = float(min(float(self.emo[self.IDX_SURPRISE]) * 0.60, 0.35))
+        self.emo[self.IDX_FEAR] = float(min(float(self.emo[self.IDX_FEAR]) * 0.56, 0.48))
+        self.emo[self.IDX_SURPRISE] = float(min(float(self.emo[self.IDX_SURPRISE]) * 0.65, 0.38))
         self.record_small_win(0.95)
         self.last_snapshot = self._make_snapshot()
 
@@ -277,6 +277,7 @@ class OrganicEmotionEngine:
         call_idle_sec: float = 0.0,
         stranger_unfound_sec: float = 0.0,
         owner_beside_safe: bool = False,
+        severe_fear_context: float = 1.0,
         stochastic: bool = True,
     ) -> OrganicEmotionSnapshot:
         """Advance coupled 8-emotion dynamics smoothly by `dt` seconds."""
@@ -373,44 +374,50 @@ class OrganicEmotionEngine:
                 1.0,
             )
         )
-        # Exponential fear surge when encountering strangers WITHOUT finding the owner!
-        # Starts gentle right after spotting a stranger (t=0..4s -> normal expressive arms while seeking owner),
-        # then accelerates exponentially as seconds pass without locating the owner (t>=6.5s -> extreme fear!).
+        # Exponential fear surge when encountering genuinely fear-provoking strangers WITHOUT finding the owner!
+        # - Owner nearby (`owner_beside_safe`): strictly suppresses extreme fear (`t_fear <= 0.46`).
+        # - Mild/non-severe situation (`severe_fear_context < 0.45`, e.g. 1 calm distant stranger in familiar home
+        #   or habituated/owner-endorsed visitors): tension stays watchful (<= 0.58), NEVER falsely extreme fear!
+        # - Severe fear context (`severe_fear_context >= 0.45`, e.g. unendorsed crowd, cornered, unfamiliar/shock):
+        #   starts at moderate tension (existing arm motion + seeking owner), then rises exponentially into
+        #   extreme fear (`fear >= 0.88`) if the owner still cannot be found!
         unfound_t = 0.0 if owner_beside_safe else float(max(0.0, stranger_unfound_sec))
+        sev_ctx = float(np.clip(severe_fear_context, 0.0, 1.0))
         self._last_stranger_unfound_sec = unfound_t
-        exp_fear_surge = (
-            float(np.clip(0.06 * (math.exp(0.34 * min(unfound_t, 12.0)) - 1.0), 0.0, 1.0))
-            if unfound_t > 0.0
-            else 0.0
-        )
+        if unfound_t > 0.0 and sev_ctx >= 0.45:
+            sev_gain = float(np.clip((sev_ctx - 0.38) / 0.52, 0.25, 1.0))
+            exp_fear_surge = float(
+                np.clip(sev_gain * 0.055 * (math.exp(0.32 * min(unfound_t, 13.0)) - 1.0), 0.0, 1.0)
+            )
+        else:
+            exp_fear_surge = 0.0
 
-        # Base fear equilibrium: when strangers are freshly spotted (unfound_t < 4.5s), cap non-emergency
-        # self-threat contribution to moderate wariness (~0.58) so Mobi keeps existing arm expressions while
-        # searching for its owner; exponential surge escalates sharply into extreme fear if owner stays unfound!
+        # Base fear equilibrium:
         if owner_beside_safe:
             t_fear = float(
                 np.clip(
-                    (0.30 * threat_total + 0.28 * caut + 0.25 * o_thr)
+                    (0.26 * threat_total + 0.25 * caut + 0.22 * o_thr)
                     * (1.0 - 0.45 * stability_buffer)
                     * fear_inertia_gate,
                     0.0,
-                    0.50,
+                    0.46,
                 )
             )
         elif unfound_t > 0.0 and o_thr < 0.50:
+            moderate_cap = 0.62 if sev_ctx >= 0.45 else 0.56
             moderate_base = float(
                 np.clip(
-                    (0.42 * threat_total + 0.36 * caut + 0.22 * wm_s)
+                    (0.40 * threat_total + 0.35 * caut + 0.20 * wm_s)
                     * (1.0 - 0.35 * stability_buffer),
                     0.0,
-                    0.62,
+                    moderate_cap,
                 )
             )
             t_fear = float(
                 np.clip(
                     (moderate_base + (1.0 - moderate_base) * exp_fear_surge) * fear_inertia_gate,
                     0.0,
-                    1.0,
+                    1.0 if sev_ctx >= 0.45 else 0.62,
                 )
             )
         else:
@@ -448,11 +455,11 @@ class OrganicEmotionEngine:
         if happy_now >= 0.42 and o_thr < 0.75:
             coupled[self.IDX_FEAR] = min(float(coupled[self.IDX_FEAR]), float(self.emo[self.IDX_FEAR]) + 0.14)
         if owner_beside_safe:
-            coupled[self.IDX_FEAR] = min(float(coupled[self.IDX_FEAR]), 0.52)
+            coupled[self.IDX_FEAR] = min(float(coupled[self.IDX_FEAR]), 0.46)
 
         # Distinct relaxation time constants:
-        # - surprise reacts briskly (1.15s); fear escalates smoothly (3.0s) normally, accelerating exponentially
-        #   down to 0.95s as exp_fear_surge climbs when owner cannot be found!
+        # - surprise reacts briskly (1.15s); fear escalates smoothly (3.2s) normally, accelerating exponentially
+        #   down to 0.95s as exp_fear_surge climbs in severe fear contexts without owner!
         # - happiness drains smoothly faster (2.6s) under acute shock so happiness->surprise->fear stages naturally!
         # - social hurt/neglect/overload also softens happiness smoothly (4.2s) so sulky/gloom/dizzy are never masked!
         social_drain = (
@@ -464,7 +471,7 @@ class OrganicEmotionEngine:
         if owner_beside_safe:
             tau_fear = 1.4
         elif coupled[self.IDX_FEAR] > float(self.emo[self.IDX_FEAR]):
-            tau_fear = float(np.clip(3.0 - 2.05 * exp_fear_surge, 0.95, 3.0))
+            tau_fear = float(np.clip(3.2 - 2.25 * exp_fear_surge, 0.95, 3.2))
         else:
             tau_fear = 2.6
         taus = np.array([2.2, 3.8, 7.5, 9.0, 1.15, 3.0, tau_fear, tau_happy], dtype=np.float32)
@@ -477,13 +484,14 @@ class OrganicEmotionEngine:
         self.emo = np.clip(self.emo + rates * (coupled - self.emo) + noise, 0.0, 1.0)
         if owner_beside_safe:
             # Strict invariant: beside owner Mobi NEVER enters extreme fear!
-            self.emo[self.IDX_FEAR] = min(float(self.emo[self.IDX_FEAR]), 0.55)
+            self.emo[self.IDX_FEAR] = min(float(self.emo[self.IDX_FEAR]), 0.48)
             self._extreme_fear_active = False
         else:
             f_now = float(self.emo[self.IDX_FEAR])
-            if f_now >= 0.82:
+            # Raised extreme-fear bar (0.88 + severe_fear_context >= 0.45) so ONLY genuine severe fear triggers it!
+            if f_now >= 0.88 and sev_ctx >= 0.45:
                 self._extreme_fear_active = True
-            elif f_now < 0.62:
+            elif f_now < 0.64 or sev_ctx < 0.30:
                 self._extreme_fear_active = False
         self.last_snapshot = self._make_snapshot()
         return self.last_snapshot

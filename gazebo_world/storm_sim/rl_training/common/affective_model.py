@@ -196,13 +196,18 @@ class ProbabilisticAffectiveEngine:
         activity_confidence = _sigmoid(self.eta_conf)
 
         # 4) Continuous probabilistic behavioral modulation parameters
-        hesitation_prob = float(
-            np.clip(
-                0.15 * _sigmoid(9.5 * (caution - 0.56)) * _sigmoid(7.5 * (0.52 - activity_confidence)),
-                0.0,
-                0.16,
+        # Hesitation ONLY rises in genuine tension/fear (caution >= 0.48 & low confidence);
+        # in calm/confident state (caution < 0.38 or confidence >= 0.68), hesitation drops cleanly to ~0.0!
+        if caution < 0.38 or activity_confidence >= 0.68:
+            hesitation_prob = 0.0
+        else:
+            hesitation_prob = float(
+                np.clip(
+                    0.24 * _sigmoid(9.5 * (caution - 0.54)) * _sigmoid(8.0 * (0.56 - activity_confidence)),
+                    0.0,
+                    0.24,
+                )
             )
-        )
         # Probability of firmly covering eyes vs bolting to cover when panicked
         cower_vs_flee_prob = _sigmoid(11.0 * (caution - 0.82) + 6.5 * (0.58 - float(lidar_clearance_m)))
 
