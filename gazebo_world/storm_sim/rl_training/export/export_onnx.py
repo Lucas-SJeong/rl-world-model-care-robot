@@ -48,7 +48,7 @@ def export_storm_onnx(
 
     deploy = StormDeployPolicy(wm, ac).eval().cpu()
 
-    state = torch.randn(1, STATE_DIM, dtype=torch.float32)
+    state = torch.randn(1, storm_cfg.state_dim, dtype=torch.float32)
     prev_action = torch.zeros(1, TOTAL_ACTION_DIM, dtype=torch.float32)
     token_history = torch.zeros(1, storm_cfg.context_len, storm_cfg.d_model, dtype=torch.float32)
     prev_prior_logits = torch.zeros(1, storm_cfg.stoch_dims, storm_cfg.stoch_classes, dtype=torch.float32)

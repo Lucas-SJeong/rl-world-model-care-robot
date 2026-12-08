@@ -9,7 +9,7 @@ hardware:
   pin_memory: true
 
 observation:
-  state_dim: 52
+  state_dim: 60
   use_depth_cnn: false
   depth_grid_size: 64
 

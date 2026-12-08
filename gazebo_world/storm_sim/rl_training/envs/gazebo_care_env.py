@@ -63,6 +63,7 @@ from rl_training.common.schema import (
     CameraPerceptionPacket,
     EmotionInternalState,
     Esp32FacePacket,
+    GemmaSemanticPacket,
     HighLevelIntent,
     MicInteractionPacket,
     RpiBasePacket,
@@ -4608,6 +4609,71 @@ class GazeboCareEnv(gym.Env):
                 depth_grid=telem.depth_grid,
             )
         )
+        # Asynchronous ~1.0 Hz simulated Gemma VLM v2 semantic context (strictly visual, zero wall-hacking!)
+        if self.step_count <= 1 or (self.step_count % 10 == 0) or fall_seen:
+            # Infer current room semantic label from robot's own odometry room proximity
+            cur_room_name = "unknown"
+            best_rd = 1e9
+            for rname, rx, ry in self.active_rooms:
+                rd = math.hypot(telem.robot_x - rx, telem.robot_y - ry)
+                if rd < best_rd:
+                    best_rd = rd
+                    cur_room_name = rname
+            fall_state_gz = (
+                "confirmed_fall"
+                if (fall_seen and self.elder_fall_hold >= 0.5)
+                else ("suspected_fall" if fall_seen else ("resting_lying" if (visible and self.persona == "sleepy_rest") else "none"))
+            )
+            fall_sem_gz = (
+                0.95
+                if fall_state_gz == "confirmed_fall"
+                else (0.72 if fall_state_gz == "suspected_fall" else (0.04 if fall_state_gz == "resting_lying" else 0.0))
+            )
+            # Visual rapport: warm when owner & visitors are visibly co-present calmly; tense when crowded unendorsed strangers
+            if summary.owner_visible and (summary.endorsed_visitor_count > 0 or summary.unendorsed_stranger_count > 0):
+                rapport_gz = 0.72 if self.elder_mood >= 0.0 else -0.25
+            elif summary.unendorsed_stranger_count >= 2 and not summary.owner_visible:
+                rapport_gz = -0.45
+            else:
+                rapport_gz = 0.0
+            intent_gz = (
+                0.85
+                if (visible and (qwen_act == "wave" or self.aggregator.is_name_call_active(self.sim_time)))
+                else (-0.35 if (visible and qwen_act == "sleepy") else (0.35 if summary.owner_visible else 0.0))
+            )
+            own_tr_gz = summary.owner_track
+            app_match_gz = (
+                0.92
+                if (own_tr_gz is not None and summary.owner_visible and own_tr_gz.identity_source in ("face_verified", "appearance_inferred"))
+                else (0.0 if (summary.mismatch_active or not visible) else 0.35)
+            )
+            tone_gz = (
+                -0.80
+                if fall_seen
+                else (
+                    -0.55
+                    if (summary.unendorsed_stranger_count >= 2 and not summary.owner_visible)
+                    else (0.55 if summary.owner_visible else 0.0)
+                )
+            )
+            hazard_gz = float(np.clip((0.55 - telem.min_lidar_dist_m) / 0.45, 0.0, 0.85))
+            self.aggregator.update_gemma_vlm(
+                GemmaSemanticPacket(
+                    stamp=self.sim_time,
+                    person_id=resolved_pid,
+                    action=qwen_act,
+                    room_type=cur_room_name,
+                    fall_state=fall_state_gz,
+                    fall_semantic_conf=fall_sem_gz,
+                    owner_visitor_rapport=rapport_gz,
+                    person_intent_to_robot=intent_gz,
+                    vlm_appearance_match=app_match_gz,
+                    scene_social_tone=tone_gz,
+                    visual_hazard_score=hazard_gz,
+                    is_real_person=True,
+                ),
+                now_sec=self.sim_time,
+            )
         self.aggregator.update_rpi(
             RpiBasePacket(
                 stamp=self.sim_time,

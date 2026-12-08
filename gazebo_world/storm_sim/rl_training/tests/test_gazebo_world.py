@@ -903,3 +903,70 @@ def test_mixed_crowd_recognition_emotion_links_habituation_confidence_and_smooth
     finally:
         env.close()
 
+
+def test_gemma_vlm_v2_60d_outfit_memory_and_lossless_52d_to_60d_upgrade(tmp_path: Path) -> None:
+    """Verify portable 60D Gemma VLM v2 semantic channels, outfit-tag Re-ID recall,
+    persistent person memory JSON save/load, and lossless 52D -> 60D STORM/TD-MPC2 upgrade."""
+    import torch
+    from rl_training.common.schema import CONT_ACTION_DIM, LEGACY_STATE_DIM, NUM_INTENTS, parse_gemma_scene_context
+    from rl_training.world_model.hybrid import load_tdmpc2_checkpoint
+    from rl_training.world_model.storm import StormActorCritic, StormConfig, StormWorldModel, load_storm_checkpoint
+    from rl_training.world_model.tdmpc2 import TDMPC2Config, TDMPC2WorldModel
+
+    assert STATE_DIM == 60
+    agg = StateAggregator()
+    agg.reset(now_sec=0.0)
+    outfit = {"top_color": "gray", "top_type": "cardigan", "bottom_color": "black", "glasses": True, "hair": "white_short"}
+    pkt = parse_gemma_scene_context(
+        {
+            "schema_version": "gemma_scene_v2",
+            "person_id": "elder_01",
+            "action": "smile",
+            "room_type": "living",
+            "owner_visitor_rapport": 0.85,
+            "visual_hazard_score": 0.25,
+            "people": [
+                {"person_id": "elder_01", "is_real_person": True, "role_hint": "owner", "outfit_tags": outfit, "daily_memory_note": "거실에서 휴식 중"},
+                {"person_id": "guest_visitor_1", "is_real_person": True, "role_hint": "visitor", "social_interaction": "calm_presence"},
+            ],
+        },
+        now_sec=10.0,
+    )
+    agg.update_gemma_vlm(pkt, now_sec=10.0)
+    assert agg.person_memory["guest_visitor_1"]["intimacy"] > 0.16
+    res_back = agg.update_gemma_vlm(
+        parse_gemma_scene_context({"schema_version": "gemma_scene_v2", "person_id": "unknown", "people": [{"person_id": "unknown", "outfit_tags": outfit}]}, now_sec=11.0),
+        now_sec=11.0,
+    )
+    assert res_back["matched_person_id"] == "elder_01" and res_back["vlm_appearance_match"] >= 0.99
+
+    mem_p = tmp_path / "mem.json"
+    agg.save_person_memory(mem_p)
+    agg2 = StateAggregator()
+    assert agg2.load_person_memory(mem_p) and "elder_01" in agg2.person_semantic_memory
+
+    obs60, _ = agg.build_observation(now_sec=11.0)
+    assert obs60.shape == (60,) and np.isclose(obs60[52], 1.0) and obs60[56] >= 0.99
+    obs_stale, _ = agg.build_observation(now_sec=26.0)
+    assert obs_stale[52] == 0.0 and np.allclose(obs_stale[53:60], 0.0)
+
+    torch.manual_seed(17)
+    cfg52 = StormConfig(state_dim=LEGACY_STATE_DIM, use_depth_cnn=False, d_model=32, n_layers=1, n_heads=2, stoch_dims=4, stoch_classes=4, context_len=4)
+    wm52, ac52 = StormWorldModel(cfg52).eval(), StormActorCritic(cfg52).eval()
+    td52_cfg = TDMPC2Config(state_dim=LEGACY_STATE_DIM, intent_dim=NUM_INTENTS, action_dim=CONT_ACTION_DIM, latent_dim=32, mlp_dim=64)
+    td52 = TDMPC2WorldModel(td52_cfg).eval()
+    ckpt = {"storm_config": cfg52.__dict__, "wm_state_dict": wm52.state_dict(), "ac_state_dict": ac52.state_dict(), "tdmpc2_config": td52_cfg.__dict__, "tdmpc2_state_dict": td52.state_dict()}
+
+    cfg60 = StormConfig(state_dim=60, use_depth_cnn=False, d_model=32, n_layers=1, n_heads=2, stoch_dims=4, stoch_classes=4, context_len=4)
+    wm60, ac60 = StormWorldModel(cfg60).eval(), StormActorCritic(cfg60).eval()
+    load_storm_checkpoint(wm60, ac60, ckpt)
+    td60 = TDMPC2WorldModel(TDMPC2Config(state_dim=60, intent_dim=NUM_INTENTS, action_dim=CONT_ACTION_DIM, latent_dim=32, mlp_dim=64)).eval()
+    load_tdmpc2_checkpoint(td60, ckpt)
+
+    x60 = torch.randn(2, 60)
+    ih = torch.eye(NUM_INTENTS)[:2]
+    with torch.no_grad():
+        assert float((wm52.encode_posterior_logits(x60[:, :52]) - wm60.encode_posterior_logits(x60)).abs().max()) < 1e-6
+        assert float((td52.encode(x60[:, :52], intent=ih) - td60.encode(x60, intent=ih)).abs().max()) < 1e-6
+
+

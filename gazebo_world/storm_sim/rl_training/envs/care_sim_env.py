@@ -29,6 +29,7 @@ from rl_training.common.schema import (
     CameraPerceptionPacket,
     EmotionInternalState,
     Esp32FacePacket,
+    GemmaSemanticPacket,
     HighLevelIntent,
     MicInteractionPacket,
     RobotCommand,
@@ -1386,6 +1387,74 @@ class CareSimEnv(gym.Env):
                     depth_grid=depth_grid,
                 )
             )
+            # Simulated asynchronous ~1.0 Hz Gemma VLM v2 semantic context (realistic latency + freshness decay!)
+            if force_camera or (self.step_count % 10 == 0) or (visible and self.elder_falling):
+                room_sim = (
+                    "bedroom"
+                    if self.persona == "sleepy_rest"
+                    else ("entrance" if self.persona == "stranger_visit" else ("unknown" if self.persona == "novel_environment" else "living"))
+                )
+                fall_state_sim = (
+                    "confirmed_fall"
+                    if (visible and self.elder_falling and self.elder_fall_hold >= 0.5)
+                    else (
+                        "suspected_fall"
+                        if (visible and self.elder_falling)
+                        else ("resting_lying" if (visible and self.persona == "sleepy_rest") else "none")
+                    )
+                )
+                fall_sem_sim = (
+                    0.94
+                    if fall_state_sim == "confirmed_fall"
+                    else (0.72 if fall_state_sim == "suspected_fall" else (0.04 if fall_state_sim == "resting_lying" else 0.0))
+                )
+                intent_sim = (
+                    0.88
+                    if (visible and self.persona == "friendly_wave" and not self.wave_responded)
+                    else (
+                        -0.40
+                        if (visible and self.persona == "sleepy_rest")
+                        else (
+                            0.35
+                            if (visible and self.persona in ("normal_chat", "gloomy_head_down") and not self.is_stranger_episode)
+                            else (-0.15 if (visible and self.is_stranger_episode) else 0.0)
+                        )
+                    )
+                )
+                app_match_sim = (
+                    0.0
+                    if (not visible or self.is_stranger_episode or summary.mismatch_active)
+                    else (0.90 if out_src in ("face_verified", "appearance_inferred") else 0.55)
+                )
+                tone_sim = (
+                    -0.75
+                    if (visible and self.elder_falling)
+                    else (
+                        -0.45
+                        if (visible and self.is_stranger_episode and self.num_people >= 3)
+                        else (0.55 if (visible and not self.is_stranger_episode and self.elder_mood >= 0.2) else 0.0)
+                    )
+                )
+                rapport_sim = -0.25 if (visible and self.is_stranger_episode and self.num_people >= 3) else 0.0
+                min_obs_d = min((math.hypot(ox - self.robot_x, oy - self.robot_y) - r for ox, oy, r in self._obstacles), default=3.0)
+                hazard_sim = float(np.clip((0.75 - min_obs_d) / 0.65, 0.0, 0.85))
+                self.aggregator.update_gemma_vlm(
+                    GemmaSemanticPacket(
+                        stamp=self.sim_time,
+                        person_id=out_pid,
+                        action=qwen_act,
+                        room_type=room_sim,
+                        fall_state=fall_state_sim,
+                        fall_semantic_conf=fall_sem_sim,
+                        owner_visitor_rapport=rapport_sim,
+                        person_intent_to_robot=intent_sim,
+                        vlm_appearance_match=app_match_sim,
+                        scene_social_tone=tone_sim,
+                        visual_hazard_score=hazard_sim,
+                        is_real_person=True,
+                    ),
+                    now_sec=self.sim_time,
+                )
 
         left_d, front_d, right_d = self._compute_lidar_sectors()
         min_d = min(left_d, front_d, right_d)

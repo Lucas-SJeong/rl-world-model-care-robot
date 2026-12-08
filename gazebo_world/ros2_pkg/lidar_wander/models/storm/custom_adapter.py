@@ -1,4 +1,4 @@
-"""Native care-robot STORM World Model (52D + 64x64 Depth CNN) plugin for lidar_wander.
+"""Native care-robot STORM World Model (60D Gemma VLM v2 + 64x64 Depth CNN; 52D backward-compatible) plugin for lidar_wander.
 
 Automatically loads checkpoints produced by:
   - `rl_training/algorithms/train_storm.py --config rl_training/configs/train_4060.yaml`

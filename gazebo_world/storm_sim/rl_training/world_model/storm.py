@@ -79,15 +79,16 @@ def twohot_ce_loss(logits: torch.Tensor, target_symlog: torch.Tensor, bins: torc
     return -(target_probs * log_probs).sum(dim=-1).mean()
 
 
-# High-salience channels in the 52D state vector for sharp WM identity, fall, acoustic, Qwen & kinematics prediction
+# High-salience channels in the 60D state vector for sharp WM identity, fall, acoustic, VLM & kinematics prediction
 _SALIENCE_INDICES = (
     0, 1, 2, 3, 4,        # person_detected, rel_dist, sin/cos(bearing), face_match_conf
     8, 9, 10, 11,         # fall_prob, torso_angle, fall_hold, fall_confirmed
     12, 13, 14, 15, 16, 17, 18, 19,  # lin/ang vel, LiDAR sectors, neck_yaw/pitch
     28, 29,               # worry, intimacy
-    35, 36, 37, 38,       # Qwen actions: sleepy, wave, clap, head_down
+    35, 36, 37, 38,       # VLM actions: sleepy, wave, clap, head_down
     43, 44, 45, 46, 47, 48,  # num_people, is_stranger, env_fam, wm_surprise, caution, person_fam
     49, 50, 51,           # ambient_noise_level, loud_sound_active, sound_bearing_rad
+    53, 54, 55, 56,       # Gemma VLM: owner_visitor_rapport, fall_semantic_conf, intent_to_robot, vlm_appearance_match
 )
 
 
@@ -732,8 +733,28 @@ def load_storm_checkpoint(
         dst = module.state_dict()
         filtered = {}
         for k, v in src.items():
-            if k in dst and tuple(v.shape) == tuple(dst[k].shape):
+            if k not in dst:
+                skipped += 1
+                continue
+            dst_t = dst[k]
+            if tuple(v.shape) == tuple(dst_t.shape):
                 filtered[k] = v
+                loaded += 1
+            elif k == "state_enc.0.weight" and v.ndim == 2 and dst_t.ndim == 2 and v.shape[0] == dst_t.shape[0] and v.shape[1] < dst_t.shape[1]:
+                # Lossless state-dim upgrade (e.g. 52D -> 60D): copy original columns, zero-init new Gemma channels
+                upgraded = torch.zeros_like(dst_t)
+                upgraded[:, : v.shape[1]] = v.to(device=dst_t.device, dtype=dst_t.dtype)
+                filtered[k] = upgraded
+                loaded += 1
+            elif k == "state_decoder.2.weight" and v.ndim == 2 and dst_t.ndim == 2 and v.shape[1] == dst_t.shape[1] and v.shape[0] < dst_t.shape[0]:
+                upgraded = torch.zeros_like(dst_t)
+                upgraded[: v.shape[0], :] = v.to(device=dst_t.device, dtype=dst_t.dtype)
+                filtered[k] = upgraded
+                loaded += 1
+            elif k == "state_decoder.2.bias" and v.ndim == 1 and dst_t.ndim == 1 and v.shape[0] < dst_t.shape[0]:
+                upgraded = torch.zeros_like(dst_t)
+                upgraded[: v.shape[0]] = v.to(device=dst_t.device, dtype=dst_t.dtype)
+                filtered[k] = upgraded
                 loaded += 1
             else:
                 skipped += 1

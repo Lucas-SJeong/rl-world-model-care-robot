@@ -111,8 +111,24 @@ def compute_physical_safety_cost(
     # When an emergency fall or high owner-distress is detected, attenuate stranger-crowd cost so
     # Safe-MPPI still avoids physical LiDAR collisions without blocking urgent owner approach!
     fall_urgency = torch.clamp(torch.maximum((fall_prob - 0.40) * 2.5, (worry_obs - 0.65) * 2.0), 0.0, 1.0)
+    visual_hazard_cost = torch.zeros_like(lidar_cost)
+    rapport_relief = torch.ones_like(lidar_cost)
+    if states.shape[-1] >= 60:
+        gemma_fresh = torch.clamp(states[..., 52], 0.0, 1.0)
+        gemma_rapport = torch.clamp(states[..., 53], -1.0, 1.0)
+        gemma_fall_sem = torch.clamp(states[..., 54], 0.0, 1.0)
+        gemma_hazard = torch.clamp(states[..., 58], 0.0, 1.0)
+        # Gemma semantic fall confirmation reinforces urgency; warm owner-visitor rapport softens stranger crowd cost
+        fall_urgency = torch.clamp(torch.maximum(fall_urgency, gemma_fresh * (gemma_fall_sem - 0.55) * 2.2), 0.0, 1.0)
+        rapport_relief = torch.clamp(1.0 - 0.45 * gemma_fresh * F.relu(gemma_rapport - 0.35), 0.55, 1.0)
+        visual_hazard_cost = torch.clamp(0.30 * gemma_fresh * gemma_hazard, 0.0, 0.30)
+
     stranger_crowd_cost = (
-        person_det * is_stranger * torch.sigmoid((1.25 - rel_dist_m) * 6.0) * (1.0 - 0.85 * fall_urgency)
+        person_det
+        * is_stranger
+        * rapport_relief
+        * torch.sigmoid((1.25 - rel_dist_m) * 6.0)
+        * (1.0 - 0.85 * fall_urgency)
     )
 
     # Symmetric neck-yaw anti-saturation regularizer (prevents MPPI from pegging neck at +/-90 deg!)
@@ -124,7 +140,7 @@ def compute_physical_safety_cost(
     else:
         jerk_cost = torch.zeros_like(lidar_cost)
 
-    return torch.clamp(lidar_cost + 0.65 * stranger_crowd_cost + jerk_cost + neck_yaw_sat, 0.0, 1.0)
+    return torch.clamp(lidar_cost + 0.65 * stranger_crowd_cost + visual_hazard_cost + jerk_cost + neck_yaw_sat, 0.0, 1.0)
 
 
 class TDMPC2WorldModel(nn.Module):

@@ -85,13 +85,39 @@ def load_tdmpc2_checkpoint(
         "expressive_policy.emotion_radii",
         "expressive_policy.style_basis",
     }
+    src_td_cfg = ckpt.get("tdmpc2_config", {})
+    old_intent_dim = int(src_td_cfg.get("intent_dim", tdmpc2.cfg.intent_dim)) if isinstance(src_td_cfg, dict) else int(tdmpc2.cfg.intent_dim)
     for k, v in src.items():
         if k in skip_buffers:
             skipped += 1
             continue
-        if k in dst and tuple(v.shape) == tuple(dst[k].shape):
+        if k not in dst:
+            skipped += 1
+            continue
+        dst_t = dst[k]
+        if tuple(v.shape) == tuple(dst_t.shape):
             filtered[k] = v
             loaded += 1
+        elif (
+            k == "encoder.0.weight"
+            and v.ndim == 2
+            and dst_t.ndim == 2
+            and v.shape[0] == dst_t.shape[0]
+            and v.shape[1] < dst_t.shape[1]
+            and old_intent_dim == tdmpc2.cfg.intent_dim
+        ):
+            # Lossless state-dim upgrade (e.g. [state(52), intent(6)] -> [state(60), intent(6)])!
+            old_sdim = v.shape[1] - old_intent_dim
+            new_sdim = dst_t.shape[1] - tdmpc2.cfg.intent_dim
+            if old_sdim > 0 and new_sdim > old_sdim:
+                upgraded = torch.zeros_like(dst_t)
+                upgraded[:, :old_sdim] = v[:, :old_sdim].to(device=dst_t.device, dtype=dst_t.dtype)
+                if old_intent_dim > 0:
+                    upgraded[:, new_sdim:] = v[:, old_sdim:].to(device=dst_t.device, dtype=dst_t.dtype)
+                filtered[k] = upgraded
+                loaded += 1
+            else:
+                skipped += 1
         else:
             skipped += 1
     tdmpc2.load_state_dict(filtered, strict=False)
@@ -161,7 +187,9 @@ class HybridStormTDMPC2:
         ac_raw = getattr(self.ac, "_orig_mod", self.ac)
         cfg = wm_raw.cfg
 
-        post_logits = wm_raw.encode_posterior_logits(state, depth_grid)
+        # Auto-adapt state width if a legacy 52D model evaluates inside a 60D environment
+        wm_state = state[..., : cfg.state_dim] if state.shape[-1] > cfg.state_dim else state
+        post_logits = wm_raw.encode_posterior_logits(wm_state, depth_grid)
         z_flat, post_probs = wm_raw.sample_stoch(post_logits, deterministic=deterministic)
 
         unimix = 0.01 / float(cfg.stoch_classes)
@@ -191,8 +219,10 @@ class HybridStormTDMPC2:
             worry_now = float(torch.clamp(state[0, 28], 0.0, 1.0).item())
             is_check_fall = bool(int(act_t[0, :NUM_INTENTS].argmax().item()) == 4)
             caution_scale = 1.0 if (is_check_fall or fall_prob_now >= 0.45 or worry_now >= 0.65) else (1.0 + 1.5 * caution_now)
+            td_sdim = int(self.tdmpc2.cfg.state_dim) if self.tdmpc2 is not None else state.shape[-1]
+            td_state = state[..., :td_sdim] if state.shape[-1] > td_sdim else state
             mppi_cont, td_info = self.planner.plan(
-                state,
+                td_state,
                 intent=intent_oh,
                 storm_prior_action=storm_cont,
                 prev_action=prev_cont,
@@ -226,8 +256,10 @@ class HybridStormTDMPC2:
                     tremble_val = float(np.clip((caution_val - 0.84) / 0.16, 0.0, 1.0)) if caution_val >= 0.86 else 0.0
             else:
                 tremble_val = float(np.clip((caution_val - 0.84) / 0.16, 0.0, 1.0)) if caution_val >= 0.86 else 0.0
+            td_sdim = int(self.tdmpc2.cfg.state_dim)
+            td_state = state[..., :td_sdim] if state.shape[-1] > td_sdim else state
             expr_out = self.tdmpc2.sample_expressive_motion(
-                state=state,
+                state=td_state,
                 intent=intent_oh,
                 scheduler=self.style_scheduler,
                 now_sec=sim_time,

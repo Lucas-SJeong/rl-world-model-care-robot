@@ -27,7 +27,7 @@ from rl_training.algorithms.train_storm import (
     build_storm_config,
     resolve_amp_dtype,
 )
-from rl_training.common.schema import NUM_INTENTS, TOTAL_ACTION_DIM
+from rl_training.common.schema import NUM_INTENTS, STATE_DIM, TOTAL_ACTION_DIM
 from rl_training.envs.gazebo_care_env import GazeboCareEnv
 from rl_training.world_model.hybrid import (
     HybridStormTDMPC2,
@@ -171,6 +171,9 @@ def run_gazebo_storm_training(
         resume_mtime = float(resume_path.stat().st_mtime)
         ckpt = torch.load(resume_path, map_location=device, weights_only=True)
         ckpt_cfg = StormConfig.from_dict(ckpt["storm_config"])
+        # Seamlessly hot-upgrade legacy 52D checkpoints to 60D (lossless zero-padded Gemma VLM channels)
+        if ckpt_cfg.state_dim < STATE_DIM:
+            ckpt_cfg.state_dim = STATE_DIM
         wm = StormWorldModel(ckpt_cfg).to(device)
         ac = StormActorCritic(ckpt_cfg).to(device)
         loaded_k, skipped_k = load_storm_checkpoint(wm, ac, ckpt)
@@ -178,6 +181,7 @@ def run_gazebo_storm_training(
         td_loaded = 0
         if enable_tdmpc2 and "tdmpc2_state_dict" in ckpt:
             tdmpc2_cfg = TDMPC2Config.from_dict(ckpt.get("tdmpc2_config", {}))
+            tdmpc2_cfg.state_dim = storm_cfg.state_dim
             tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device)
             td_loaded, _ = load_tdmpc2_checkpoint(tdmpc2, ckpt)
             td_ready = td_loaded > 0

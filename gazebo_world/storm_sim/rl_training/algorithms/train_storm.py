@@ -410,6 +410,8 @@ def train(
         if tdmpc2 is not None and "tdmpc2_state_dict" in ckpt:
             if "tdmpc2_config" in ckpt:
                 tdmpc2_cfg = TDMPC2Config.from_dict(ckpt["tdmpc2_config"])
+                # Always match current STORM state_dim so 52D checkpoints cleanly transplant to 60D!
+                tdmpc2_cfg.state_dim = storm_cfg.state_dim
                 tdmpc2 = TDMPC2WorldModel(tdmpc2_cfg).to(device)
             td_loaded, _ = load_tdmpc2_checkpoint(tdmpc2, ckpt)
             td_updates = int(ckpt.get("tdmpc2_updates", 200 if td_loaded > 0 else 0))

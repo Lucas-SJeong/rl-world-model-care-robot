@@ -199,7 +199,7 @@ bash gazebo_world/run_train4060_gazebo.sh --mode eval --scenario stress_all --st
 | **3D 월드 & 2축 180° 목 팬/틸트 SDF** | `plan_home.world`(15m×15m) + 미학습 `unseen_studio.world`(12m×10m), 3D 관계 명찰·머리 위 배지, Waffle 중심 LiDAR(`/scan`), **2축 180° 목 서보(`neck_yaw_joint` ±90°, `neck_pitch_joint` ±90°)** + `/mobi/neck_pitch_cmd`, 눈 가림 양손·떨림 지느러미 |
 | **시야 기반 인원 인지 & 얼굴/WM 신원 확인** | 카메라 시야에 실제 포착된 사람만 인지 인원수(`perceived_num_people`)에 등록하며, 탐사 중 빈 자리 확인 또는 STORM WM 부재 예측 시 인원수 감소. 미확인 인물은 경계를 유지하다 2축 목으로 얼굴을 확인하거나 WM 연속 예측으로 신원 추론 후 친숙도에 맞춰 경계 조정 |
 | **제자리 회전 억제·반대 방향 대피·광역 탐험** | 제자리 빙글빙글 회전(`lin_vel≈0, |ang_vel|>0.45`) 대신 180° 목 스캔 + 프론티어 전진 및 페널티 적용, 도주 시 위협 대상 반대 벡터(`away_dot>0`)로 경로 계획·보상, 탐사 모드 시 미방문 원거리 셀·방 탐색 보상 |
-| **동적 친밀도 학습 & STORM-RL 정합성** | 52D 상태 / 11D 행동 유지. 단순 대화는 친밀도 상승이 미미하며, 쓰다듬기·친밀한 대화·누적 교감으로 상승하고 욕설/비방·무례한 급접근은 친밀도 하락+경계 상승. STORM AC 상상 학습 시 WM 가중치 동결 및 ONNX `StormDeployPolicy` 이산 의도 토큰 분포 정렬 |
+| **동적 친밀도 학습 & STORM-RL 정합성** | **60D 상태(기존 52D + Gemma VLM 의미·인물기억 8D, 52D 체크포인트 무손실 자동 이식)** / 11D 행동. 단순 대화는 친밀도 상승이 미미하며, 쓰다듬기·친밀한 대화·주인-방문자 친밀 보증(`owner_endorsed`)·누적 교감으로 상승하고 욕설/비방·무례한 급접근은 친밀도 하락+경계 상승. STORM AC 상상 학습 시 WM 가중치 동결 및 ONNX `StormDeployPolicy` 이산 의도 토큰 분포 정렬 |
 | **카메라 전용 낙상 인식 & 지속 주시** | 벽 뒤 충격음이나 추정 신호만으로는 낙상을 확정하지 않으며, **카메라가 낙상 어르신을 시각적으로 인식(`person_detected` + 낙상 감지)** 한 경우에만 비상 확정 및 카메라 시선 고정(접근·현장 대기 중 지속 주시) |
 | **자유 탐험 ↔ 주인 동행 전환 게이트** | `주인동행(18~32초)` ↔ `자유탐험(15~26초)` → `주인복귀(수색)` 3단계 구조. 복귀 중에는 **카메라로 주인을 실제로 찾기 전까지** 동행 전환 및 탐험 재진입을 차단해 부자연스러운 모드 진동을 방지 |
 | **시야 유지 & 월드모델 예측 추적** | 주인 동행 중 자유롭게 배회하되 카메라 시야각(FOV) 안에 주인을 유지하고, 시야 이탈 시 정답 좌표를 쓰지 않고 STORM 월드모델 디코딩·3-step 미래 상상 궤적(`ElderBeliefTracker`, `wm_follow`)으로 예상 이동 경로를 따라가 재포착 |
@@ -208,7 +208,25 @@ bash gazebo_world/run_train4060_gazebo.sh --mode eval --scenario stress_all --st
 
 ---
 
-## 6. 자동 테스트 실행
+## 6. Gemma VLM 연동 출력 규격 (`gemma_scene_v2` → `60D` 월드모델)
+
+VLM을 **Gemma**로 교체할 때 `/perception/scene_context` (`std_msgs/String` JSON, 기존 `person_id`·`action`·`event` 100% 하위 호환)에 아래 `gemma_scene_v2` 필드를 포함해 `0.5~2 Hz` 비동기 발행하면 STORM v2(`obs[52..59]`) · TD-MPC2 안전비용 · `StateAggregator` 옷차림/장기 인물 기억과 자동 동기화됩니다 *(기존 `52D` 체크포인트도 무손실 자동 이식)*.
+
+| JSON 필드 | 범위 / 값 | 월드모델 `obs[52..59]` 및 메모리 매핑 |
+|---|---|---|
+| *(수신 경과)* | `12초` 선형 감쇠 `0..1` | `obs[52]` `gemma_valid_freshness` |
+| `owner_visitor_rapport` | `-1.0 ~ +1.0` | `obs[53]` + `>= 0.45` 시 `owner_endorsed` 자동 적용 |
+| `fall_assessment` | `{state: none\|resting_lying\|suspected_fall\|confirmed_fall, confidence: 0..1}` | `obs[54]` `fall_semantic_conf` (`resting_lying`은 `<= 0.15`) |
+| `person_intent_to_robot` | `-1.0 ~ +1.0` | `obs[55]` 로봇을 향한 시각적 의도 |
+| `people[].outfit_tags` | `{top_color, top_type, bottom_color, glasses, hair, accessories}` | `obs[56]` `vlm_appearance_match` + `appearance_memory` 뒷모습 재인식 |
+| `scene_social_tone` | `-1.0 ~ +1.0` | `obs[57]` 실내 사회적 분위기 |
+| `visual_hazard_score` | `0.0 ~ 1.0` | `obs[58]` + TD-MPC2 시각 위험 안전비용 |
+| `room_type` | `unknown\|living\|kitchen\|bedroom\|bathroom\|entrance` | `obs[59]` 공간 의미 유형 코드 |
+| `people[].is_real_person` | `true\|false` | `false` 시 TV·거울·포스터 오탐 인물 자동 제거 |
+
+---
+
+## 7. 자동 테스트 실행
 
 ```bash
 PYTHONPATH=gazebo_world/storm_sim ~/mobi_wsl_venv/bin/python -m pytest gazebo_world/storm_sim/rl_training/tests/test_gazebo_world.py -v

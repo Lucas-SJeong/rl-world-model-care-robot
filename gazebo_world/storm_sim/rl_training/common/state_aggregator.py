@@ -1,8 +1,10 @@
-"""Non-blocking Fixed-Tick Whiteboard state aggregator (52D care_interfaces v1 aligned)."""
+"""Non-blocking Fixed-Tick Whiteboard state aggregator (60D care_interfaces v1 + Gemma VLM v2 aligned)."""
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,10 +20,13 @@ from rl_training.common.schema import (
     CameraPerceptionPacket,
     EmotionInternalState,
     Esp32FacePacket,
+    GemmaSemanticPacket,
     MicInteractionPacket,
     RpiBasePacket,
     Stm32BodyPacket,
     appearance_cosine_similarity,
+    encode_outfit_tags_to_sig,
+    encode_room_type,
     get_intimacy_floor,
     infer_person_role,
     is_name_call,
@@ -29,17 +34,18 @@ from rl_training.common.schema import (
 
 
 class StateAggregator:
-    """Collects asynchronous multi-rate updates and builds fixed 10 Hz 49D tensors.
+    """Collects asynchronous multi-rate updates and builds fixed 10 Hz 60D tensors.
 
-    Directly ingests Qwen Person.action & /perception/scene_context, HSEmotion valence,
+    Directly ingests Gemma/Qwen VLM scene context (9-action + 8D semantic channels), HSEmotion valence,
     YOLO fall level, STM32/ESP32 Touch.gesture & BodyEvent, Whisper/Kanana state,
-    per-person intimacy/familiarity memory, spatial room familiarity, and online
+    per-person intimacy/familiarity & outfit/semantic memory, spatial room familiarity, and online
     STORM world-model prediction surprise (KL).
     """
 
     UTTERANCE_DECAY_SEC = 15.0
     LOUD_SOUND_DECAY_SEC = 3.0
     NAME_CALL_DECAY_SEC = 10.0
+    GEMMA_FRESH_DECAY_SEC = 12.0
     SPATIAL_CELL_M = 0.50
 
     def __init__(self) -> None:
@@ -49,8 +55,10 @@ class StateAggregator:
         self.rpi = RpiBasePacket()
         self.mic = MicInteractionPacket()
         self.emotion = EmotionInternalState()
+        self.gemma = GemmaSemanticPacket()
         self._has_camera = False
         self.person_memory: dict[str, dict[str, Any]] = {}
+        self.person_semantic_memory: dict[str, dict[str, Any]] = {}
         self.appearance_memory: dict[str, np.ndarray] = {}
         self.spatial_visits: dict[tuple[int, int], float] = {}
         self.last_affective: Any = None
@@ -65,12 +73,14 @@ class StateAggregator:
         self.rpi = RpiBasePacket(stamp=now_sec)
         self.mic = MicInteractionPacket(stamp=now_sec)
         self.emotion = EmotionInternalState(stamp=now_sec)
+        self.gemma = GemmaSemanticPacket(stamp=-100.0)
         self._has_camera = False
         self.last_affective = None
         self.last_organic_emotion = None
         self.last_owner_interaction_sec = float(now_sec)
         if clear_memory:
             self.person_memory.clear()
+            self.person_semantic_memory.clear()
             self.appearance_memory.clear()
             self.spatial_visits.clear()
 
@@ -450,8 +460,139 @@ class StateAggregator:
     def update_emotion(self, pkt: EmotionInternalState) -> None:
         self.emotion = pkt
 
+    def update_gemma_vlm(self, pkt: GemmaSemanticPacket, now_sec: float | None = None) -> dict[str, Any]:
+        """Ingest asynchronous Gemma VLM v2 semantic packet (0.5~2 Hz) and update person/outfit memory.
+
+        Returns a summary dict with `matched_person_id`, `vlm_appearance_match`, and `filtered_non_real`.
+        """
+        stamp = float(pkt.stamp if now_sec is None else now_sec)
+        pkt.stamp = stamp
+        matched_pid = "unknown"
+        best_app_match = float(np.clip(pkt.vlm_appearance_match, 0.0, 1.0))
+        filtered_non_real = not bool(pkt.is_real_person)
+
+        for card in pkt.people:
+            if not card.is_real_person:
+                filtered_non_real = True
+                continue
+            outfit_sig = encode_outfit_tags_to_sig(card.outfit_tags)
+            cpid = card.person_id or "unknown"
+            if cpid != "unknown":
+                # Store/update durable semantic + daily outfit profile for this verified person
+                sem = self.person_semantic_memory.setdefault(
+                    cpid,
+                    {
+                        "role": infer_person_role(cpid, card.role_hint if card.role_hint != "unknown" else None),
+                        "outfit_tags": {},
+                        "appearance_note": "",
+                        "daily_notes": [],
+                        "last_room": "unknown",
+                        "last_seen_sec": stamp,
+                    },
+                )
+                if card.role_hint in ("owner", "family", "visitor", "stranger"):
+                    sem["role"] = card.role_hint
+                    if cpid not in self.person_memory:
+                        self.set_person_role(cpid, card.role_hint)
+                if card.outfit_tags:
+                    sem["outfit_tags"] = dict(card.outfit_tags)
+                if card.appearance_note:
+                    sem["appearance_note"] = card.appearance_note
+                if card.daily_memory_note:
+                    notes = sem["daily_notes"]
+                    if not notes or notes[-1] != card.daily_memory_note:
+                        notes.append(card.daily_memory_note)
+                        if len(notes) > 8:
+                            del notes[:-8]
+                if pkt.room_type and pkt.room_type != "unknown":
+                    sem["last_room"] = pkt.room_type
+                sem["last_seen_sec"] = stamp
+
+                if outfit_sig is not None:
+                    prev_sig = self.appearance_memory.get(cpid)
+                    if prev_sig is not None:
+                        sim = appearance_cosine_similarity(outfit_sig, prev_sig)
+                        best_app_match = max(best_app_match, float(np.clip(sim, 0.0, 1.0)))
+                    else:
+                        best_app_match = max(best_app_match, 0.85)
+                    self.register_person_appearance(cpid, outfit_sig, alpha=0.40)
+                    matched_pid = cpid
+
+                if card.social_interaction and card.social_interaction != "none":
+                    self.record_social_interaction(cpid, card.social_interaction, intensity=0.85, dt=0.5)
+            elif outfit_sig is not None:
+                # Unverified/back-turned person: check today's remembered outfit signatures!
+                m_pid, m_sim = self.match_person_by_appearance(outfit_sig, threshold=0.84)
+                if m_pid != "unknown":
+                    matched_pid = m_pid
+                    best_app_match = max(best_app_match, float(np.clip(m_sim, 0.0, 1.0)))
+
+        # Triadic social referencing from Gemma VLM: warm owner-visitor rapport endorses present visitors
+        if pkt.owner_visitor_rapport >= 0.45:
+            for card in pkt.people:
+                if not card.is_real_person:
+                    continue
+                cpid = card.person_id or "unknown"
+                role = self.get_person_role(cpid) if cpid != "unknown" else card.role_hint
+                if cpid != "unknown" and role not in ("owner", "family"):
+                    self.record_social_interaction(
+                        cpid,
+                        "owner_endorsed",
+                        intensity=float(np.clip(pkt.owner_visitor_rapport, 0.5, 1.3)),
+                        dt=0.6,
+                    )
+        elif pkt.owner_visitor_rapport <= -0.45:
+            for card in pkt.people:
+                if not card.is_real_person:
+                    continue
+                cpid = card.person_id or "unknown"
+                role = self.get_person_role(cpid) if cpid != "unknown" else card.role_hint
+                if cpid != "unknown" and role not in ("owner", "family"):
+                    self.record_social_interaction(
+                        cpid,
+                        "rude_approach",
+                        intensity=float(np.clip(abs(pkt.owner_visitor_rapport), 0.5, 1.2)),
+                        dt=0.5,
+                    )
+
+        pkt.vlm_appearance_match = float(np.clip(best_app_match, 0.0, 1.0))
+        self.gemma = pkt
+        return {
+            "matched_person_id": matched_pid,
+            "vlm_appearance_match": pkt.vlm_appearance_match,
+            "filtered_non_real": filtered_non_real,
+        }
+
+    def save_person_memory(self, path: str | Path) -> Path:
+        """Persist relational & Gemma semantic/outfit memory to JSON for multi-day recall."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "person_memory": self.person_memory,
+            "person_semantic_memory": self.person_semantic_memory,
+            "appearance_memory": {k: [float(x) for x in v.tolist()] for k, v in self.appearance_memory.items()},
+        }
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return out
+
+    def load_person_memory(self, path: str | Path) -> bool:
+        """Restore previously saved relational & Gemma semantic/outfit memory JSON if present."""
+        src = Path(path)
+        if not src.is_file():
+            return False
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(data.get("person_memory"), dict):
+            self.person_memory.update(data["person_memory"])
+        if isinstance(data.get("person_semantic_memory"), dict):
+            self.person_semantic_memory.update(data["person_semantic_memory"])
+        if isinstance(data.get("appearance_memory"), dict):
+            for k, vals in data["appearance_memory"].items():
+                if isinstance(vals, list) and len(vals) > 0:
+                    self.register_person_appearance(str(k), vals, alpha=1.0)
+        return True
+
     def build_observation(self, now_sec: float) -> tuple[np.ndarray, np.ndarray]:
-        """Snapshot the whiteboard at `now_sec` into (state_vec[52], depth_grid[1,64,64])."""
+        """Snapshot the whiteboard at `now_sec` into (state_vec[60], depth_grid[1,64,64])."""
         cam_age = max(0.0, now_sec - self.camera.stamp) if self._has_camera else 10.0
         cam_age_norm = float(np.clip(cam_age / 10.0, 0.0, 1.0))
 
@@ -519,6 +660,17 @@ class StateAggregator:
             noise_level = float(np.clip(self.mic.ambient_noise_level * 0.25, 0.0, 1.0))
             sound_bearing_norm = 0.0
 
+        # Gemma VLM v2 asynchronous semantic channels (obs[52..59], 12s linear freshness gate)
+        gemma_age = max(0.0, now_sec - float(self.gemma.stamp)) if self.gemma.stamp > -50.0 else self.GEMMA_FRESH_DECAY_SEC
+        gemma_fresh = float(np.clip(1.0 - gemma_age / self.GEMMA_FRESH_DECAY_SEC, 0.0, 1.0))
+        gemma_rapport = float(np.clip(self.gemma.owner_visitor_rapport, -1.0, 1.0)) * gemma_fresh
+        gemma_fall_sem = float(np.clip(self.gemma.fall_semantic_conf, 0.0, 1.0)) * gemma_fresh
+        gemma_intent = float(np.clip(self.gemma.person_intent_to_robot, -1.0, 1.0)) * gemma_fresh
+        gemma_app_match = float(np.clip(self.gemma.vlm_appearance_match, 0.0, 1.0)) * gemma_fresh
+        gemma_tone = float(np.clip(self.gemma.scene_social_tone, -1.0, 1.0)) * gemma_fresh
+        gemma_hazard = float(np.clip(self.gemma.visual_hazard_score, 0.0, 1.0)) * gemma_fresh
+        gemma_room = encode_room_type(self.gemma.room_type) if gemma_fresh > 0.0 else 0.0
+
         obs = np.array(
             [
                 # [0..5] User perception (/perception/people)
@@ -564,7 +716,7 @@ class StateAggregator:
                 float(np.clip(self.emotion.gloom, 0.0, 1.0)),
                 float(np.clip(self.emotion.worry, 0.0, 1.0)),
                 float(np.clip(self.emotion.intimacy, 0.0, 1.0)),
-                # [30..38] Qwen Person.action + /perception/scene_context 9-dim one-hot
+                # [30..38] VLM Person.action + /perception/scene_context 9-dim one-hot
                 *qwen_onehot,
                 # [39..40] Touch.gesture features
                 is_stroke,
@@ -583,6 +735,15 @@ class StateAggregator:
                 noise_level,
                 1.0 if loud_active else 0.0,
                 sound_bearing_norm,
+                # [52..59] Gemma VLM v2 semantic & person-memory channels
+                gemma_fresh,
+                gemma_rapport,
+                gemma_fall_sem,
+                gemma_intent,
+                gemma_app_match,
+                gemma_tone,
+                gemma_hazard,
+                gemma_room,
             ],
             dtype=np.float32,
         )
