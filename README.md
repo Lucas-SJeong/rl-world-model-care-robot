@@ -9,11 +9,11 @@ English · [한국어](./README.ko.md) · Mirrored from [carebot-team/care-robot
   <tr>
     <td width="50%" align="center">
       <img src="./cad/concept/img/B_iso.png" alt="Mobi exterior shell concept" width="100%" /><br />
-      <sub><b>Exterior Shell Concept</b> — rounded enclosure, visor, 2-DOF neck &amp; arms</sub>
+      <sub><b>Exterior Shell Concept</b> — rounded enclosure &amp; face visor</sub>
     </td>
     <td width="50%" align="center">
       <img src="./cad/concept/img/0_now.png" alt="Mobi translucent OpenSCAD assembly" width="100%" /><br />
-      <sub><b>Parametric OpenSCAD Assembly</b> — 4-tier stack, D435, LiDAR, 6-axis servos</sub>
+      <sub><b>OpenSCAD Assembly</b> — 4-tier stack, D435, LiDAR &amp; 6-axis servos</sub>
     </td>
   </tr>
 </table>
@@ -28,22 +28,22 @@ Sensors run at mismatched rates (RealSense D435 vision, touch/IMU MCUs, 2D LiDAR
   RealSense D435 · 2D LiDAR · STM32 (Touch/IMU) · ESP32-S3 · Mic / LLM
                                    │
                                    ▼
-                 StateAggregator (10 Hz, lock-free)
-                 52D POMDP vector + optional 64×64 depth grid
+                  StateAggregator (10 Hz, lock-free)
+                  52D POMDP state + 64×64 depth grid
                                    │
-                    ┌──────────────┴──────────────┐
-                    ▼                             ▼
-           STORM World Model              TD-MPC2 Planner
-           Causal Transformer             SimNorm latent dynamics
-           32×32 latents, H=15            Safe-MPPI (H=5, N=512)
-           KL surprise → caution          continuous velocity & neck
-                    └──────────────┬──────────────┘
+                   ┌───────────────┴───────────────┐
+                   ▼                               ▼
+          STORM World Model                TD-MPC2 Planner
+          Causal Transformer               SimNorm latent dynamics
+          32×32 latents, H=15              Safe-MPPI (H=5, N=512)
+          KL surprise → caution            continuous velocity & neck
+                   └───────────────┬───────────────┘
                                    ▼
-                SafetyShield (Priority 0–4 overrides)
-                lifted/tilt · fall · LiDAR <0.5m · dialogue · clamps
+                 SafetyShield (Priority 0–4 overrides)
+             lifted · fall · LiDAR <0.5m · dialogue · clamps
                                    │
                                    ▼
-         ROS 2 care_interfaces v1 → /emotion/action · /robot/expression
+        ROS 2 care_interfaces v1 → /emotion/action · /robot/expression
 ```
 
 ## World Model & Reinforcement Learning
@@ -91,11 +91,11 @@ Mechanical assembly is written parametrically in OpenSCAD ([`cad/assembly.scad`]
   <tr>
     <td width="50%" align="center">
       <img src="./cad/img/arm_pose.png" alt="Mobi articulated arm kinematics and internal stack" width="100%" /><br />
-      <sub><b>Internal Stack &amp; Kinematics</b> — shoulder pitch 40°, abduction 60°</sub>
+      <sub><b>Internal Stack &amp; Arms</b> — pitch 40°, abduction 60°</sub>
     </td>
     <td width="50%" align="center">
       <img src="./cad/img/assembly_side.png" alt="Mobi side orthographic section" width="100%" /><br />
-      <sub><b>Side Section</b> — 4-tier electronics stack (batteries → Orin → Nucleo/servos → mic/head)</sub>
+      <sub><b>Side Section</b> — 4-tier electronics stack (454 mm · 4.7 kg)</sub>
     </td>
   </tr>
 </table>
