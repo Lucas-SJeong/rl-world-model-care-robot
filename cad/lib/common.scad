@@ -36,3 +36,12 @@ module waffle_holes(nx, ny, slot_len = 2) {
                    (j - (ny - 1) / 2) * waffle_pitch_y, 0])
             slot(m3_hole, slot_len);
 }
+
+// 가로 구멍용 눈물방울 구멍 (z 방향 기둥 모양으로 만든 뒤 회전해서 쓴다)
+// 출력 방향에서 +y 쪽이 위가 되도록 45° 지붕을 붙인다. 지름 d, 길이 t (가운데 정렬)
+module teardrop_hole(d, t = 50) {
+    translate([0, 0, -t / 2]) linear_extrude(t) union() {
+        circle(d = d);
+        polygon([[-d / 2 * cos(45), d / 2 * sin(45)], [0, d / 2 / cos(45)], [d / 2 * cos(45), d / 2 * sin(45)]]);
+    }
+}
