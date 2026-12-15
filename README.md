@@ -52,15 +52,15 @@ Sensors run at mismatched rates (RealSense D435 vision, touch/IMU MCUs, 2D LiDAR
 [`world_model/storm.py`](https://github.com/Lucas-SJeong/rl-world-model-care-robot/blob/feat/care_rl-world-model/rl_training/world_model/storm.py) · [`algorithms/train_storm.py`](https://github.com/Lucas-SJeong/rl-world-model-care-robot/blob/feat/care_rl-world-model/rl_training/algorithms/train_storm.py)
 
 - **Backbone:** Pre-Norm Causal Transformer (`d_model=512`, 4 layers, 8 heads, `context=64`; `d_model=256` dev config) over `32×32` discrete stochastic latents, optional `1×64×64` egocentric depth/occupancy CNN, and DreamerV3 `symlog` reward/value heads.
-- **ONNX-safe attention:** Explicit `matmul` + additive causal masking instead of dynamic FlashAttention kernels so static-shape ONNX / TensorRT export stays deterministic.
+- **ONNX-safe attention:** Explicit `matmul` + additive causal masking instead of dynamic FlashAttention kernels so static-shape ONNX export stays deterministic.
 - **Latent imagination RL:** Alternates world-model updates with Imagination Actor-Critic over `H = 15` latent rollouts (`γ = 0.99`, `λ = 0.95`).
 - **Real-time KL surprise:** `StormDeployPolicy` strips the observation decoder while keeping `prior_head`, outputting the 11D action alongside posterior-vs-prior KL divergence (`wm_surprise`) in `< 10 ms` (`< 150 MB` on Orin) to measure spatial/behavioral novelty.
 
-### TD-MPC2 — Continuous Motion & Safe-MPPI
+### TD-MPC2 — Continuous Motion & Safe-MPPI Module
 [`world_model/tdmpc2.py`](https://github.com/Lucas-SJeong/rl-world-model-care-robot/blob/feat/care_rl-world-model/rl_training/world_model/tdmpc2.py)
 
-- Decoder-free SimNorm latent dynamics paired with **Constraint-Aware Safe-MPPI** (`H = 5`, 512 sampled trajectories, `safety_cost_weight = 10.0`) for social approach velocity and 6-axis servo smoothing.
-- Reads STORM's caution level and motion style (`calm`, `hesitant`, `cowering`, `startled_flee`) into trajectory cost evaluation while penalizing collision and standoff violations.
+- Standalone decoder-free SimNorm latent dynamics module paired with **Constraint-Aware Safe-MPPI** (`H = 5`, 512 sampled trajectories, `safety_cost_weight = 10.0`), unit-tested for social approach velocity and 6-axis servo smoothing.
+- Designed to consume STORM's caution level and motion style (`calm`, `hesitant`, `cowering`, `startled_flee`) into trajectory cost evaluation while penalizing collision and standoff violations.
 
 ### State, Action & Safety Shield
 [`common/schema.py`](https://github.com/Lucas-SJeong/rl-world-model-care-robot/blob/feat/care_rl-world-model/rl_training/common/schema.py) · [`common/safety_shield.py`](https://github.com/Lucas-SJeong/rl-world-model-care-robot/blob/feat/care_rl-world-model/rl_training/common/safety_shield.py)
@@ -102,8 +102,8 @@ Mechanical assembly is written parametrically in OpenSCAD ([`cad/assembly.scad`]
 
 | Node | Hardware | Responsibilities |
 | :--- | :--- | :--- |
-| **Training & LLM PC** | RTX 4070 Super 12GB (also 4060 / 1660) | BF16 STORM & TD-MPC2 training, real-time Qwen3-VL-4B & Kanana LLM |
-| **On-Board Compute** | NVIDIA Jetson Orin Nano 8GB (Ubuntu 24.04, ROS 2 Jazzy) | STORM + TD-MPC2 ONNX/TRT (`~0.3 GB`), YOLO11n-pose, YuNet/SFace, HSEmotion, STT/TTS, Nav2 |
+| **Training & LLM PC** | RTX 4070 Super 12GB (also 4060 / 1660) | BF16 STORM training, real-time Qwen3-VL-4B & Kanana LLM |
+| **On-Board Compute** | NVIDIA Jetson Orin Nano 8GB (Ubuntu 24.04, ROS 2 Jazzy) | STORM ONNX Runtime policy (`~0.3 GB`), YOLO11n-pose, YuNet/SFace, HSEmotion, STT/TTS, Nav2 |
 | **Mobile Base** | TurtleBot3 Waffle Pi (Raspberry Pi + 2D LiDAR) | Differential drive, `/scan`, `/odom` |
 | **MCUs & Actuators** | ESP32-S3 · STM32 Nucleo-F411RE · 6× STS3215 · RealSense D435 | 4.3" LVGL face & head touch (ESP32), body touch & MPU-6050 IMU (STM32), 2-axis neck & dual 2-axis arms |
 
