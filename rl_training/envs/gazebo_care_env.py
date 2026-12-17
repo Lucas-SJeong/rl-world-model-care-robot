@@ -1247,19 +1247,21 @@ class GazeboCareEnv(gym.Env):
 
     def update_world_model_prediction(
         self,
-        wm_surprise: float,
+        wm_surprise: float | None,
         decoded_state_52d: np.ndarray | None = None,
         future_decoded_seq: list[np.ndarray] | None = None,
     ) -> None:
         """Ingest online STORM World Model KL surprise & decoded elder location/path prediction."""
-        self._online_wm_surprise = float(np.clip(wm_surprise, 0.0, 1.0))
+        if wm_surprise is not None:
+            self._online_wm_surprise = float(np.clip(wm_surprise, 0.0, 1.0))
+        eff_surprise = float(self.wm_surprise if self._online_wm_surprise is None else self._online_wm_surprise)
         telem = self.backend.get_telemetry()
         self.belief.update_from_world_model(
             telem.robot_x,
             telem.robot_y,
             telem.robot_yaw,
             decoded_state_52d,
-            self._online_wm_surprise,
+            eff_surprise,
             self.sim_time,
             future_decoded_seq=future_decoded_seq,
         )
@@ -1268,7 +1270,7 @@ class GazeboCareEnv(gym.Env):
             telem.robot_y,
             telem.robot_yaw,
             decoded_state_52d,
-            self._online_wm_surprise,
+            eff_surprise,
             self.sim_time,
         )
 

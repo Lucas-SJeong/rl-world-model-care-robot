@@ -16,7 +16,9 @@ from rl_training.world_model.hybrid import (
     HybridStormTDMPC2,
     build_tdmpc2_config,
     extract_intent_onehot,
+    joint_update_step,
     load_tdmpc2_checkpoint,
+    sample_clean_random_action,
 )
 from rl_training.world_model.storm import (
     StormActorCritic,
@@ -51,7 +53,9 @@ __all__ = [
     "compute_physical_safety_cost",
     "decode_expressive_motor",
     "extract_intent_onehot",
+    "joint_update_step",
     "load_storm_checkpoint",
     "load_tdmpc2_checkpoint",
+    "sample_clean_random_action",
     "verify_emotion_non_overlap",
 ]

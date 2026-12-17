@@ -32,8 +32,9 @@ from rl_training.envs.gazebo_care_env import GazeboCareEnv
 from rl_training.world_model.hybrid import (
     HybridStormTDMPC2,
     build_tdmpc2_config,
-    extract_intent_onehot,
+    joint_update_step,
     load_tdmpc2_checkpoint,
+    sample_clean_random_action,
 )
 from rl_training.world_model.storm import (
     StormActorCritic,
@@ -213,7 +214,9 @@ def run_gazebo_storm_training(
         if (tdmpc2 is not None and tdmpc2_cfg is not None)
         else None
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
+    scaler_enabled = device.type == "cuda" and amp_dtype == torch.float16
+    scaler_storm = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+    scaler_td = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
     hybrid = HybridStormTDMPC2(wm, ac, tdmpc2, use_safe_mppi=(tdmpc2 is not None))
 
     sim_speed = max(0.5, float(sim_speed))
@@ -255,11 +258,13 @@ def run_gazebo_storm_training(
         return None
 
     obs, _ = env.reset(seed=seed, options=_ep_options(1))
+    hybrid.reset_episode(seed=seed)
     prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
     token_history = torch.zeros(1, storm_cfg.context_len, storm_cfg.d_model, device=device)
     prev_prior_logits = torch.zeros(1, storm_cfg.stoch_dims, storm_cfg.stoch_classes, device=device)
 
     ep_idx = 1
+    ep_ticks = 0
     ep_reward = 0.0
     ep_stats: dict[str, float] = {
         "steps": 0, "collisions": 0, "fall_occ": 0, "fall_conf": 0, "fall_ver": 0,
@@ -282,6 +287,9 @@ def run_gazebo_storm_training(
     try:
         while total_steps <= 0 or step < total_steps:
             step += 1
+            is_warmup = (not eval_only) and step < seq_len and resume_path is None
+            warmup_act = sample_clean_random_action(rng) if is_warmup else None
+            eps_int = 0.0 if (eval_only or is_warmup) else max(0.03, 0.16 * (1.0 - float(step) / 10000.0))
             with torch.no_grad():
                 if isinstance(obs, dict):
                     st_t = torch.from_numpy(obs["state"]).unsqueeze(0).to(device)
@@ -316,27 +324,41 @@ def run_gazebo_storm_training(
                     sim_time=float(getattr(env, "sim_time", step * 0.1)),
                     emotion_weights=emo_w_cur,
                     command_stance_id=stance_cur,
+                    intent_epsilon=eps_int,
+                    rng=rng,
+                    force_action=warmup_act,
+                    compute_expressive=True,
+                    compute_mppi_info=True,
                 )
                 action = step_out.action
-                online_surprise = step_out.online_surprise
                 decoded_now = step_out.decoded_prior
                 future_decoded = step_out.future_decoded
                 token_history = step_out.next_token_history
                 prev_prior_logits = step_out.next_prior_logits
                 last_td_info = step_out.tdmpc2_info
 
-            # Feed online STORM surprise + predicted elder position/path into environment's belief tracker
-            env.update_world_model_prediction(online_surprise, decoded_now, future_decoded_seq=future_decoded)
+            ep_ticks += 1
+            # Feed online STORM surprise (skip tick-0 zero-prior spike) + predicted elder position/path
+            env.update_world_model_prediction(
+                step_out.online_surprise if ep_ticks >= 2 else None,
+                decoded_now,
+                future_decoded_seq=future_decoded,
+            )
             if step_out.expressive_motion is not None and hasattr(env, "set_expressive_motion"):
                 env.set_expressive_motion(step_out.expressive_motion)
-
-            if (not eval_only) and step < seq_len and resume_path is None:
-                action = env.action_space.sample()
 
             next_obs, reward, terminated, truncated, info = env.step(action)
             done = terminated or truncated
             if not eval_only:
-                buffer.add_step(obs, prev_action, action, reward, done)
+                buffer.add_step(
+                    obs,
+                    prev_action,
+                    action,
+                    reward,
+                    done,
+                    terminated=terminated,
+                    behavior_log_prob=step_out.behavior_log_prob,
+                )
 
             ep_reward += reward
             ep_stats["steps"] += 1
@@ -354,85 +376,29 @@ def run_gazebo_storm_training(
 
             if (not eval_only) and step % 8 == 0 and buffer.ready(seq_len):
                 batch = buffer.sample(batch_size, seq_len, device, rng)
-                wm_opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    wm_loss, wm_metrics, h_seq, z_seq, tok_seq = wm.compute_world_model_loss(
-                        batch["state"],
-                        batch["prev_action"],
-                        batch["action"],
-                        batch["reward"],
-                        batch["done"],
-                        depth_grids=batch.get("depth_grid"),
-                    )
-                scaler.scale(wm_loss).backward()
-                scaler.unscale_(wm_opt)
-                torch.nn.utils.clip_grad_norm_(wm.parameters(), 100.0)
-                scaler.step(wm_opt)
-
-                ac_opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    actor_loss, critic_loss, ac_metrics = ac.compute_imagination_losses(
-                        wm,
-                        tok_seq,
-                        h_seq,
-                        z_seq,
-                        real_actions=batch["action"],
-                        real_rewards=batch["reward"],
-                        real_dones=batch["done"],
-                    )
-                    ac_total = actor_loss + critic_loss
-                scaler.scale(ac_total).backward()
-                scaler.unscale_(ac_opt)
-                torch.nn.utils.clip_grad_norm_(ac.parameters(), 100.0)
-                scaler.step(ac_opt)
-                scaler.update()
-                ac.update_target_critic()
-
-                # Joint TD-MPC2 co-training on the same live Gazebo replay batch
-                td_metrics: dict[str, float] = {}
-                if tdmpc2 is not None and td_model_opt is not None and td_pi_opt is not None and tdmpc2_cfg is not None:
-                    h_win = min(tdmpc2_cfg.horizon + 1, seq_len)
-                    t0 = int(rng.integers(0, max(1, seq_len - h_win + 1)))
-                    t1 = t0 + h_win
-                    st_td = batch["state"][:, t0:t1]
-                    act_td = batch["action"][:, t0:t1]
-                    prev_td = batch["prev_action"][:, t0:t1]
-                    rew_td = batch["reward"][:, t0:t1]
-                    done_td = batch["done"][:, t0:t1]
-                    intent_td = extract_intent_onehot(act_td)
-                    cont_td = act_td[:, :, NUM_INTENTS:]
-                    prev_cont_td = prev_td[:, :, NUM_INTENTS:]
-
-                    td_model_opt.zero_grad(set_to_none=True)
-                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                        td_loss, td_m, z_td_seq = tdmpc2.compute_model_loss(
-                            st_td, cont_td, rew_td, done_td, prev_cont_actions=prev_cont_td, intents=intent_td
-                        )
-                    scaler.scale(td_loss).backward()
-                    scaler.unscale_(td_model_opt)
-                    torch.nn.utils.clip_grad_norm_(tdmpc2.model_parameters(), 20.0)
-                    scaler.step(td_model_opt)
-
-                    with torch.no_grad():
-                        feat_td = torch.cat([h_seq[:, t0 : t0 + z_td_seq.shape[1]], z_seq[:, t0 : t0 + z_td_seq.shape[1]]], dim=-1)
-                        _, storm_cont_anchor, _ = ac.forward_actor(feat_td)
-                    td_pi_opt.zero_grad(set_to_none=True)
-                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                        td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(
-                            z_td_seq, storm_cont_prior=storm_cont_anchor, states=st_td
-                        )
-                    scaler.scale(td_pi_loss).backward()
-                    scaler.unscale_(td_pi_opt)
-                    torch.nn.utils.clip_grad_norm_(tdmpc2.policy_parameters(), 20.0)
-                    scaler.step(td_pi_opt)
-                    scaler.update()
-                    tdmpc2.update_target_q()
+                step_metrics, td_did_update = joint_update_step(
+                    wm=wm,
+                    ac=ac,
+                    wm_opt=wm_opt,
+                    ac_opt=ac_opt,
+                    batch=batch,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    scaler_storm=scaler_storm,
+                    tdmpc2=tdmpc2,
+                    tdmpc2_cfg=tdmpc2_cfg,
+                    td_model_opt=td_model_opt,
+                    td_pi_opt=td_pi_opt,
+                    scaler_td=scaler_td,
+                    rng=rng,
+                )
+                if td_did_update:
                     td_updates += 1
-                    td_metrics = {**td_m, **td_pi_m}
 
-                last_wm_loss = wm_metrics["loss/wm_total"]
-                last_actor_loss = ac_metrics["loss/actor"]
-                for k, v in {**wm_metrics, **ac_metrics, **td_metrics, **last_td_info}.items():
+                last_wm_loss = step_metrics["loss/wm_total"]
+                last_actor_loss = step_metrics["loss/actor"]
+                for k, v in {**step_metrics, **last_td_info}.items():
                     writer.add_scalar(k, v, step)
 
             if step % print_every == 0 or done:
@@ -567,6 +533,7 @@ def run_gazebo_storm_training(
                 }
                 obs, _ = env.reset(seed=seed + ep_idx, options=_ep_options(ep_idx))
                 hybrid.reset_episode(seed=seed + ep_idx)
+                ep_ticks = 0
                 prev_action = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
                 token_history.zero_()
                 prev_prior_logits.zero_()

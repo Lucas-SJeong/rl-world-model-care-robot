@@ -20,13 +20,13 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from rl_training.common.schema import NUM_INTENTS, TOTAL_ACTION_DIM, HighLevelIntent
+from rl_training.common.schema import NECK_YAW_LIMIT_RAD, NUM_INTENTS, TOTAL_ACTION_DIM, HighLevelIntent
 from rl_training.envs.care_sim_env import CareSimEnv
+from rl_training.world_model.hybrid import HybridStormTDMPC2
 from rl_training.world_model.storm import (
     StormActorCritic,
     StormConfig,
     StormWorldModel,
-    load_storm_checkpoint,
 )
 
 
@@ -54,26 +54,38 @@ class SimSession:
 
         self._storm_wm: StormWorldModel | None = None
         self._storm_ac: StormActorCritic | None = None
+        self._storm_hybrid: HybridStormTDMPC2 | None = None
         self._storm_hist: torch.Tensor | None = None
+        self._storm_prev_prior: torch.Tensor | None = None
         self._storm_prev_act = np.zeros((TOTAL_ACTION_DIM,), dtype=np.float32)
+        self._storm_ep_ticks: int = 0
         self._storm_trained = False
         self._ppo_model: Any = None
         self._init_policies()
+        if self._storm_wm is not None and self._storm_wm.cfg.use_depth_cnn and not self.env.use_depth_cnn:
+            self.env = CareSimEnv(use_depth_cnn=True, max_steps=400, fall_episode_prob=0.5, camera_drop_prob=0.04)
+            self.obs, _ = self.env.reset(seed=self.seed)
 
     def _init_policies(self) -> None:
         if self.storm_ckpt is not None and self.storm_ckpt.exists():
             ckpt = torch.load(self.storm_ckpt, map_location="cpu", weights_only=True)
-            cfg = StormConfig.from_dict(ckpt["storm_config"])
-            self._storm_wm = StormWorldModel(cfg).eval()
-            self._storm_ac = StormActorCritic(cfg).eval()
-            load_storm_checkpoint(self._storm_wm, self._storm_ac, ckpt)
+            hybrid, cfg, _ = HybridStormTDMPC2.from_checkpoint(ckpt, device=torch.device("cpu"))
+            hybrid.wm.eval()
+            hybrid.ac.eval()
+            if hybrid.tdmpc2 is not None:
+                hybrid.tdmpc2.eval()
+            self._storm_hybrid = hybrid
+            self._storm_wm = hybrid.wm
+            self._storm_ac = hybrid.ac
             self._storm_trained = True
         else:
             cfg = StormConfig(use_depth_cnn=False, d_model=64, n_layers=2, n_heads=4, stoch_dims=8, stoch_classes=8, context_len=16)
             self._storm_wm = StormWorldModel(cfg).eval()
             self._storm_ac = StormActorCritic(cfg).eval()
+            self._storm_hybrid = HybridStormTDMPC2(self._storm_wm, self._storm_ac, use_safe_mppi=False)
             self._storm_trained = False
         self._storm_hist = torch.zeros(1, cfg.context_len, cfg.d_model, dtype=torch.float32)
+        self._storm_prev_prior = torch.zeros(1, cfg.stoch_dims, cfg.stoch_classes, dtype=torch.float32)
 
         if self.ppo_model_path is not None and self.ppo_model_path.exists():
             from stable_baselines3 import PPO
@@ -90,7 +102,7 @@ class SimSession:
         fall_prob = float(obs[8])
         since_chat_min = float(obs[24] * 60.0)
         is_speaking = obs[22] > 0.5
-        neck_yaw = float(obs[18] * 1.22)
+        neck_yaw = float(obs[18] * NECK_YAW_LIMIT_RAD)
 
         if fall_prob >= 0.6:
             intent = HighLevelIntent.CHECK_FALL_AROUND
@@ -139,30 +151,55 @@ class SimSession:
         if self.policy_mode == "ppo" and self._ppo_model is not None:
             act, _ = self._ppo_model.predict(state_vec, deterministic=True)
             return np.asarray(act, dtype=np.float32)
-        if self.policy_mode == "storm" and self._storm_wm is not None and self._storm_ac is not None:
+        if self.policy_mode == "storm" and self._storm_hybrid is not None and self._storm_hist is not None and self._storm_prev_prior is not None:
             with torch.no_grad():
-                st_t = torch.from_numpy(state_vec[: self._storm_wm.cfg.state_dim]).unsqueeze(0)
+                st_t = torch.from_numpy(state_vec).unsqueeze(0)
+                dg_t = (
+                    torch.from_numpy(self.obs["depth_grid"]).unsqueeze(0)
+                    if (isinstance(self.obs, dict) and self._storm_wm is not None and self._storm_wm.cfg.use_depth_cnn)
+                    else None
+                )
                 pa_t = torch.from_numpy(self._storm_prev_act).unsqueeze(0)
-                post = self._storm_wm.encode_posterior_logits(st_t, None)
-                z_flat, _ = self._storm_wm.sample_stoch(post, deterministic=True)
-                tok = self._storm_wm.encode_tokens(z_flat, pa_t).unsqueeze(1)
-                self._storm_hist = torch.cat([self._storm_hist[:, 1:, :], tok], dim=1)
-                h_t = self._storm_wm.run_transformer(self._storm_hist)[:, -1, :]
-                feat = torch.cat([h_t, z_flat], dim=-1)
-                act_t, _, _ = self._storm_ac.sample_action(feat, deterministic=True)
-                act = act_t.squeeze(0).cpu().numpy().astype(np.float32)
-                self._storm_prev_act = act
-                return act
+                emo_w, stance_id = self.env.get_organic_emotion_context()
+                step_out = self._storm_hybrid.act(
+                    st_t,
+                    pa_t,
+                    self._storm_hist,
+                    self._storm_prev_prior,
+                    depth_grid=dg_t,
+                    deterministic=True,
+                    future_horizon=1,
+                    sim_time=float(self.env.sim_time),
+                    emotion_weights=emo_w,
+                    command_stance_id=stance_id,
+                )
+                self._storm_hist = step_out.next_token_history
+                self._storm_prev_prior = step_out.next_prior_logits
+                self._storm_ep_ticks += 1
+                self.env.update_world_model_prediction(
+                    step_out.online_surprise if self._storm_ep_ticks >= 2 else None,
+                    step_out.decoded_prior,
+                )
+                self._storm_prev_act = step_out.action
+                return step_out.action
         return self.env.action_space.sample()
+
+    def _reset_storm_state(self) -> None:
+        self._storm_prev_act.fill(0.0)
+        self._storm_ep_ticks = 0
+        if self._storm_hist is not None:
+            self._storm_hist.zero_()
+        if self._storm_prev_prior is not None:
+            self._storm_prev_prior.zero_()
+        if self._storm_hybrid is not None:
+            self._storm_hybrid.reset_episode(seed=self.seed)
 
     def reset(self) -> None:
         with self.lock:
             self.seed += 1
             self.obs, _ = self.env.reset(seed=self.seed)
             self.reward_history.clear()
-            self._storm_prev_act.fill(0.0)
-            if self._storm_hist is not None:
-                self._storm_hist.zero_()
+            self._reset_storm_state()
 
     def step_once(self) -> dict[str, Any]:
         with self.lock:
@@ -175,9 +212,7 @@ class SimSession:
                 self.seed += 1
                 self.obs, _ = self.env.reset(seed=self.seed)
                 self.reward_history.clear()
-                self._storm_prev_act.fill(0.0)
-                if self._storm_hist is not None:
-                    self._storm_hist.zero_()
+                self._reset_storm_state()
             return self._snapshot_locked()
 
     def get_snapshot(self) -> dict[str, Any]:

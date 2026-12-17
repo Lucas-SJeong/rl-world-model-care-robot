@@ -464,11 +464,6 @@ class CareSimEnv(gym.Env):
         if self.lookalike_of_pid:
             ref_sig = default_appearance_signature(self.lookalike_of_pid)
             self.people_tracker.register_appearance(self.lookalike_of_pid, ref_sig)
-            self.aggregator.register_person_appearance(self.lookalike_of_pid, ref_sig)
-            self.aggregator.person_memory.setdefault(
-                self.lookalike_of_pid,
-                {"intimacy": 0.80, "familiarity": 0.90, "trust": 0.85, "interaction_sec": 30.0, "warm_events": 4.0, "negative_events": 0.0},
-            )
 
         self.speak_timer = 0.0
         self.since_last_chat_min = float(self.np_random.uniform(3.0, 25.0))
@@ -528,6 +523,9 @@ class CareSimEnv(gym.Env):
         self.robot_trail = [(self.robot_x, self.robot_y)]
 
         self.aggregator.reset(now_sec=0.0)
+        if self.lookalike_of_pid:
+            ref_sig = default_appearance_signature(self.lookalike_of_pid)
+            self.aggregator.register_person_appearance(self.lookalike_of_pid, ref_sig, alpha=1.0)
         self.aggregator.person_memory["elder_01"] = {
             "intimacy": 0.78,
             "familiarity": 0.88,
@@ -544,6 +542,11 @@ class CareSimEnv(gym.Env):
             "warm_events": 0.0,
             "negative_events": 0.0,
         }
+        if self.lookalike_of_pid:
+            self.aggregator.person_memory.setdefault(
+                self.lookalike_of_pid,
+                {"intimacy": 0.80, "familiarity": 0.90, "trust": 0.85, "interaction_sec": 30.0, "warm_events": 4.0, "negative_events": 0.0},
+            )
         if not is_novel_room:
             self.aggregator.seed_familiar_room(half_extent=self.ROOM_HALF_EXTENT, visit_sec=10.0)
         else:
@@ -831,6 +834,7 @@ class CareSimEnv(gym.Env):
             self.worry = min(1.0, self.worry + 0.15)
             self.joy = max(0.0, self.joy - 0.10)
             self.caution = max(0.0, self.caution - 0.05)
+            self._pending_caution_impulse = 0.0
         else:
             if unseen_thud_susp:
                 self.worry = float(min(1.0, max(self.worry + 0.08, 0.55 + 0.35 * est_pre.fall_suspicion)))
@@ -864,7 +868,16 @@ class CareSimEnv(gym.Env):
                 dt=self.DT,
                 stochastic=True,
             )
-            self.caution = snap.caution
+            if abs(self._pending_caution_impulse) > 1e-4:
+                step_imp = float(np.clip(self._pending_caution_impulse, -0.32, 0.32))
+                self._pending_caution_impulse -= step_imp
+                self.caution = float(np.clip(snap.caution + step_imp, 0.0, 1.0))
+                self.affective.reset(
+                    init_caution=self.caution,
+                    init_confidence=float(np.clip(snap.activity_confidence - 0.4 * step_imp, 0.05, 0.98)),
+                )
+            else:
+                self.caution = snap.caution
             self.aggregator.last_affective = snap
 
         # Advance coupled 8-emotion organic intersection engine (synchronized with GazeboCareEnv!)
@@ -1537,18 +1550,20 @@ class CareSimEnv(gym.Env):
 
     def update_world_model_prediction(
         self,
-        wm_surprise: float,
+        wm_surprise: float | None,
         decoded_state_52d: np.ndarray | None = None,
         future_decoded_seq: list[np.ndarray] | None = None,
     ) -> None:
         """Feed live online STORM world-model KL surprise & predicted elder pose/trajectory."""
-        self._online_wm_surprise = float(np.clip(wm_surprise, 0.0, 1.0))
+        if wm_surprise is not None:
+            self._online_wm_surprise = float(np.clip(wm_surprise, 0.0, 1.0))
+        eff_surprise = float(self.wm_surprise if self._online_wm_surprise is None else self._online_wm_surprise)
         self.belief.update_from_world_model(
             self.robot_x,
             self.robot_y,
             self.robot_yaw,
             decoded_state_52d,
-            self._online_wm_surprise,
+            eff_surprise,
             self.sim_time,
             future_decoded_seq=future_decoded_seq,
         )
@@ -1557,7 +1572,7 @@ class CareSimEnv(gym.Env):
             self.robot_y,
             self.robot_yaw,
             decoded_state_52d,
-            self._online_wm_surprise,
+            eff_surprise,
             self.sim_time,
         )
 

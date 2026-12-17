@@ -286,10 +286,16 @@ class ElderBeliefTracker:
         self.wm_pred_fall_prob = float(pred_fall)
         self.wm_pred_time = float(now_sec)
 
-        # Decode imagined future trajectory points (expected path of elder)
+        # Decode imagined future trajectory points (skip index 0 when it duplicates decoded_state_52d)
         path_pts: list[tuple[float, float]] = [(wx, wy)]
         if future_decoded_seq:
-            for st in future_decoded_seq:
+            start_idx = 0
+            first_st = future_decoded_seq[0]
+            if first_st is decoded_state_52d or (
+                first_st.size >= 4 and np.allclose(first_st[:4], decoded_state_52d[:4], atol=1e-5)
+            ):
+                start_idx = 1
+            for st in future_decoded_seq[start_idx:]:
                 if st.size >= 4 and math.hypot(float(st[2]), float(st[3])) >= 0.15:
                     d_f = float(np.clip(st[1], 0.08, 1.0)) * 5.0
                     b_f = math.atan2(float(st[2]), float(st[3]))

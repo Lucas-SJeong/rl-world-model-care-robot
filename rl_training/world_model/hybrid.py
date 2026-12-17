@@ -18,6 +18,7 @@ Architecture (Zero-Conflict Two-Timescale Division of Labor):
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,26 +42,34 @@ from rl_training.world_model.tdmpc2 import (
 
 
 def build_tdmpc2_config(raw_cfg: dict[str, Any]) -> TDMPC2Config:
-    """Build intent-conditioned TDMPC2Config aligned with YAML config & STORM discrete intents."""
-    obs_cfg = raw_cfg.get("observation", {})
-    td_cfg = raw_cfg.get("tdmpc2", {})
-    return TDMPC2Config(
-        state_dim=int(obs_cfg.get("state_dim", STATE_DIM)),
-        intent_dim=NUM_INTENTS,
-        action_dim=CONT_ACTION_DIM,
-        latent_dim=int(td_cfg.get("latent_dim", 128)),
-        mlp_dim=int(td_cfg.get("mlp_dim", 256)),
-        horizon=int(td_cfg.get("horizon", 3)),
-        num_samples=int(td_cfg.get("num_samples", 128)),
-        num_iterations=int(td_cfg.get("num_iterations", 3)),
-        num_elites=int(td_cfg.get("num_elites", 16)),
-        temperature=float(td_cfg.get("temperature", 0.5)),
-        gamma=float(td_cfg.get("gamma", 0.99)),
-        safety_cost_weight=float(td_cfg.get("safety_cost_weight", 10.0)),
-        lr=float(td_cfg.get("lr", 3.0e-4)),
-        action_smooth_weight=float(td_cfg.get("action_smooth_weight", 0.05)),
-        mppi_blend=float(td_cfg.get("mppi_blend", 0.80)),
-    )
+    """Build intent-conditioned TDMPC2Config forwarding all valid YAML hyperparameters."""
+    obs_cfg = raw_cfg.get("observation", {}) or {}
+    td_cfg = dict(raw_cfg.get("tdmpc2", {}) or {})
+    td_cfg["state_dim"] = int(obs_cfg.get("state_dim", STATE_DIM))
+    td_cfg["intent_dim"] = NUM_INTENTS
+    td_cfg["action_dim"] = CONT_ACTION_DIM
+    defaults = TDMPC2Config()
+    for k, v in list(td_cfg.items()):
+        if not hasattr(defaults, k) or v is None:
+            continue
+        dv = getattr(defaults, k)
+        if isinstance(dv, bool):
+            td_cfg[k] = bool(v)
+        elif isinstance(dv, int):
+            td_cfg[k] = int(v)
+        elif isinstance(dv, float):
+            td_cfg[k] = float(v)
+    return TDMPC2Config.from_dict(td_cfg)
+
+
+def sample_clean_random_action(rng: np.random.Generator | None = None) -> np.ndarray:
+    """Sample an 11D warmup action matching policy encoding: {-1, +1} one-hot intent + [-1, 1] cont."""
+    gen = rng if rng is not None else np.random.default_rng()
+    act = np.full((TOTAL_ACTION_DIM,), -1.0, dtype=np.float32)
+    intent_idx = int(gen.integers(0, NUM_INTENTS))
+    act[intent_idx] = 1.0
+    act[NUM_INTENTS:] = gen.uniform(-1.0, 1.0, size=(CONT_ACTION_DIM,)).astype(np.float32)
+    return act
 
 
 def extract_intent_onehot(actions: torch.Tensor) -> torch.Tensor:
@@ -87,8 +96,13 @@ def load_tdmpc2_checkpoint(
     }
     src_td_cfg = ckpt.get("tdmpc2_config", {})
     old_intent_dim = int(src_td_cfg.get("intent_dim", tdmpc2.cfg.intent_dim)) if isinstance(src_td_cfg, dict) else int(tdmpc2.cfg.intent_dim)
+    twohot_range_changed = isinstance(src_td_cfg, dict) and (
+        abs(float(src_td_cfg.get("twohot_low", tdmpc2.cfg.twohot_low)) - float(tdmpc2.cfg.twohot_low)) > 1e-6
+        or abs(float(src_td_cfg.get("twohot_high", tdmpc2.cfg.twohot_high)) - float(tdmpc2.cfg.twohot_high)) > 1e-6
+    )
+    twohot_head_prefixes = ("reward_head.3.", "q1.3.", "q2.3.", "target_q1.3.", "target_q2.3.")
     for k, v in src.items():
-        if k in skip_buffers:
+        if k in skip_buffers or (twohot_range_changed and k.startswith(twohot_head_prefixes)):
             skipped += 1
             continue
         if k not in dst:
@@ -121,7 +135,7 @@ def load_tdmpc2_checkpoint(
         else:
             skipped += 1
     tdmpc2.load_state_dict(filtered, strict=False)
-    if not any(k.startswith("target_q1.") for k in src):
+    if twohot_range_changed or not any(k.startswith("target_q1.") for k in filtered):
         tdmpc2.update_target_q(tau=1.0)
     return loaded, skipped
 
@@ -138,6 +152,7 @@ class HybridStepOutput:
     next_prior_logits: torch.Tensor
     tdmpc2_info: dict[str, float]
     expressive_motion: ExpressiveMotionOutput | None = None
+    behavior_log_prob: float = 0.0
 
 
 class HybridStormTDMPC2:
@@ -164,8 +179,10 @@ class HybridStormTDMPC2:
         )
 
     def reset_episode(self, seed: int | None = None) -> None:
-        """Reset expressive anti-repetition style scheduler cleanly at episode boundaries."""
+        """Reset expressive style scheduler & Safe-MPPI warm-start cleanly at episode boundaries."""
         self.style_scheduler.reset(seed=seed)
+        if self.planner is not None:
+            self.planner.reset()
 
     @torch.no_grad()
     def act(
@@ -181,6 +198,11 @@ class HybridStormTDMPC2:
         sim_time: float = 0.0,
         emotion_weights: np.ndarray | torch.Tensor | None = None,
         command_stance_id: int = 0,
+        intent_epsilon: float = 0.0,
+        rng: np.random.Generator | None = None,
+        force_action: np.ndarray | torch.Tensor | None = None,
+        compute_expressive: bool = True,
+        compute_mppi_info: bool = True,
     ) -> HybridStepOutput:
         """Execute one hierarchical tick: STORM v2 intent/context -> TD-MPC2 Safe-MPPI continuous refinement."""
         wm_raw = getattr(self.wm, "_orig_mod", self.wm)
@@ -193,9 +215,10 @@ class HybridStormTDMPC2:
         z_flat, post_probs = wm_raw.sample_stoch(post_logits, deterministic=deterministic)
 
         unimix = 0.01 / float(cfg.stoch_classes)
-        prior_u = 0.99 * torch.softmax(prev_prior_logits, dim=-1) + unimix
+        prior_u = 0.99 * torch.softmax(prev_prior_logits.float(), dim=-1) + unimix
+        post_f = post_probs.float()
         kl_val = (
-            post_probs * (torch.log(post_probs.clamp_min(1e-6)) - torch.log(prior_u.clamp_min(1e-6)))
+            post_f * (torch.log(post_f.clamp_min(1e-6)) - torch.log(prior_u.clamp_min(1e-6)))
         ).sum(dim=-1).mean()
         online_surprise = float(torch.tanh(kl_val.clamp_min(0.0) / 1.5).item())
 
@@ -203,41 +226,71 @@ class HybridStormTDMPC2:
         next_history = torch.cat([token_history[:, 1:, :], tok], dim=1)
         h_t = wm_raw.run_transformer(next_history)[:, -1, :]
         feat = torch.cat([h_t, z_flat], dim=-1)
-        act_t, _, _ = ac_raw.sample_action(feat, deterministic=deterministic)
 
-        # Refine the 5D continuous sub-action via TD-MPC2 Safe-MPPI conditioned on STORM's intent & prior!
-        blend = float(self.mppi_blend if mppi_weight is None else mppi_weight)
         td_info: dict[str, float] = {}
-        intent_oh = extract_intent_onehot(act_t)
-        if self.planner is not None and blend > 1e-4:
-            storm_cont = act_t[:, NUM_INTENTS:]
-            prev_cont = prev_action[:, NUM_INTENTS:]
-            # Adapt safety penalty dynamically from robot's current caution (obs[47]),
-            # but NEVER amplify stranger-caution drag when RL is checking a fall or fall_prob/worry is high!
-            caution_now = float(torch.clamp(state[0, 47], 0.0, 1.0).item())
-            fall_prob_now = float(torch.clamp(state[0, 8], 0.0, 1.0).item())
-            worry_now = float(torch.clamp(state[0, 28], 0.0, 1.0).item())
-            is_check_fall = bool(int(act_t[0, :NUM_INTENTS].argmax().item()) == 4)
-            caution_scale = 1.0 if (is_check_fall or fall_prob_now >= 0.45 or worry_now >= 0.65) else (1.0 + 1.5 * caution_now)
-            td_sdim = int(self.tdmpc2.cfg.state_dim) if self.tdmpc2 is not None else state.shape[-1]
-            td_state = state[..., :td_sdim] if state.shape[-1] > td_sdim else state
-            mppi_cont, td_info = self.planner.plan(
-                td_state,
-                intent=intent_oh,
-                storm_prior_action=storm_cont,
-                prev_action=prev_cont,
-                caution_scale=caution_scale,
-                return_info=True,
+        if force_action is not None:
+            act_t = (
+                force_action.to(device=state.device, dtype=state.dtype)
+                if isinstance(force_action, torch.Tensor)
+                else torch.as_tensor(force_action, device=state.device, dtype=state.dtype)
             )
-            fused_cont = torch.clamp((1.0 - blend) * storm_cont + blend * mppi_cont, -1.0, 1.0)
-            act_t = torch.cat([act_t[:, :NUM_INTENTS], fused_cont], dim=-1)
+            if act_t.ndim == 1:
+                act_t = act_t.unsqueeze(0)
+            beh_log_prob = -math.log(float(NUM_INTENTS))
+            intent_oh = extract_intent_onehot(act_t)
+        else:
+            act_t, disc_lp, intent_probs = ac_raw.sample_action_with_disc_log_prob(
+                feat, deterministic=deterministic
+            )
+            eps = 0.0 if deterministic else float(np.clip(intent_epsilon, 0.0, 1.0))
+            if eps > 0.0:
+                gen = rng if rng is not None else np.random.default_rng()
+                if float(gen.random()) < eps:
+                    chosen_idx = int(gen.integers(0, NUM_INTENTS))
+                    act_t = act_t.clone()
+                    act_t[:, :NUM_INTENTS] = -1.0
+                    act_t[:, chosen_idx] = 1.0
+                else:
+                    chosen_idx = int(act_t[0, :NUM_INTENTS].argmax().item())
+                p_pi = float(intent_probs[0, chosen_idx].item())
+                p_mix = (1.0 - eps) * p_pi + eps / float(NUM_INTENTS)
+                beh_log_prob = math.log(max(p_mix, 1e-8))
+            else:
+                beh_log_prob = float(disc_lp[0].item())
+
+            # Refine the 5D continuous sub-action via TD-MPC2 Safe-MPPI conditioned on the FINAL intent & prior
+            blend = float(self.mppi_blend if mppi_weight is None else mppi_weight)
+            intent_oh = extract_intent_onehot(act_t)
+            if self.planner is not None and blend > 1e-4:
+                storm_cont = act_t[:, NUM_INTENTS:]
+                prev_cont = prev_action[:, NUM_INTENTS:]
+                caution_now = float(torch.clamp(state[0, 47], 0.0, 1.0).item())
+                fall_prob_now = float(torch.clamp(state[0, 8], 0.0, 1.0).item())
+                worry_now = float(torch.clamp(state[0, 28], 0.0, 1.0).item())
+                is_check_fall = bool(int(act_t[0, :NUM_INTENTS].argmax().item()) == 4)
+                caution_scale = 1.0 if (is_check_fall or fall_prob_now >= 0.45 or worry_now >= 0.65) else (1.0 + 1.5 * caution_now)
+                td_sdim = int(self.tdmpc2.cfg.state_dim) if self.tdmpc2 is not None else state.shape[-1]
+                td_state = state[..., :td_sdim] if state.shape[-1] > td_sdim else state
+                plan_res = self.planner.plan(
+                    td_state,
+                    intent=intent_oh,
+                    storm_prior_action=storm_cont,
+                    prev_action=prev_cont,
+                    caution_scale=caution_scale,
+                    return_info=compute_mppi_info,
+                )
+                if compute_mppi_info:
+                    mppi_cont, td_info = plan_res  # type: ignore[misc]
+                else:
+                    mppi_cont = plan_res  # type: ignore[assignment]
+                fused_cont = torch.clamp((1.0 - blend) * storm_cont + blend * mppi_cont, -1.0, 1.0)
+                act_t = torch.cat([act_t[:, :NUM_INTENTS], fused_cont], dim=-1)
 
         # Sample continuous-intersection multi-modal 6-DOF expressive motion from TD-MPC2's RL actor
         expr_out: ExpressiveMotionOutput | None = None
-        if self.tdmpc2 is not None:
+        if self.tdmpc2 is not None and compute_expressive:
             exp_gain = float((torch.clamp(act_t[0, NUM_INTENTS + 3], -1.0, 1.0).item() + 1.0) * 0.5)
             caution_val = float(torch.clamp(state[0, 47], 0.0, 1.0).item())
-            # Strictly gate arm trembling to EXTREME fear only (never tremble in moderate tension or happiness!)
             if emotion_weights is not None:
                 ew_arr = (
                     emotion_weights.detach().cpu().numpy().reshape(-1)
@@ -267,13 +320,13 @@ class HybridStormTDMPC2:
                 tremble_intensity=tremble_val,
                 emotion_weights=emotion_weights,
                 stance_id=int(command_stance_id),
-                stochastic=True,
+                stochastic=not deterministic,
             )
             td_info["expr/regime_id"] = float(expr_out.emotion_regime_id)
             td_info["expr/style_id"] = float(expr_out.style_id)
             td_info["expr/stance_id"] = float(command_stance_id)
 
-        # Predict STORM prior state using the FINAL executed hybrid action (keeps WM 100% consistent!)
+        # Predict STORM prior state using the FINAL executed hybrid/explored action (zero WM shift)
         next_prior_logits, decoded_prior_t, h_f, z_f, ctx_f = wm_raw.predict_prior_state(
             h_t, z_flat, act_t, next_history
         )
@@ -293,6 +346,7 @@ class HybridStormTDMPC2:
             next_prior_logits=next_prior_logits,
             tdmpc2_info=td_info,
             expressive_motion=expr_out,
+            behavior_log_prob=float(beh_log_prob),
         )
 
     @classmethod
@@ -322,3 +376,121 @@ class HybridStormTDMPC2:
                 maturity = min(1.0, max(0.0, td_upd / 200.0))
                 eff_blend = float(td_cfg.mppi_blend) * maturity
         return cls(wm, ac, td_model, mppi_blend=eff_blend, use_safe_mppi=use_safe_mppi), storm_cfg, td_cfg
+
+
+def joint_update_step(
+    *,
+    wm: StormWorldModel,
+    ac: StormActorCritic,
+    wm_opt: torch.optim.Optimizer,
+    ac_opt: torch.optim.Optimizer,
+    batch: dict[str, torch.Tensor],
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    scaler_storm: torch.amp.GradScaler,
+    tdmpc2: TDMPC2WorldModel | None = None,
+    tdmpc2_cfg: TDMPC2Config | None = None,
+    td_model_opt: torch.optim.Optimizer | None = None,
+    td_pi_opt: torch.optim.Optimizer | None = None,
+    scaler_td: torch.amp.GradScaler | None = None,
+    rng: np.random.Generator | None = None,
+) -> tuple[dict[str, float], bool]:
+    """Run one shared STORM v2 + multi-window TD-MPC2 co-training step on a replay batch.
+
+    Returns (merged_metrics, tdmpc2_updated).
+    """
+    term_flags = batch.get("terminated", batch["done"])
+    beh_lp = batch.get("behavior_log_prob")
+
+    wm_opt.zero_grad(set_to_none=True)
+    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        wm_loss, wm_metrics, h_seq, z_seq, tok_seq = wm.compute_world_model_loss(
+            batch["state"],
+            batch["prev_action"],
+            batch["action"],
+            batch["reward"],
+            term_flags,
+            depth_grids=batch.get("depth_grid"),
+        )
+    scaler_storm.scale(wm_loss).backward()
+    scaler_storm.unscale_(wm_opt)
+    torch.nn.utils.clip_grad_norm_(wm.parameters(), 100.0)
+    scaler_storm.step(wm_opt)
+
+    ac_opt.zero_grad(set_to_none=True)
+    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        actor_loss, critic_loss, ac_metrics = ac.compute_imagination_losses(
+            wm,
+            tok_seq,
+            h_seq,
+            z_seq,
+            real_actions=batch["action"],
+            real_rewards=batch["reward"],
+            real_dones=term_flags,
+            real_behavior_log_probs=beh_lp,
+        )
+        ac_total = actor_loss + critic_loss
+    scaler_storm.scale(ac_total).backward()
+    scaler_storm.unscale_(ac_opt)
+    torch.nn.utils.clip_grad_norm_(ac.parameters(), 100.0)
+    scaler_storm.step(ac_opt)
+    scaler_storm.update()
+    getattr(ac, "_orig_mod", ac).update_target_critic()
+
+    td_metrics: dict[str, float] = {}
+    td_did_update = False
+    if tdmpc2 is not None and td_model_opt is not None and td_pi_opt is not None and tdmpc2_cfg is not None:
+        seq_len = int(batch["state"].shape[1])
+        h_win = min(int(tdmpc2_cfg.horizon) + 1, seq_len)
+        max_t0 = max(1, seq_len - h_win + 1)
+        k_win = min(max(1, int(tdmpc2_cfg.num_train_windows)), max_t0)
+        gen = rng if rng is not None else np.random.default_rng()
+        if k_win == 1:
+            starts = [int(gen.integers(0, max_t0))]
+        else:
+            # Stratified offsets covering the entire sequence window without duplicates
+            starts = sorted(int(x) for x in gen.choice(max_t0, size=k_win, replace=False).tolist())
+
+        st_td = torch.cat([batch["state"][:, s : s + h_win] for s in starts], dim=0)
+        act_td = torch.cat([batch["action"][:, s : s + h_win] for s in starts], dim=0)
+        prev_td = torch.cat([batch["prev_action"][:, s : s + h_win] for s in starts], dim=0)
+        rew_td = torch.cat([batch["reward"][:, s : s + h_win] for s in starts], dim=0)
+        term_td = torch.cat([term_flags[:, s : s + h_win] for s in starts], dim=0)
+        intent_td = extract_intent_onehot(act_td)
+        cont_td = act_td[:, :, NUM_INTENTS:]
+        prev_cont_td = prev_td[:, :, NUM_INTENTS:]
+
+        eff_scaler = scaler_td if scaler_td is not None else scaler_storm
+        td_model_opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            td_loss, td_m, z_td_seq = tdmpc2.compute_model_loss(
+                st_td, cont_td, rew_td, term_td, prev_cont_actions=prev_cont_td, intents=intent_td
+            )
+        eff_scaler.scale(td_loss).backward()
+        eff_scaler.unscale_(td_model_opt)
+        torch.nn.utils.clip_grad_norm_(tdmpc2.model_parameters(), 20.0)
+        eff_scaler.step(td_model_opt)
+
+        # Softly anchor TD-MPC2 policy_prior to STORM actor's continuous mean across all K windows
+        h_roll = int(z_td_seq.shape[1])
+        with torch.no_grad():
+            ac_raw = getattr(ac, "_orig_mod", ac)
+            h_td = torch.cat([h_seq[:, s : s + h_roll] for s in starts], dim=0)
+            z_td = torch.cat([z_seq[:, s : s + h_roll] for s in starts], dim=0)
+            _, storm_cont_anchor, _ = ac_raw.forward_actor(torch.cat([h_td, z_td], dim=-1))
+        td_pi_opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            td_pi_loss, td_pi_m = tdmpc2.compute_policy_loss(
+                z_td_seq, storm_cont_prior=storm_cont_anchor, states=st_td
+            )
+        eff_scaler.scale(td_pi_loss).backward()
+        eff_scaler.unscale_(td_pi_opt)
+        torch.nn.utils.clip_grad_norm_(tdmpc2.policy_parameters(), 20.0)
+        eff_scaler.step(td_pi_opt)
+        eff_scaler.update()
+        tdmpc2.update_target_q()
+        td_metrics = {**td_m, **td_pi_m}
+        td_did_update = True
+
+    return {**wm_metrics, **ac_metrics, **td_metrics}, td_did_update

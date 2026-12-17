@@ -471,7 +471,7 @@ class StyleConditionedExpressivePolicy(nn.Module):
         dtype = flat_z.dtype
 
         # Build balanced pure + intersecting emotion batch so BOTH pure regimes & intersections converge cleanly!
-        emo_w_state = infer_emotion_weights_from_state(flat_s)
+        emo_w_state = infer_emotion_weights_from_state(flat_s.float()).to(dtype=dtype)
         pure_id = torch.randint(0, self.num_emotions, (n,), device=device)
         pure_oh = F.one_hot(pure_id, num_classes=self.num_emotions).to(device=device, dtype=dtype)
         # Intersecting pair mixture: alpha * pure_id + (1 - alpha) * pair_id
@@ -494,7 +494,6 @@ class StyleConditionedExpressivePolicy(nn.Module):
             torch.randint(1, self.num_stances, (n,), device=device),
             torch.zeros(n, dtype=torch.long, device=device),
         )
-        stance_opp = torch.where(stance_a == 1, torch.full_like(stance_a, 2), torch.ones_like(stance_a))
 
         phase_t = torch.rand(n, 1, device=device, dtype=dtype) * (2.0 * math.pi)
         phase_next = phase_t + 0.45
@@ -526,13 +525,16 @@ class StyleConditionedExpressivePolicy(nn.Module):
         rhythm_delta = _emotion_rhythm_wave(emo_w, phase_t, dtype)
         stance_delta = _stance_kinematic_hint(stance_a, phase_t, dtype)
         has_stance = (stance_a != 0).unsqueeze(-1).to(dtype=dtype)
-        base_hint = (1.0 - 0.62 * has_stance) * (emo_w @ anchors_mat + 0.72 * rhythm_delta) + 0.78 * stance_delta
+        # Match forward_dist() base-pose scaling (0.92 rhythm / 0.82 stance) so hint_loss does not fight it
+        base_hint = (1.0 - 0.62 * has_stance) * (emo_w @ anchors_mat + 0.92 * rhythm_delta) + 0.82 * stance_delta
         style_hint = torch.clamp(base_hint + (emo_w @ radii_vec).unsqueeze(-1) * 0.68 * basis_a * phase_wave, -1.0, 1.0)
         hint_loss = F.smooth_l1_loss(mean_a, style_hint)
 
-        # 3) Communicative Stance Separation (affirm nod vs refuse head-shake must be unmistakably distinct!)
-        pose_aff = self.forward(flat_z, emo_w, style_a, torch.full_like(phase_t, math.pi * 0.5), noise_a, torch.ones_like(stance_a))
-        pose_ref = self.forward(flat_z, emo_w, style_a, torch.full_like(phase_t, math.pi * 0.5), noise_a, torch.full_like(stance_a, 2))
+        # 3) Communicative Stance Separation across both positive & negative peaks of the nod/shake cycle
+        peak_sign = torch.where(torch.rand(n, 1, device=device) < 0.5, 1.0, -1.0).to(dtype=dtype)
+        stance_phase = peak_sign * (math.pi * 0.5) + torch.empty(n, 1, device=device, dtype=dtype).uniform_(-0.35, 0.35)
+        pose_aff = self.forward(flat_z, emo_w, style_a, stance_phase, noise_a, torch.ones_like(stance_a))
+        pose_ref = self.forward(flat_z, emo_w, style_a, stance_phase, noise_a, torch.full_like(stance_a, 2))
         stance_sep_dist = torch.norm(pose_aff - pose_ref, dim=-1)
         stance_loss = F.relu(0.85 - stance_sep_dist).pow(2).mean()
 
@@ -611,7 +613,8 @@ class ExpressiveStyleScheduler:
         self.last_style_per_key: dict[tuple[int, int], int] = {}
         self.style_visit_counts: dict[tuple[int, int, int], int] = {}
         self._prev_motor: np.ndarray | None = None
-        self._last_time: float = -10.0
+        self._last_time: float | None = None
+        self._phase_rad: float = 0.0
 
     def _pick_balanced_lateral_sign(self) -> float:
         """Sample left (+1) vs right (-1) with uniform 50/50 long-run probability & mild anti-streak balance."""
@@ -653,8 +656,9 @@ class ExpressiveStyleScheduler:
 
     def select(self, emotion_id: int, now_sec: float, stance_id: int = 0) -> tuple[int, np.ndarray, float]:
         """Return (style_id, style_noise[2], rhythm_phase_rad) with dwell hysteresis & anti-repetition."""
-        if now_sec < self._last_time - 0.05:
+        if self._last_time is not None and now_sec < self._last_time - 0.05:
             self.reset()
+        dt = 0.0 if self._last_time is None else max(0.0, float(now_sec - self._last_time))
         self._last_time = float(now_sec)
 
         if emotion_id != self.current_emotion or stance_id != self.current_stance or now_sec >= self.style_hold_until:
@@ -674,8 +678,9 @@ class ExpressiveStyleScheduler:
             freq = {0: 2.4, 1: 3.4, 2: 5.6, 3: 2.8, 4: 1.8, 5: 6.2, 6: 5.6, 7: 4.4, 8: 3.4}.get(
                 self.current_emotion, 3.0
             )
-        phase = float((now_sec * freq) % (2.0 * math.pi))
-        return self.current_style, self.current_noise, phase
+        # Integrate phase continuously so emotion/stance cadence changes never jump discontinuously
+        self._phase_rad = float((self._phase_rad + dt * freq) % (2.0 * math.pi))
+        return self.current_style, self.current_noise, self._phase_rad
 
     def smooth_motor(self, raw_motor: np.ndarray, alpha: float | None = None) -> np.ndarray:
         """Exponentially smooth 7D expressive motor target for fluid crossfades across style transitions."""

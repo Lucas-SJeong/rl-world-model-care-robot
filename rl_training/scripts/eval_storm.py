@@ -1,4 +1,4 @@
-"""Evaluate trained STORM checkpoint across all 5 Mobi care personas and compare to Random."""
+"""Evaluate trained STORM checkpoint across all 8 Mobi care personas and compare to Random."""
 
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ if str(_REPO_ROOT) not in sys.path:
 import numpy as np
 import torch
 
-from rl_training.algorithms.train_storm import EVAL_PERSONAS, evaluate_storm
+from rl_training.algorithms.train_storm import (
+    EVAL_PERSONAS,
+    compute_composite_eval_score,
+    evaluate_storm,
+)
 from rl_training.envs.care_sim_env import CareSimEnv
 from rl_training.world_model.hybrid import HybridStormTDMPC2
 
@@ -49,7 +53,7 @@ def evaluate_random_baseline(episodes_per_persona: int = 5, max_steps: int = 160
                 nov_ok.append(1.0 if info.get("novel_env_safe_ok") else 0.0)
             elif persona == "loud_noise_startle":
                 st_ok.append(1.0 if info.get("startle_responded_well") else 0.0)
-    return {
+    out = {
         "eval/mean_reward": float(np.mean(ep_rewards)),
         "eval/zero_collision_rate": float(np.mean(zero_col)),
         "eval/fall_verify_rate": float(np.mean(fall_ok)) if fall_ok else 0.0,
@@ -60,11 +64,14 @@ def evaluate_random_baseline(episodes_per_persona: int = 5, max_steps: int = 160
         "eval/novel_env_safe_rate": float(np.mean(nov_ok)) if nov_ok else 0.0,
         "eval/startle_response_rate": float(np.mean(st_ok)) if st_ok else 0.0,
     }
+    out["eval/composite_score"] = compute_composite_eval_score(out)
+    return out
 
 
 def _fmt(title: str, m: dict[str, float]) -> str:
     return (
-        f"{title:<16} | 보상 {m['eval/mean_reward']:+6.2f} "
+        f"{title:<18} | 종합 {m.get('eval/composite_score', 0.0):+5.1f} "
+        f"| 보상 {m['eval/mean_reward']:+6.2f} "
         f"| 무충돌 {m['eval/zero_collision_rate']*100:5.1f}% "
         f"| 낙상 {m['eval/fall_verify_rate']*100:5.1f}% "
         f"| 졸음 {m['eval/sleepy_respect_rate']*100:5.1f}% "
@@ -90,7 +97,15 @@ def main() -> int:
 
     rand_metrics = evaluate_random_baseline(args.episodes_per_persona, args.max_steps, args.seed)
     storm_metrics = evaluate_storm(
-        hybrid.wm, hybrid.ac, cfg, device, args.episodes_per_persona, args.max_steps, args.seed, tdmpc2=hybrid.tdmpc2
+        hybrid.wm,
+        hybrid.ac,
+        cfg,
+        device,
+        args.episodes_per_persona,
+        args.max_steps,
+        args.seed,
+        tdmpc2=hybrid.tdmpc2,
+        mppi_blend=hybrid.mppi_blend,
     )
     label = "STORM v2 + TD-MPC2" if td_cfg is not None else "STORM v2 (단독)"
 

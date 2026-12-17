@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import IntEnum
+from typing import Any
 
 import numpy as np
 
@@ -761,6 +762,10 @@ def parse_gemma_scene_context(payload: dict[str, object], now_sec: float) -> Gem
         fall_sem_conf = float(np.clip(max(fall_conf, 0.82), 0.0, 1.0))
     elif fall_state == "suspected_fall":
         fall_sem_conf = float(np.clip(max(fall_conf, 0.55), 0.0, 1.0))
+    elif isinstance(fall_raw, dict) or "fall_semantic_conf" not in payload:
+        # In structured fall_assessment={"state": "none", "confidence": 0.95},
+        # confidence denotes certainty of NO fall, not fall probability.
+        fall_sem_conf = 0.0
     else:
         fall_sem_conf = float(np.clip(fall_conf, 0.0, 1.0))
 

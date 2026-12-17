@@ -5,7 +5,7 @@
 - **빌드 분리 원칙**: Jetson Orin의 `ros2_ws/` (`colcon build`)에 무거운 PyTorch 학습 의존성이 섞이지 않도록 저장소 루트 아래 `rl_training/`에 독립 구성했습니다.
 - **신규 하드웨어 분담**:
   - **외부 GPU PC (`RTX 4070 Super 12GB`)**: 실시간 운용 시 **Gemma VLM (또는 Qwen3-VL) + Kanana (~2.5GB)** 추론 + STORM/TD-MPC2 본학습 (`train_4070s.yaml` / `train_4060.yaml` / `dev_1660.yaml` 지원)
-  - **로봇 본체 (`Jetson Orin Nano 8GB`)**: **STORM + TD-MPC2 (ONNX/TRT, ~0.3GB) + STT/TTS (~0.5~1.0GB) + 경량 비전(YOLO11n-pose + ArcFace/YuNet·SFace + HSEmotion, ~0.8GB) + ROS 2/Nav2** 구동
+  - **로봇 본체 (`Jetson Orin Nano 8GB`)**: **STORM `StormDeployPolicy` (ONNX Runtime, Decoder 제거, `< 150MB` 목표) + STT/TTS (~0.5~1.0GB) + 경량 비전(YOLO11n-pose + ArcFace/YuNet·SFace + HSEmotion, ~0.8GB) + ROS 2/Nav2** 구동 *(TD-MPC2 Safe-MPPI 및 6-DOF 표현 정책은 현재 `HybridStormTDMPC2` PyTorch 학습·시뮬레이션 평가 경로에서 공동 구동되며, `CarePolicyNode` ONNX 추론 경로에는 추후 연동 예정)*
 - 상세 모델 규격 및 하드웨어·Gemma VLM 토픽 계약: **[MODEL_SPEC.md](MODEL_SPEC.md)**
 
 ---
@@ -22,27 +22,31 @@
 [마이크 / 카나나 상태] ────────────┘
                                 │
                                 ▼
-             ★ 월드모델(STORM / TD-MPC2) + 강화학습(Actor-Critic) ★
-              · STORM: 과거 기억 + 실시간 예측 놀람도(KL Surprise) + 11D 행동(은신/웅크리기·속도배율 포함)
-              · TD-MPC2: 4단계 경계·감정 스타일(`hesitant`/`startled_flee`/`cowering`)과 안전비용 반영 연속 제어
+             ★ 계층적 월드모델(STORM v2 × TD-MPC2) + 강화학습(Actor-Critic) ★
+              · STORM v2: 과거 기억(좌측 0-패딩 마스크) + 실시간 예측 놀람도(KL Surprise) + 11D 행동
+                          Two-Hot SymLog 41-bin(FP32 안정화) + 전체 문맥 병렬 상상(K=8) + V-trace 오프폴리시 보정
+              · TD-MPC2:  STORM 의도 조건부 SimNorm 동역학 + 인과적 차기상태(s_{t+1}) 안전비용 + Safe-MPPI
+                          + 9감정·3의사표현·K=4 스타일 6-DOF 표현 정책(DIAYN, 연속 위상 적분)
                                 │
                                 ▼
-             🛡️ SafetyShield (100% 고정 우선순위 안전 브레이크 + ESP32 17종 표정 매퍼)
-              · 0순위: STM32 들림/기울기(>=35°) → 바퀴 정지 + 서보 토크 해제 (`surprised`)
-              · 1순위: YOLO 낙상 (`FallEvent.CONFIRMED`는 `fall_response.py`에 자동 양보 가능)
-              · 2순위: RPi LiDAR < 0.50m → 전진 차단 + 바퀴 정지
-              · 3순위: 카나나 대화 중(`speaking/listening/thinking`) / 쿨다운(<2분) → 선제발화 잠금
-              · 4순위: 목 서보 각도 클램핑 및 급격한 회전(Slew-rate) 제한
+             🛡️ SafetyShield (기본 `physical_safety_only=True` 순수 RL 물리안전 + ESP32 17종 표정 매퍼)
+              · 0순위: STM32 들림/기울기(>= 21°, 실기 전방 전복 한계 21.7° 기준) → 바퀴 정지 + 서보 토크 해제 (`surprised`)
+              · 1순위: YOLO 낙상 (`FallEvent.CONFIRMED`는 `delegate_confirmed_fall=True` 시 `fall_response.py`에 양보)
+              · 2순위: RPi LiDAR < 0.38m (긴급 0.31m) → 전진 차단 + 바퀴 정지
+              · 3순위: 카나나 대화 중(`speaking/listening/thinking`) / 쿨다운(< 2분) → 선제발화 잠금
+              · 4순위: STS3215 목 서보 각도 클램핑(Yaw ±90°, Pitch -35°~+30°) 및 Slew-rate 제한
+              · *(고수준 의도 결정은 순수 RL이 담당; 기존 규칙 기반 행동 오버라이드는 `physical_safety_only=False`로 선택 가능)*
                                 │
                                 ▼
   care_interfaces v1 출력: /emotion/action · /robot/expression (17종 표정) · /emotion/state
 ```
 
-### STORM 월드모델과 Actor-Critic 강화학습의 맞물림 원리
-- **실행 시 (0.1초마다)**: `STORM`이 현재 센서와 과거 기억을 요약 코드로 압축하면 → `Actor(행동가)`가 즉시 행동(`WAIT`, `APPROACH_FRONT`, `KEEP_DISTANCE_OBSERVE`, `INITIATE_GREETING`, `CHECK_FALL_AROUND` + 연속 파라미터)을 선택합니다.
-- **학습 시 (8스텝마다 1·2교시 교대 학습)**:
-  1. **1교시 (`STORM` 학습)**: 실제 경험 기록을 보고 다음 상태와 보상을 맞히며 미래 예측 오차(`loss/wm_total`)를 줄입니다.
-  2. **2교시 (`Actor-Critic` 학습)**: 시뮬레이터를 건드리지 않고, `STORM`이 머릿속으로 그려주는 **10~15스텝 가상 미래(꿈)** 속에서 `Critic`이 점수를 채점하고 `Actor`가 높은 점수의 행동을 선택하도록 업데이트합니다.
+### STORM v2 × TD-MPC2 공동 학습 및 강화학습 원리
+- **실행 시 (0.1초마다)**: `STORM v2`가 현재 센서와 과거 기억(초반 0-패딩 슬롯 자동 마스킹 + 좌측 정렬 `pos_emb`)을 요약해 6종 이산 의도와 연속 행동 사전분포를 제안하면, 시뮬레이션/학습 경로의 `HybridStormTDMPC2`가 **TD-MPC2 Safe-MPPI**로 5D 연속 행동을 안전 보정하고 6-DOF 표현 모션을 생성합니다. *(워밍업·ε-greedy 탐색은 `HybridStormTDMPC2.act()` 내부에서 MPPI 및 `next_prior_logits` 예측 **이전**에 적용되어 분포 어긋남을 방지하며, 에피소드 첫 틱의 0-prior KL 스파이크는 환경에 주입하지 않습니다.)*
+- **학습 시 (`joint_update_step`, 오프라인 4스텝 / Gazebo 8스텝마다 교대·공동 학습)**:
+  1. **1교시 (`STORM v2` 월드모델 학습)**: `terminated`와 시간 종료(`truncated`)를 분리한 `EpisodeReplayBuffer`(`depth_grid` `uint8` 양자화 저장으로 RAM 약 4배 절감)에서 시퀀스를 뽑아 가우시안 NLL 스케일(`0.5 * sum`) salience-가중 60D 상태 복원, Two-Hot SymLog 보상(FP32, 출력층 0-초기화), `continue`, KL-Balanced 동역학 손실을 학습합니다.
+  2. **2교시 (`Actor-Critic` 상상 + V-trace 오프폴리시 보정)**: `STORM v2`의 전체 문맥(`min(context_len, seq_len)`)을 유지한 `K=8` 병렬 시작점에서 **10~15스텝 가상 미래**를 롤아웃하고, 누적 지속 할인 가중치(`∏ γ·cont`), Slow EMA Target Critic, **EMA 5~95% `ret_scale`**, `cfg.entropy_weight`, 1% 이산 unimix + Squashed Gaussian 연속 행동으로 업데이트합니다. 동시에 실제 리플레이의 `behavior_log_prob` 기반 **V-trace** 보정으로 `real_critic_loss`와 `pos_frac`-가중 `real_awr_loss`를 정합하게 결합합니다.
+  3. **3교시 (`TD-MPC2` 다중 윈도우 공동 학습)**: 동일 배치 시퀀스에서 `K=6`개(`num_train_windows`)의 `H+1` 윈도우를 추출해 의도 조건부 SimNorm 동역학(의도 전환 마스킹 + 심플렉스 단위 스케일), TD3 타깃 스무딩 Twin-Q, **인과적 차기 상태(`s_{t+1}`) 안전비용 헤드**(LiDAR 근접, 낯선사람 과접근, Gemma 바닥 위험도, 절대 목 회전각 `|obs[18]|` 포화; 미관측 `jerk`는 MPPI에서만 명시적 계산), **EMA 5~95% Q-scale** 정책 사전분포, 6-DOF 표현 정책을 분리된 `GradScaler`로 동시 업데이트합니다.
 
 ---
 
@@ -53,19 +57,25 @@ rl_training/
 ├─ MODEL_SPEC.md                # 모델 사양 및 ROS 2 / STM32 / ESP32 / RPi / Mic 통합 계약서
 ├─ pyproject.toml               # Python 패키지 의존성 정의
 ├─ configs/
-│  ├─ dev_1660.yaml             # 로컬 개발/스모크용 (GTX 1660 6GB, FP16, 52D 벡터)
-│  ├─ train_4060.yaml           # 중급 본학습용 (RTX 4060 8GB, BF16, 64x64 Depth CNN, batch 16)
-│  └─ train_4070s.yaml          # 주력 고속 본학습용 (RTX 4070 Super 12GB, BF16, Depth CNN, batch 32)
+│  ├─ dev_1660.yaml             # 로컬 개발/스모크용 (GTX 1660 6GB, FP16, 60D 벡터)
+│  ├─ train_4060.yaml           # 중급 본학습용 (RTX 4060 8GB, BF16, 60D + 64x64 Depth CNN, batch 16)
+│  └─ train_4070s.yaml          # 주력 고속 본학습용 (RTX 4070 Super 12GB, BF16, 60D + Depth CNN, batch 32)
 ├─ common/
-│  ├─ schema.py                 # 보드/센서별 패킷 스키마 및 52D 관측 / 11D 행동 · 9종 몸짓 규격
-│  ├─ state_aggregator.py       # 비동기 화이트보드 + 사람별 친밀도 메모리 + 공간 친숙도 + 돌발소음 감지
-│  └─ safety_shield.py          # 0~4순위 안전 브레이크 + 4단계 경계·돌발반응(소리확인/쭈뼛/대피/눈가리고떨기)
+│  ├─ schema.py                 # 보드/센서별 패킷 스키마, Gemma v2 파서, 60D 관측 / 11D 행동 · 9종 몸짓 규격
+│  ├─ state_aggregator.py       # 비동기 화이트보드 + 사람별 친밀도/외형/일일기억 + 공간 친숙도 + 돌발소음/이름호출
+│  ├─ safety_shield.py          # 물리안전 중심 브레이크(`physical_safety_only=True` 기본) + 4단계 경계·돌발반응
+│  ├─ affective_model.py        # 확률적 OU 경계/확신도 동역학 및 사회적 완충 엔진
+│  ├─ organic_emotions.py       # 8대 연속 교집합 유기 감정 동역학 + 긍정/부정 의사표현
+│  ├─ elder_belief.py           # 시각 기억 + 음향 DOA + STORM prior 예측 기반 비오라클 위치 신념 추적기
+│  └─ people_tracker.py         # 다인 얼굴·외형 Re-ID 지속 추적 및 유사 외형 착각 감지
 ├─ envs/
 │  ├─ care_sim_env.py           # 초고속 2D 가상 거실 Gymnasium 환경 (인터랙티브 이벤트 지원)
 │  └─ gazebo_care_env.py        # 3D Gazebo Harmonic + ROS 2 Jazzy 연동 Gymnasium 환경
 ├─ world_model/
-│  ├─ storm.py                  # STORM (Causal Transformer WM + Imagination Actor-Critic + Deploy 래퍼)
-│  └─ tdmpc2.py                 # TD-MPC2 (SimNorm 암묵적 동역학 + Safe-MPPI 플래너)
+│  ├─ storm.py                  # STORM v2 (Causal Transformer + 패딩마스크 + FP32 Two-Hot + V-trace AC + Deploy 래퍼)
+│  ├─ tdmpc2.py                 # TD-MPC2 (SimNorm 동역학 + 인과적 안전비용 + EMA Q-scale + Safe-MPPI)
+│  ├─ hybrid.py                 # HybridStormTDMPC2 계층 조율자 + 공통 `joint_update_step` + 깨끗한 워밍업 액션
+│  └─ expressive_motion.py      # 9감정 교집합·3의사표현·K=4 스타일 6-DOF 표현 정책 (DIAYN, 연속 위상 적분)
 ├─ algorithms/
 │  ├─ train_storm.py            # STORM 월드모델 + 강화학습 통합 학습 스크립트
 │  └─ train_ppo.py              # Stable-Baselines3 PPO 비교 기준선 학습 스크립트
@@ -84,8 +94,9 @@ rl_training/
 │  ├─ train_gazebo_demo.py      # 3D Gazebo 실시간 STORM 학습 데모
 │  └─ setup_wsl_ros2_gazebo.sh  # Ubuntu 24.04 (WSL2) ROS 2 Jazzy + Gazebo + 통합 venv 설치
 └─ tests/
-   ├─ test_pipeline.py          # 스키마, SafetyShield, 2D 환경, STORM/TD-MPC2, ONNX 테스트
-   └─ test_gazebo_pipeline.py   # 3D SDF/브리지, LF 줄바꿈, Gazebo 환경 및 스모크 학습 테스트
+   ├─ test_pipeline.py                  # 스키마, SafetyShield, 2D 환경, STORM/TD-MPC2, 52D→60D 이식, ONNX 테스트 (12)
+   ├─ test_world_model_improvements.py  # Gemma none 파싱, 패딩정렬, FP16 안전성, V-trace, 인과 비용, uint8 버퍼, resume 테스트 (10)
+   └─ test_gazebo_pipeline.py           # 3D SDF/브리지, LF 줄바꿈, Gazebo 환경 및 다실 시나리오 테스트 (20)
 ```
 
 ---
@@ -111,7 +122,7 @@ rl_training\.venv\Scripts\python.exe rl_training\scripts\check_env.py
 ```powershell
 rl_training\.venv\Scripts\python.exe rl_training\scripts\visualize_sim.py --mode web --port 8095
 ```
-- 브라우저에서 **`http://127.0.0.1:8095`** 접속 → 지도 클릭으로 어르신 이동, **낙상 발생 / STM32 들어올림 / 터치** 버튼 테스트 및 정책(`Smart Demo`, `STORM`, `PPO`, `Random`) 실시간 전환 가능 (`--mode tk` 데스크톱 창, `--save-gif out.gif` 저장도 지원)
+- 브라우저에서 **`http://127.0.0.1:8095`** 접속 → 지도 클릭으로 어르신 이동, **낙상 발생 / STM32 들어올림 / 터치** 버튼 테스트 및 정책(`Smart Demo`, `STORM`, `PPO`, `Random`) 실시간 전환 가능 (`use_depth_cnn=True` 및 TD-MPC2 통합 체크포인트 로드 지원, `--mode tk` 데스크톱 창, `--save-gif out.gif` 저장 지원)
 
 ### 3.3 2D 고속 학습 (`CareSimEnv`) 및 Orin 배포용 ONNX 변환
 
@@ -122,14 +133,16 @@ rl_training\.venv\Scripts\python.exe rl_training\scripts\visualize_sim.py --mode
 | **관측 / 크기** | 60차원 벡터, `d_model=256`, `16x16` | 60차원 + **`64x64` Depth CNN**, `d_model=512`, `32x32` | 60차원 + **`64x64` Depth CNN**, `d_model=512`, `32x32` |
 
 ```powershell
-# 1) RTX 4070 Super(또는 4060) STORM 풀학습 + 주기적 평가(*_best.pt 자동 저장) + ONNX 자동 추출
+# 1) RTX 4070 Super(또는 4060) STORM v2 + TD-MPC2 공동 본학습
+#    · 복합 평가 점수(eval/composite_score: 7종 성공률 60% + 무충돌 20% + 보상 20%) 기준 *_best.pt 자동 저장
+#    · step / best_eval_score / 옵티마이저 상태 포함 저장 (--resume 시 끊김 없이 재개, 52D→60D 자동 이식)
 rl_training\.venv\Scripts\python.exe rl_training\algorithms\train_storm.py `
-  --config rl_training\configs\train_4070s.yaml --total-steps 200000 --eval-every 10000 --auto-export-onnx `
-  --log-dir rl_training\runs\storm_4070s --save-path rl_training\checkpoints\storm_4070s.pt
+  --config rl_training\configs\train_4060.yaml --total-steps 200000 --eval-every 10000 --auto-export-onnx `
+  --log-dir rl_training\runs\storm_4060 --save-path rl_training\checkpoints\storm_4060.pt
 
-# 2) 학습 결과 8대 돌봄·경계·돌발반응 시나리오 성적표 확인 (Random 대비 비교)
+# 2) 학습 결과 8대 돌봄·경계·돌발반응 시나리오 성적표 확인 (Random 대비 비교, MPPI 성숙도 게이팅 자동 반영)
 rl_training\.venv\Scripts\python.exe rl_training\scripts\eval_storm.py `
-  --checkpoint rl_training\checkpoints\storm_4070s_best.pt --episodes-per-persona 5
+  --checkpoint rl_training\checkpoints\storm_4060_best.pt --episodes-per-persona 5
 
 # 3) TensorBoard 학습 곡선 확인 (http://localhost:6006)
 rl_training\.venv\Scripts\tensorboard.exe --logdir rl_training\runs
@@ -158,15 +171,20 @@ wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash && export ROS_
 ## 5. 자동 테스트 검증 (`pytest`)
 
 ```powershell
+# 자체 완결 테스트 전체 실행 (Windows / Linux 공용, 27개)
+rl_training\.venv\Scripts\python.exe -m pytest rl_training\tests\test_pipeline.py rl_training\tests\test_world_model_improvements.py -v
+rl_training\.venv\Scripts\python.exe -m pytest rl_training\tests\test_gazebo_pipeline.py -k "sdf_and_bridge or lf_line_endings or fall_and_lidar_shield or training_smoke_cuda or balanced_hesitation" -v
+
+# 전체 42개 테스트 (WSL2/Ubuntu에 lidar_wander 월드 에셋 설치 시)
 rl_training\.venv\Scripts\python.exe -m pytest rl_training\tests -v
 ```
-- 비동기 화이트보드 지연 마스크, `care_interfaces` v1 입출력 정합성(Qwen 9종 동작 · `Touch.gesture` · `/interaction/heard` · ESP32 17종 표정 · `fall_response.py` 양보), 사람별 친밀도 · 공간 친숙도 · 실시간 WM 놀람도(`wm_surprise`) · 경계심 기반 쭈뼛쭈뼛(`hesitant`) 이동, `SafetyShield` 0~4순위 개입, 2D/3D 환경, STORM/TD-MPC2 CUDA 학습, ONNX 변환 수치 일치(`max_abs_diff < 1e-4`), WSL 스크립트 LF 줄바꿈까지 총 **15개 테스트**를 자동 검증합니다.
+- 총 **42개 테스트** 중 **27개**는 외부 ROS 2/Gazebo 월드 없이 즉시 실행되며, 비동기 화이트보드 지연 마스크, `care_interfaces` v1 입출력 정합성, Gemma VLM v2 `60D` 파싱(`fall_assessment.state="none"` 오탐 방지 포함) 및 무손실 `52D → 60D` 이식, Transformer 좌측 0-패딩 정렬 및 ONNX 일치(`max_abs_diff < 1e-4`), FP16 Two-Hot/SymExp 안정성, V-trace 상상 학습, TD-MPC2 인과적 안전비용·EMA Q-scale·Safe-MPPI, 연속 위상 표현 모션, `terminated`/`truncated` 분리 및 `uint8` depth 리플레이 버퍼, `--resume`(`weights_only=True`) 재개를 검증합니다. 나머지 15개는 `feat/gazebo-world`의 `lidar_wander` 다실 월드(`/home/ubuntu/ros2_ws/src/lidar_wander`) 환경에서 실행합니다.
 
 ---
 
 ## 6. 팀 협업 연동 현황 및 후속 권고 사항 (Qwen · Kanana · `care_interfaces`)
 
-PR `#9`(`a0abd78`)에서 핵심 연동 2건이 이미 `main`에 반영되었으며, 우리 `rl_training/` 코드(`STATE_DIM=52`, `TOTAL_ACTION_DIM=11`, `EMOTION_MOODS` 6종, `ROBOT_GESTURES` 9종, `/perception/scene_context`·`/odom`·`/audio/noise_event` 구독, 4단계 경계·돌발소음 반응)도 최신 `main`과 100% 정렬을 마쳤습니다.
+PR `#9`(`a0abd78`)에서 핵심 연동 2건이 이미 `main`에 반영되었으며, 현재 `rl_training/` 코드(`STATE_DIM=60` = 52D 기본 + Gemma VLM v2 8D, `TOTAL_ACTION_DIM=11`, `EMOTION_MOODS` 6종, `ROBOT_GESTURES` 9종, `/perception/scene_context`·`/perception/gemma_context`·`/odom`·`/audio/noise_event` 구독, 4단계 경계·돌발소음 반응)도 최신 규약과 하위 호환을 유지합니다.
 
 ### ✅ 반영 완료 (PR `#9` → 양측 정렬 완료)
 1. **Kanana 말투에 `/emotion/state` 반영 완료**: `conversation.py`가 `/emotion/state`(6종: `neutral`, `happy`, `excited`, `sad`, `sulky`, `worried`)를 구독해 Kanana `[참고]`에 반영합니다. 우리 `care_policy_node.py`도 6종 `mood`를 1 Hz로 발행해 3초 신선도 조건을 만족합니다. *(STORM이 선제 발화를 지휘할 때는 `conversation.py`를 `proactive:=false`로 실행)*

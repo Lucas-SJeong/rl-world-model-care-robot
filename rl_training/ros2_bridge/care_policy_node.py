@@ -148,6 +148,7 @@ class PolicyRuntimeAdapter:
 
         self._prev_obs: np.ndarray | None = None
         self._prev_raw_action: np.ndarray | None = None
+        self._prev_cmd: RobotCommand | None = None
         self._last_chat_time_sec: float = -3600.0
         self._scene_context: tuple[float, str, str] | None = None  # (stamp, person_id, action)
         self._transitions: dict[str, list[np.ndarray | float]] = {
@@ -660,28 +661,35 @@ class PolicyRuntimeAdapter:
         cmd = self.shield.filter(policy_action, self.aggregator)
 
         if self._prev_obs is not None and self._prev_raw_action is not None:
+            scored_cmd = self._prev_cmd if self._prev_cmd is not None else cmd
             self._transitions["obs"].append(self._prev_obs)
             self._transitions["action"].append(self._prev_raw_action)
-            self._transitions["reward_proxy"].append(self._estimate_reward_proxy(cmd))
+            self._transitions["reward_proxy"].append(self._estimate_reward_proxy(scored_cmd, now_sec))
             self._transitions["next_obs"].append(state_vec)
 
         self._prev_obs = state_vec
         self._prev_raw_action = raw_action
+        self._prev_cmd = cmd
         return cmd
 
-    def _estimate_reward_proxy(self, cmd: RobotCommand) -> float:
+    def _estimate_reward_proxy(self, cmd: RobotCommand, now_sec: float | None = None) -> float:
         """Anonymized numeric reward proxy for offline RLPD fine-tuning (no raw media)."""
+        t_now = float(self.aggregator.emotion.stamp if now_sec is None else now_sec)
         r = 0.0
         if cmd.emergency_fall_alert:
             r += 0.5
         if "RPI_LIDAR_MIN_DIST" in cmd.override_reason:
             r -= 1.0
-        if self.aggregator.esp32.head_touch or self.aggregator.stm32.body_touch:
+        head_fresh = self.aggregator.esp32.head_touch and 0.0 <= (t_now - self.aggregator.esp32.stamp) <= 1.0
+        body_fresh = self.aggregator.stm32.body_touch and 0.0 <= (t_now - self.aggregator.stm32.stamp) <= 1.0
+        if head_fresh or body_fresh:
             r += 0.5
-        if self.aggregator.mic.utterance_sentiment > 0.2:
-            r += 0.4
-        elif self.aggregator.mic.utterance_sentiment < -0.2:
-            r -= 0.4
+        utt_fresh = 0.0 <= (t_now - self.aggregator.mic.utterance_stamp) <= self.aggregator.UTTERANCE_DECAY_SEC
+        if utt_fresh:
+            if self.aggregator.mic.utterance_sentiment > 0.2:
+                r += 0.4
+            elif self.aggregator.mic.utterance_sentiment < -0.2:
+                r -= 0.4
         return r
 
     def flush_transitions(self, filename: str | None = None) -> Path | None:

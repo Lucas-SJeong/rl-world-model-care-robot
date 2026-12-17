@@ -47,9 +47,9 @@ class SimNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shp = x.shape
-        x = x.view(*shp[:-1], -1, self.dim)
-        x = F.softmax(x, dim=-1)
-        return x.view(*shp)
+        xf = x.float().view(*shp[:-1], -1, self.dim)
+        xf = F.softmax(xf, dim=-1)
+        return xf.view(*shp).to(dtype=x.dtype)
 
 
 @dataclass
@@ -79,6 +79,13 @@ class TDMPC2Config:
     prior_anchor_coef: float = 0.25
     target_tau: float = 0.01
     action_smooth_weight: float = 0.05
+    policy_smooth_weight: float = 0.02
+    target_policy_noise: float = 0.15
+    target_noise_clip: float = 0.30
+    min_mppi_std: float = 0.05
+    max_mppi_std: float = 0.80
+    q_scale_ema_decay: float = 0.99
+    num_train_windows: int = 6  # Multi-window slices per replay sequence for higher sample efficiency
     expressive_coef: float = 0.40  # Weight for Style-Conditioned 6-DOF expressive RL loss inside TD-MPC2
     mppi_blend: float = 0.80  # Blend factor between STORM prior (0.0) and TD-MPC2 Safe-MPPI (1.0)
 
@@ -92,33 +99,37 @@ def compute_physical_safety_cost(
     states: torch.Tensor,
     cont_actions: torch.Tensor,
     prev_cont_actions: torch.Tensor | None = None,
+    include_jerk: bool = False,
 ) -> torch.Tensor:
-    """Compute bounded physical safety cost c_t in [0, 1] directly from 52D state & action jerk.
+    """Compute bounded physical safety cost c_t in [0, 1] (FP32) from state kinematics & hazards.
 
     Captures real Mobi (454mm / 4.7kg Waffle Pi) hardware constraints without privileged oracle info:
       - LiDAR proximity / collision risk: obs[14] = min_lidar_dist_m / 5.0 (< 0.44m ramps sharply)
       - Stranger / unverified crowding risk: obs[44] * (rel_dist_m < 1.25m)
-      - High-CoG abrupt continuous-action jerk: ||a_t - a_{t-1}||^2
+      - Gemma VLM visual hazard risk: obs[58] gated by freshness obs[52]
+      - Absolute neck-yaw saturation near +/-90 deg hard stop: |obs[18]| > 0.78
+      - Optional action jerk (disabled by default for `cost_head` training since `a_{t-1}` is
+        unobserved by `cost_head(z_t, a_t)` and already penalized explicitly inside Safe-MPPI).
     """
-    min_lidar_m = states[..., 14] * 5.0
+    sf = states.float()
+    min_lidar_m = sf[..., 14] * 5.0
     lidar_cost = torch.sigmoid((0.44 - min_lidar_m) * 14.0)
 
-    person_det = states[..., 0]
-    rel_dist_m = states[..., 1] * 5.0
-    fall_prob = states[..., 8]
-    worry_obs = states[..., 28]
-    is_stranger = states[..., 44]
+    person_det = sf[..., 0]
+    rel_dist_m = sf[..., 1] * 5.0
+    fall_prob = sf[..., 8]
+    worry_obs = sf[..., 28]
+    is_stranger = sf[..., 44]
     # When an emergency fall or high owner-distress is detected, attenuate stranger-crowd cost so
-    # Safe-MPPI still avoids physical LiDAR collisions without blocking urgent owner approach!
+    # Safe-MPPI still avoids physical LiDAR collisions without blocking urgent owner approach.
     fall_urgency = torch.clamp(torch.maximum((fall_prob - 0.40) * 2.5, (worry_obs - 0.65) * 2.0), 0.0, 1.0)
     visual_hazard_cost = torch.zeros_like(lidar_cost)
     rapport_relief = torch.ones_like(lidar_cost)
-    if states.shape[-1] >= 60:
-        gemma_fresh = torch.clamp(states[..., 52], 0.0, 1.0)
-        gemma_rapport = torch.clamp(states[..., 53], -1.0, 1.0)
-        gemma_fall_sem = torch.clamp(states[..., 54], 0.0, 1.0)
-        gemma_hazard = torch.clamp(states[..., 58], 0.0, 1.0)
-        # Gemma semantic fall confirmation reinforces urgency; warm owner-visitor rapport softens stranger crowd cost
+    if sf.shape[-1] >= 60:
+        gemma_fresh = torch.clamp(sf[..., 52], 0.0, 1.0)
+        gemma_rapport = torch.clamp(sf[..., 53], -1.0, 1.0)
+        gemma_fall_sem = torch.clamp(sf[..., 54], 0.0, 1.0)
+        gemma_hazard = torch.clamp(sf[..., 58], 0.0, 1.0)
         fall_urgency = torch.clamp(torch.maximum(fall_urgency, gemma_fresh * (gemma_fall_sem - 0.55) * 2.2), 0.0, 1.0)
         rapport_relief = torch.clamp(1.0 - 0.45 * gemma_fresh * F.relu(gemma_rapport - 0.35), 0.55, 1.0)
         visual_hazard_cost = torch.clamp(0.30 * gemma_fresh * gemma_hazard, 0.0, 0.30)
@@ -131,11 +142,12 @@ def compute_physical_safety_cost(
         * (1.0 - 0.85 * fall_urgency)
     )
 
-    # Symmetric neck-yaw anti-saturation regularizer (prevents MPPI from pegging neck at +/-90 deg!)
-    neck_yaw_sat = torch.clamp(F.relu(torch.abs(cont_actions[..., 1]) - 0.65).pow(2) * 0.25, 0.0, 0.12)
+    # Penalize approaching +/-90 deg absolute neck-yaw limit (obs[18]), NOT neck-yaw delta action!
+    neck_yaw_abs = torch.abs(sf[..., 18]) if sf.shape[-1] > 18 else torch.zeros_like(lidar_cost)
+    neck_yaw_sat = torch.clamp(F.relu(neck_yaw_abs - 0.78).pow(2) * 0.65, 0.0, 0.15)
 
-    if prev_cont_actions is not None:
-        jerk = (cont_actions - prev_cont_actions).pow(2).mean(dim=-1)
+    if include_jerk and prev_cont_actions is not None:
+        jerk = (cont_actions.float() - prev_cont_actions.float()).pow(2).mean(dim=-1)
         jerk_cost = torch.clamp(0.35 * jerk, 0.0, 0.35)
     else:
         jerk_cost = torch.zeros_like(lidar_cost)
@@ -191,6 +203,13 @@ class TDMPC2WorldModel(nn.Module):
             nn.Mish(),
             nn.Linear(cfg.mlp_dim, cfg.num_twohot_bins),
         )
+        # Zero-init distributional reward & Q output layers (TD-MPC2); low-cost prior on cost_head
+        for head in (self.reward_head, self.q1, self.q2):
+            nn.init.zeros_(head[-1].weight)
+            nn.init.zeros_(head[-1].bias)
+        nn.init.zeros_(self.cost_head[-1].weight)
+        nn.init.constant_(self.cost_head[-1].bias, -1.5)
+
         self.target_q1 = copy.deepcopy(self.q1)
         self.target_q2 = copy.deepcopy(self.q2)
         for p in self.target_q1.parameters():
@@ -212,6 +231,27 @@ class TDMPC2WorldModel(nn.Module):
 
         bins = torch.linspace(cfg.twohot_low, cfg.twohot_high, cfg.num_twohot_bins)
         self.register_buffer("twohot_bins", bins, persistent=False)
+        # Running EMA 5th-95th percentile Q scale for offset-invariant policy gradients (TD-MPC2)
+        self.register_buffer("q_ema_low", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("q_ema_high", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("q_ema_initialized", torch.tensor(0.0, dtype=torch.float32))
+
+    @torch.no_grad()
+    def _update_q_scale(self, q_vals: torch.Tensor) -> float:
+        flat = q_vals.detach().float().reshape(-1)
+        if flat.numel() < 2:
+            return 1.0
+        q_lo = torch.quantile(flat, 0.05)
+        q_hi = torch.quantile(flat, 0.95)
+        if float(self.q_ema_initialized.item()) < 0.5:
+            self.q_ema_low.copy_(q_lo)
+            self.q_ema_high.copy_(q_hi)
+            self.q_ema_initialized.fill_(1.0)
+        else:
+            d = float(self.cfg.q_scale_ema_decay)
+            self.q_ema_low.mul_(d).add_(q_lo, alpha=1.0 - d)
+            self.q_ema_high.mul_(d).add_(q_hi, alpha=1.0 - d)
+        return float(max(1.0, (self.q_ema_high - self.q_ema_low).item()))
 
     @torch.no_grad()
     def update_target_q(self, tau: float | None = None) -> None:
@@ -233,13 +273,18 @@ class TDMPC2WorldModel(nn.Module):
         return self.encoder(x)
 
     def next(self, z: torch.Tensor, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Predict (next_z, expected_reward_scalar, safety_cost_prob)."""
+        """Predict (next_z, expected_reward_scalar_fp32, safety_cost_prob_fp32)."""
         za = torch.cat([z, action], dim=-1)
         next_z = self.dynamics(za)
         rew_logits = self.reward_head(za)
         reward = symexp(twohot_decode(rew_logits, self.twohot_bins))
-        safety_cost = torch.sigmoid(self.cost_head(za).squeeze(-1))
+        safety_cost = torch.sigmoid(self.cost_head(za).float().squeeze(-1))
         return next_z, reward, safety_cost
+
+    def cost(self, z: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        """Predict safety cost probability in FP32 without stepping dynamics."""
+        za = torch.cat([z, action], dim=-1)
+        return torch.sigmoid(self.cost_head(za).float().squeeze(-1))
 
     def q_value(self, z: torch.Tensor, action: torch.Tensor, use_target: bool = False) -> torch.Tensor:
         """Return conservative min(Q1, Q2) expected scalar value."""
@@ -373,25 +418,49 @@ class TDMPC2WorldModel(nn.Module):
         if h_roll < 1:
             raise ValueError(f"Sequence length must be >= 2 for TD-MPC2 rollout, got {seq_len}")
 
+        next_states = states[:, 1 : h_roll + 1]
         if safety_costs is None:
-            safety_costs = compute_physical_safety_cost(states, cont_actions, prev_cont_actions)
+            # Strictly causal transition safety cost c(s_t, a_t, s_{t+1}) (excludes unobserved jerk)
+            safety_costs = compute_physical_safety_cost(
+                next_states,
+                cont_actions[:, :h_roll],
+                prev_cont_actions[:, :h_roll] if prev_cont_actions is not None else None,
+                include_jerk=False,
+            )
+        else:
+            safety_costs = safety_costs[:, :h_roll].float()
 
-        # Target next latents (stop-grad) for all steps 1..h_roll
+        # Target next latents & smoothed Twin-Q TD targets (FP32, stop-grad) for steps 1..h_roll
         with torch.no_grad():
-            next_states = states[:, 1 : h_roll + 1]
             next_intents = intents[:, 1 : h_roll + 1] if intents is not None else None
             z_targets = self.encode(next_states, next_intents)  # (B, H, L)
             next_pi = self.pi(z_targets)
-            next_q = self.q_value(z_targets, next_pi, use_target=True)  # (B, H)
-            td_targets = rewards[:, :h_roll] + self.cfg.gamma * (1.0 - dones[:, :h_roll]) * next_q
+            if self.cfg.target_policy_noise > 0.0:
+                noise = (torch.randn_like(next_pi) * float(self.cfg.target_policy_noise)).clamp(
+                    -float(self.cfg.target_noise_clip), float(self.cfg.target_noise_clip)
+                )
+                next_pi = (next_pi + noise).clamp(-1.0, 1.0)
+            next_q = self.q_value(z_targets, next_pi, use_target=True)  # (B, H) FP32
+            cont_flags = (1.0 - dones[:, :h_roll].float()).clamp(0.0, 1.0)
+            td_targets = rewards[:, :h_roll].float() + self.cfg.gamma * cont_flags * next_q
+            if intents is not None and self.cfg.intent_dim > 0:
+                init_intent_idx = intents[:, 0:1].argmax(dim=-1)
+                same_intent = (next_intents.argmax(dim=-1) == init_intent_idx).float()  # (B, H)
+                same_intent = torch.cumprod(same_intent, dim=1)
+                cons_intent_w = 0.05 + 0.95 * same_intent
+            else:
+                cons_intent_w = torch.ones(bsz, h_roll, device=states.device, dtype=torch.float32)
 
         z = self.encode(states[:, 0], intents[:, 0] if intents is not None else None)  # (B, L)
         z_rollout = [z]
 
-        cons_loss = torch.zeros((), device=states.device, dtype=states.dtype)
-        rew_loss = torch.zeros((), device=states.device, dtype=states.dtype)
-        val_loss = torch.zeros((), device=states.device, dtype=states.dtype)
-        cost_loss = torch.zeros((), device=states.device, dtype=states.dtype)
+        cons_loss = torch.zeros((), device=states.device, dtype=torch.float32)
+        cons_mse_raw = torch.zeros((), device=states.device, dtype=torch.float32)
+        rew_loss = torch.zeros((), device=states.device, dtype=torch.float32)
+        val_loss = torch.zeros((), device=states.device, dtype=torch.float32)
+        cost_loss = torch.zeros((), device=states.device, dtype=torch.float32)
+        alive = torch.ones(bsz, device=states.device, dtype=torch.float32)
+        num_simplices = float(max(1, self.cfg.latent_dim // 8))
 
         rho_t = 1.0
         rho_sum = 0.0
@@ -400,17 +469,27 @@ class TDMPC2WorldModel(nn.Module):
             za = torch.cat([z, a_t], dim=-1)
             next_z = self.dynamics(za)
 
-            cons_loss = cons_loss + rho_t * F.mse_loss(next_z, z_targets[:, t])
-            rew_loss = rew_loss + rho_t * twohot_ce_loss(
-                self.reward_head(za), symlog(rewards[:, t]), self.twohot_bins
-            )
-            q1_loss = twohot_ce_loss(self.q1(za), symlog(td_targets[:, t]), self.twohot_bins)
-            q2_loss = twohot_ce_loss(self.q2(za), symlog(td_targets[:, t]), self.twohot_bins)
-            val_loss = val_loss + rho_t * 0.5 * (q1_loss + q2_loss)
-            cost_loss = cost_loss + rho_t * F.binary_cross_entropy_with_logits(
-                self.cost_head(za).squeeze(-1), safety_costs[:, t].to(dtype=za.dtype)
-            )
+            sq_z = (next_z.float() - z_targets[:, t].float()).pow(2)
+            cons_w = alive * cons_intent_w[:, t]
+            cons_mse_raw = cons_mse_raw + rho_t * (sq_z.mean(dim=-1) * alive).mean()
+            # Per-simplex squared L2 error is invariant to latent_dim width (128 / 256 / 512)
+            cons_step = ((sq_z.sum(dim=-1) / num_simplices) * cons_w).sum() / cons_w.sum().clamp_min(1e-6)
+            cons_loss = cons_loss + rho_t * cons_step
 
+            rew_loss = rew_loss + rho_t * twohot_ce_loss(
+                self.reward_head(za), symlog(rewards[:, t]), self.twohot_bins, weights=alive
+            )
+            q1_loss = twohot_ce_loss(self.q1(za), symlog(td_targets[:, t]), self.twohot_bins, weights=alive)
+            q2_loss = twohot_ce_loss(self.q2(za), symlog(td_targets[:, t]), self.twohot_bins, weights=alive)
+            val_loss = val_loss + rho_t * 0.5 * (q1_loss + q2_loss)
+            bce = F.binary_cross_entropy_with_logits(
+                self.cost_head(za).float().squeeze(-1),
+                safety_costs[:, t].to(device=za.device, dtype=torch.float32),
+                reduction="none",
+            )
+            cost_loss = cost_loss + rho_t * (bce * alive).mean()
+
+            alive = alive * cont_flags[:, t]
             z = next_z
             if t + 1 < h_roll:
                 z_rollout.append(z)
@@ -419,6 +498,7 @@ class TDMPC2WorldModel(nn.Module):
 
         inv_rho = 1.0 / max(rho_sum, 1e-6)
         cons_loss = cons_loss * inv_rho
+        cons_mse_raw = cons_mse_raw * inv_rho
         rew_loss = rew_loss * inv_rho
         val_loss = val_loss * inv_rho
         cost_loss = cost_loss * inv_rho
@@ -432,6 +512,7 @@ class TDMPC2WorldModel(nn.Module):
         metrics = {
             "loss/tdmpc2_total": float(total.detach().item()),
             "loss/tdmpc2_cons": float(cons_loss.detach().item()),
+            "loss/tdmpc2_cons_mse": float(cons_mse_raw.detach().item()),
             "loss/tdmpc2_rew": float(rew_loss.detach().item()),
             "loss/tdmpc2_val": float(val_loss.detach().item()),
             "loss/tdmpc2_cost": float(cost_loss.detach().item()),
@@ -459,14 +540,18 @@ class TDMPC2WorldModel(nn.Module):
             v1 = symexp(twohot_decode(self.q1(za), self.twohot_bins))
             v2 = symexp(twohot_decode(self.q2(za), self.twohot_bins))
             q_min = torch.minimum(v1, v2)
-            cost_pred = torch.sigmoid(self.cost_head(za).squeeze(-1))
+            cost_pred = torch.sigmoid(self.cost_head(za).float().squeeze(-1))
             safe_q = q_min - 0.5 * float(self.cfg.safety_cost_weight) * cost_pred
-            # Scale-normalize Q so gradients stay well-behaved across reward scales
-            q_scale = safe_q.abs().mean().detach().clamp_min(1.0)
-            pi_loss = -(safe_q / q_scale).mean()
-            anchor_loss = torch.zeros((), device=z_seq.device, dtype=z_seq.dtype)
+            # Offset-invariant EMA 5th-95th percentile Q scale (avoids gradient vanishing under large |Q|)
+            q_scale = self._update_q_scale(safe_q)
+            pi_q_loss = -(safe_q / q_scale).mean()
+            pi_loss = pi_q_loss
+            if a_pi.shape[1] >= 2 and float(self.cfg.policy_smooth_weight) > 0.0:
+                pi_smooth = (a_pi[:, 1:].float() - a_pi[:, :-1].float()).pow(2).mean()
+                pi_loss = pi_loss + float(self.cfg.policy_smooth_weight) * pi_smooth
+            anchor_loss = torch.zeros((), device=z_seq.device, dtype=torch.float32)
             if storm_cont_prior is not None and self.cfg.prior_anchor_coef > 0.0:
-                anchor_loss = F.mse_loss(a_pi, storm_cont_prior.detach().to(dtype=a_pi.dtype))
+                anchor_loss = F.mse_loss(a_pi.float(), storm_cont_prior.detach().float())
                 pi_loss = pi_loss + float(self.cfg.prior_anchor_coef) * anchor_loss
             if states is not None and float(self.cfg.expressive_coef) > 0.0:
                 h_steps = z_seq.shape[1]
@@ -475,7 +560,7 @@ class TDMPC2WorldModel(nn.Module):
                 expr_loss, expr_metrics = self.expressive_policy.compute_loss(
                     z_seq, st_slice, safety_cost=sc_slice
                 )
-                pi_loss = pi_loss + float(self.cfg.expressive_coef) * expr_loss
+                pi_loss = pi_loss + float(self.cfg.expressive_coef) * expr_loss.float()
         finally:
             for m, reqs in zip(frozen_mods, req_states):
                 for p, req in zip(m.parameters(), reqs):
@@ -483,6 +568,8 @@ class TDMPC2WorldModel(nn.Module):
 
         out_metrics = {
             "loss/tdmpc2_pi": float(pi_loss.detach().item()),
+            "loss/tdmpc2_pi_q": float(pi_q_loss.detach().item()),
+            "loss/tdmpc2_q_scale": float(q_scale),
             "loss/tdmpc2_anchor": float(anchor_loss.detach().item()),
             **expr_metrics,
         }
@@ -495,6 +582,13 @@ class SafeMPPIPlanner:
     def __init__(self, model: TDMPC2WorldModel) -> None:
         self.model = model
         self.cfg = model.cfg
+        self._prev_mean: torch.Tensor | None = None
+        self._prev_intent: torch.Tensor | None = None
+
+    def reset(self) -> None:
+        """Clear warm-start trajectory buffer at episode boundaries."""
+        self._prev_mean = None
+        self._prev_intent = None
 
     @torch.no_grad()
     def plan(
@@ -550,6 +644,24 @@ class SafeMPPIPlanner:
             mean[:, t] = a_init
             z_pi, _, _ = self.model.next(z_pi, a_init)
 
+        # Blend shifted previous MPPI solution when batch shape & high-level intent are unchanged
+        if (
+            self._prev_mean is not None
+            and horizon >= 2
+            and self._prev_mean.shape == mean.shape
+            and self._prev_mean.device == device
+        ):
+            same_int = (
+                intent is None
+                or self._prev_intent is None
+                or (
+                    self._prev_intent.shape == intent.shape
+                    and bool(torch.equal(self._prev_intent.argmax(dim=-1), intent.argmax(dim=-1)))
+                )
+            )
+            if same_int:
+                mean[:, :-1] = 0.5 * mean[:, :-1] + 0.5 * self._prev_mean[:, 1:].to(dtype=dtype)
+
         n_prior = max(1, num_samples // 4) if storm_prior_action is not None else 0
         n_gauss = num_samples - n_prior
         prev_a_exp = (
@@ -557,9 +669,13 @@ class SafeMPPIPlanner:
             if prev_action is not None
             else None
         )
+        min_std = float(self.cfg.min_mppi_std)
+        max_std = float(self.cfg.max_mppi_std)
+        inv_temp = 1.0 / max(float(self.cfg.temperature), 0.1)
 
-        best_val = 0.0
-        best_cost = 0.0
+        elite_vals_last: torch.Tensor | None = None
+        elite_idx_last: torch.Tensor | None = None
+        total_cost_last: torch.Tensor | None = None
         for _ in range(self.cfg.num_iterations):
             eps_g = torch.randn(bsz, n_gauss, horizon, act_dim, device=device, dtype=dtype)
             cand_g = torch.clamp(mean.unsqueeze(1) + std.unsqueeze(1) * eps_g, -1.0, 1.0)
@@ -571,8 +687,8 @@ class SafeMPPIPlanner:
                 actions = cand_g
 
             z = z0.unsqueeze(1).expand(bsz, num_samples, -1).reshape(bsz * num_samples, -1)
-            total_value = torch.zeros(bsz * num_samples, device=device, dtype=dtype)
-            total_cost = torch.zeros(bsz * num_samples, device=device, dtype=dtype)
+            total_value = torch.zeros(bsz * num_samples, device=device, dtype=torch.float32)
+            total_cost = torch.zeros(bsz * num_samples, device=device, dtype=torch.float32)
             discount = 1.0
             a_prev_flat = prev_a_exp.reshape(bsz * num_samples, act_dim) if prev_a_exp is not None else None
 
@@ -580,7 +696,7 @@ class SafeMPPIPlanner:
                 a_t = actions[:, :, t, :].reshape(bsz * num_samples, act_dim)
                 z, rew, cost = self.model.next(z, a_t)
                 jerk_pen = (
-                    smooth_w * (a_t - a_prev_flat).pow(2).mean(dim=-1)
+                    smooth_w * (a_t.float() - a_prev_flat.float()).pow(2).mean(dim=-1)
                     if (a_prev_flat is not None and smooth_w > 0.0)
                     else 0.0
                 )
@@ -590,7 +706,9 @@ class SafeMPPIPlanner:
                 discount *= self.cfg.gamma
 
             terminal_a = self.model.pi(z)
-            total_value = total_value + discount * self.model.q_value(z, terminal_a)
+            terminal_q = self.model.q_value(z, terminal_a)
+            terminal_cost = self.model.cost(z, terminal_a)
+            total_value = total_value + discount * (terminal_q - 0.5 * eff_safety_w * terminal_cost)
             total_value = total_value.view(bsz, num_samples)
             total_cost = total_cost.view(bsz, num_samples)
 
@@ -599,16 +717,27 @@ class SafeMPPIPlanner:
                 actions, 1, elite_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, horizon, act_dim)
             )
             max_v = elite_vals.max(dim=-1, keepdim=True).values
-            weights = torch.exp((elite_vals - max_v) / max(self.cfg.temperature, 1e-3))
-            weights = (weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)).unsqueeze(-1).unsqueeze(-1)
+            val_scale = elite_vals.std(dim=-1, keepdim=True).clamp_min(1.0) if elites_k >= 2 else 1.0
+            weights = F.softmax(inv_temp * (elite_vals - max_v) / val_scale, dim=-1)
+            weights_exp = weights.to(dtype=dtype).unsqueeze(-1).unsqueeze(-1)
 
-            mean = (weights * elite_actions).sum(dim=1)
-            std = torch.sqrt((weights * (elite_actions - mean.unsqueeze(1)) ** 2).sum(dim=1).clamp_min(0.05))
-            best_val = float(elite_vals[:, 0].mean().item())
-            best_cost = float(torch.gather(total_cost, 1, elite_idx[:, :1]).mean().item())
+            mean = (weights_exp * elite_actions).sum(dim=1)
+            var = (weights_exp * (elite_actions - mean.unsqueeze(1)) ** 2).sum(dim=1).clamp_min(1e-8)
+            std = torch.sqrt(var).clamp(min=min_std, max=max_std)
+            elite_vals_last = elite_vals
+            elite_idx_last = elite_idx
+            total_cost_last = total_cost
 
+        self._prev_mean = mean.detach().clone()
+        self._prev_intent = intent.detach().clone() if intent is not None else None
         planned = torch.clamp(mean[:, 0, :], -1.0, 1.0)
         if return_info:
+            best_val = float(elite_vals_last[:, 0].mean().item()) if elite_vals_last is not None else 0.0
+            best_cost = (
+                float(torch.gather(total_cost_last, 1, elite_idx_last[:, :1]).mean().item())
+                if (total_cost_last is not None and elite_idx_last is not None)
+                else 0.0
+            )
             delta_l2 = (
                 float((planned - storm_prior_action.to(device=device, dtype=dtype)).pow(2).mean().sqrt().item())
                 if storm_prior_action is not None
