@@ -35,7 +35,9 @@ fi
 set +u
 source /opt/ros/jazzy/setup.bash
 set -u
-export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
+export ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST"
+export GZ_IP="${GZ_IP:-127.0.0.1}"
+export IGN_IP="${IGN_IP:-127.0.0.1}"
 
 echo "[Gazebo] Starting 3D Living Room: ${WORLD_FILE}"
 gz sim "${GZ_ARGS[@]}" "${WORLD_FILE}" &

@@ -22,7 +22,12 @@ from PIL import Image, ImageDraw
 
 from rl_training.common.schema import NUM_INTENTS, TOTAL_ACTION_DIM, HighLevelIntent
 from rl_training.envs.care_sim_env import CareSimEnv
-from rl_training.world_model.storm import StormActorCritic, StormConfig, StormWorldModel
+from rl_training.world_model.storm import (
+    StormActorCritic,
+    StormConfig,
+    StormWorldModel,
+    load_storm_checkpoint,
+)
 
 
 class SimSession:
@@ -58,11 +63,10 @@ class SimSession:
     def _init_policies(self) -> None:
         if self.storm_ckpt is not None and self.storm_ckpt.exists():
             ckpt = torch.load(self.storm_ckpt, map_location="cpu", weights_only=True)
-            cfg = StormConfig(**ckpt["storm_config"])
+            cfg = StormConfig.from_dict(ckpt["storm_config"])
             self._storm_wm = StormWorldModel(cfg).eval()
             self._storm_ac = StormActorCritic(cfg).eval()
-            self._storm_wm.load_state_dict(ckpt["wm_state_dict"])
-            self._storm_ac.load_state_dict(ckpt["ac_state_dict"])
+            load_storm_checkpoint(self._storm_wm, self._storm_ac, ckpt)
             self._storm_trained = True
         else:
             cfg = StormConfig(use_depth_cnn=False, d_model=64, n_layers=2, n_heads=4, stoch_dims=8, stoch_classes=8, context_len=16)
@@ -137,7 +141,7 @@ class SimSession:
             return np.asarray(act, dtype=np.float32)
         if self.policy_mode == "storm" and self._storm_wm is not None and self._storm_ac is not None:
             with torch.no_grad():
-                st_t = torch.from_numpy(state_vec).unsqueeze(0)
+                st_t = torch.from_numpy(state_vec[: self._storm_wm.cfg.state_dim]).unsqueeze(0)
                 pa_t = torch.from_numpy(self._storm_prev_act).unsqueeze(0)
                 post = self._storm_wm.encode_posterior_logits(st_t, None)
                 z_flat, _ = self._storm_wm.sample_stoch(post, deterministic=True)

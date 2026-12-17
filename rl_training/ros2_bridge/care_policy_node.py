@@ -29,8 +29,11 @@ from typing import Any
 import numpy as np
 import onnxruntime as ort
 
+from rl_training.common.affective_model import PersonCue, ProbabilisticAffectiveEngine
+from rl_training.common.organic_emotions import OrganicEmotionEngine
 from rl_training.common.safety_shield import SafetyShield
 from rl_training.common.schema import (
+    DEPTH_GRID_SIZE,
     QWEN_SCENE_ACTIONS,
     TOTAL_ACTION_DIM,
     CameraPerceptionPacket,
@@ -40,9 +43,13 @@ from rl_training.common.schema import (
     RobotCommand,
     RpiBasePacket,
     Stm32BodyPacket,
+    analyze_command_utterance,
     camera_optical_to_polar,
+    classify_social_feedback,
     classify_utterance_sentiment,
     decode_raw_action,
+    is_name_call,
+    parse_gemma_scene_context,
 )
 from rl_training.common.state_aggregator import StateAggregator
 
@@ -64,7 +71,8 @@ try:  # Guard ROS 2 & care_interfaces imports so Windows unit tests run cleanly
     from geometry_msgs.msg import PointStamped
     from nav_msgs.msg import Odometry
     from rclpy.node import Node
-    from rclpy.qos import DurabilityPolicy, QoSProfile
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import LaserScan
     from std_msgs.msg import String
 
     try:
@@ -97,6 +105,16 @@ class PolicyRuntimeAdapter:
     ) -> None:
         self.aggregator = StateAggregator()
         self.shield = SafetyShield(delegate_confirmed_fall=delegate_confirmed_fall)
+        self.affective = ProbabilisticAffectiveEngine()
+        self.organic_emotions = OrganicEmotionEngine()
+        self._latest_people_cues: list[PersonCue] = []
+        self._latest_people_ids: list[str] = []
+        self._last_aff_sec: float | None = None
+        self._last_person_dist: dict[str, tuple[float, float]] = {}  # pid -> (dist_m, stamp)
+        self._tentative_identity: tuple[str, float, float, float] | None = None  # (pid, x, y, stamp)
+        self._last_mismatch_stamp: float = -100.0
+        self._last_mismatch_from: str = ""
+        self._latest_doa_bearing: tuple[float, float] | None = None  # (bearing_rad, stamp)
         self.shadow_mode = shadow_mode
         self.log_dir = log_dir
 
@@ -108,6 +126,10 @@ class PolicyRuntimeAdapter:
         )
         self.session = ort.InferenceSession(onnx_path.as_posix(), providers=chosen)
         self.input_names = {inp.name: inp.shape for inp in self.session.get_inputs()}
+        state_shape = self.input_names.get("state")
+        self.expected_state_dim = (
+            int(state_shape[1]) if (state_shape and len(state_shape) >= 2 and isinstance(state_shape[1], int)) else None
+        )
         hist_shape = self.input_names["token_history"]
         self.context_len = int(hist_shape[1])
         self.d_model = int(hist_shape[2])
@@ -144,6 +166,8 @@ class PolicyRuntimeAdapter:
         """Convert care_interfaces/PersonArray fields into CameraPerceptionPacket."""
         prev = self.aggregator.camera
         if not people:
+            self._latest_people_cues = []
+            self._latest_people_ids = []
             self.aggregator.update_camera(
                 CameraPerceptionPacket(
                     stamp=now_sec,
@@ -169,6 +193,44 @@ class PolicyRuntimeAdapter:
         dist_m, bearing_rad = camera_optical_to_polar(px, py, pz)
         pid = str(primary.get("person_id", "unknown"))
         conf = float(primary.get("id_confidence", 0.0))
+        face_visible = bool(primary.get("face_visible", conf >= 0.45 or pid == "unknown"))
+        raw_app = primary.get("appearance_sig") or primary.get("appearance_emb")
+        app_sig = tuple(float(v) for v in raw_app) if raw_app is not None else None
+        identity_source = "face_verified" if (face_visible and (pid != "unknown" or conf >= 0.45)) else "unverified"
+        identity_mismatch = False
+        mismatched_from = ""
+
+        # Appearance Re-ID continuation + lookalike mismatch correction (works seamlessly if perception provides appearance_emb)
+        if not face_visible and app_sig is not None:
+            matched_pid, sim = self.aggregator.match_person_by_appearance(app_sig)
+            if matched_pid != "unknown":
+                pid = matched_pid
+                conf = float(np.clip(0.55 + 0.23 * sim, 0.55, 0.78))
+                identity_source = "appearance_inferred"
+                self._tentative_identity = (matched_pid, px, pz, now_sec)
+        elif face_visible:
+            if (
+                self._tentative_identity is not None
+                and 0.0 <= (now_sec - self._tentative_identity[3]) <= 4.0
+                and self._tentative_identity[0] != "unknown"
+                and pid != self._tentative_identity[0]
+            ):
+                identity_mismatch = True
+                mismatched_from = self._tentative_identity[0]
+                self._last_mismatch_stamp = now_sec
+                self._last_mismatch_from = mismatched_from
+                self._tentative_identity = None
+                self.aggregator.update_wm_surprise(0.95, alpha=0.65)
+                self.aggregator.emotion.caution = float(
+                    np.clip(self.aggregator.emotion.caution + (0.42 if pid == "unknown" else 0.22), 0.0, 1.0)
+                )
+            elif pid != "unknown" and conf >= 0.45:
+                self._tentative_identity = None
+                if app_sig is not None:
+                    self.aggregator.register_person_appearance(pid, app_sig)
+        if not identity_mismatch and 0.0 <= (now_sec - self._last_mismatch_stamp) <= 2.5:
+            identity_mismatch = True
+            mismatched_from = self._last_mismatch_from
         emo_name = str(primary.get("face_emotion", "unknown"))
         act_name = str(primary.get("action", "none"))
         # Merge recent /perception/scene_context action (wave/sleepy/head_down) if person matches
@@ -187,12 +249,40 @@ class PolicyRuntimeAdapter:
                 else (0.55 if emo_name == "happy" or act_name in ("smile", "hug") else 0.25)
             )
         )
-        # Update per-person intimacy & familiarity memory
-        intimacy, p_fam = self.aggregator.get_person_memory(pid, face_match_conf=conf)
-        if pid != "unknown" and conf >= 0.45:
-            intimacy, p_fam = self.aggregator.update_person_memory(
-                pid, intimacy_delta=0.0, familiarity_delta=0.005
+        # Build continuous PersonCue field for ALL detected people (familiar + stranger composition)
+        cues: list[PersonCue] = []
+        for p_item in people:
+            p_dist, _ = camera_optical_to_polar(
+                float(p_item.get("x", 0.0)), float(p_item.get("y", 0.0)), float(p_item.get("z", 5.0))
             )
+            p_id = str(p_item.get("person_id", "unknown"))
+            p_conf = float(p_item.get("id_confidence", 0.0))
+            p_int, p_f = self.aggregator.get_person_memory(p_id, face_match_conf=p_conf)
+            p_stranger = p_id == "unknown" or p_conf < 0.45
+            cues.append(PersonCue(intimacy=p_int, familiarity=p_f, distance_m=p_dist, is_stranger=p_stranger))
+        self._latest_people_cues = cues
+        self._latest_people_ids = [str(p_item.get("person_id", "unknown")) for p_item in people]
+
+        # Update per-person intimacy & familiarity dynamically (acquaintance time & rude intrusive approach check!)
+        intimacy, p_fam = self.aggregator.get_person_memory(pid, face_match_conf=conf)
+        prev_rec = self._last_person_dist.get(pid)
+        if prev_rec is not None:
+            dt_p = max(0.02, now_sec - prev_rec[1])
+            closing_mps = (prev_rec[0] - dist_m) / dt_p
+            if dt_p <= 1.5 and closing_mps >= 0.55 and dist_m <= 0.72:
+                intimacy, p_fam, imp = self.aggregator.record_social_interaction(
+                    pid, "rude_approach", intensity=1.0, dt=dt_p
+                )
+                self.aggregator.emotion.caution = float(np.clip(self.aggregator.emotion.caution + imp, 0.0, 1.0))
+            elif pid != "unknown" and conf >= 0.45 and dist_m <= 2.6 and dt_p <= 1.5:
+                intimacy, p_fam, _ = self.aggregator.record_social_interaction(
+                    pid, "calm_presence", intensity=1.0, dt=dt_p
+                )
+        elif pid != "unknown" and conf >= 0.45:
+            intimacy, p_fam, _ = self.aggregator.record_social_interaction(
+                pid, "calm_presence", intensity=1.0, dt=0.1
+            )
+        self._last_person_dist[pid] = (dist_m, now_sec)
         self.aggregator.emotion.intimacy = intimacy
         self.aggregator.emotion.person_familiarity = p_fam
 
@@ -214,30 +304,70 @@ class PolicyRuntimeAdapter:
                 fall_prob=prev.fall_prob,
                 fall_level=prev.fall_level,
                 fall_hold_sec=prev.fall_hold_sec,
+                appearance_sig=app_sig,
+                identity_source=identity_source,
+                identity_mismatch=identity_mismatch,
+                mismatched_from_pid=mismatched_from,
                 depth_grid=prev.depth_grid,
             )
         )
 
     def ingest_scene_context(self, now_sec: float, payload: dict[str, Any]) -> None:
-        """Ingest /perception/scene_context JSON ({person_id, action, event}) from people_tracker."""
-        pid = payload.get("person_id")
-        act = payload.get("action")
-        if not isinstance(pid, str) or act not in QWEN_SCENE_ACTIONS:
+        """Ingest `/perception/scene_context` (or `/perception/gemma_context`) JSON.
+
+        100% backward-compatible with legacy `{person_id, action, event}` AND supports full
+        `gemma_scene_v2` payloads (room_type, fall_assessment, owner_visitor_rapport,
+        scene_social_tone, visual_hazard_score, per-person outfit_tags & daily_memory_note).
+        """
+        if not isinstance(payload, dict) or not payload:
             return
-        self._scene_context = (now_sec, pid, act)
+        pkt = parse_gemma_scene_context(payload, now_sec=now_sec)
+        vlm_res = self.aggregator.update_gemma_vlm(pkt, now_sec=now_sec)
+
+        pid = pkt.person_id
+        act = pkt.action
         cam = self.aggregator.camera
-        if cam.person_detected and cam.person_id == pid:
-            cam.qwen_action = act
+
+        # Filter TV screen / poster / mirror reflection false positives flagged by Gemma VLM
+        if vlm_res["filtered_non_real"] and not pkt.is_real_person and cam.face_match_conf < 0.45:
+            cam.person_detected = False
+            cam.num_people = 0
+            cam.person_id = "unknown"
+            return
+
+        if act in QWEN_SCENE_ACTIONS and pid != "unknown":
+            self._scene_context = (now_sec, pid, act)
+        if cam.person_detected and (cam.person_id == pid or pid == "unknown"):
+            if act in QWEN_SCENE_ACTIONS or (act != "none" and cam.qwen_action in ("none", "other")):
+                cam.qwen_action = act
             if act == "sleepy":
                 cam.arousal = 0.08
             elif act == "wave":
                 cam.arousal = 0.78
+            # If Gemma matched today's memorized outfit while face is occluded/back-turned, reinforce Re-ID!
+            matched_pid = str(vlm_res.get("matched_person_id", "unknown"))
+            app_match = float(vlm_res.get("vlm_appearance_match", 0.0))
+            if cam.person_id == "unknown" and matched_pid != "unknown" and app_match >= 0.84:
+                cam.person_id = matched_pid
+                cam.identity_source = "appearance_inferred"
+                cam.face_match_conf = max(cam.face_match_conf, float(np.clip(app_match * 0.78, 0.50, 0.78)))
+                intimacy, p_fam = self.aggregator.get_person_memory(matched_pid, face_match_conf=cam.face_match_conf)
+                self.aggregator.emotion.intimacy = intimacy
+                self.aggregator.emotion.person_familiarity = p_fam
+
+        # Apply Gemma visual rapport/tension impulse smoothly to caution
+        if pkt.owner_visitor_rapport >= 0.50:
+            self.aggregator.emotion.caution = float(np.clip(self.aggregator.emotion.caution - 0.08, 0.0, 1.0))
+        elif pkt.owner_visitor_rapport <= -0.50 or pkt.scene_social_tone <= -0.60:
+            self.aggregator.emotion.caution = float(np.clip(self.aggregator.emotion.caution + 0.12, 0.0, 1.0))
 
     def ingest_fall_event(
         self, now_sec: float, level: str, confidence: float, person_id: str, xyz: tuple[float, float, float]
     ) -> None:
         cam = self.aggregator.camera
         cam.stamp = now_sec
+        if level in ("suspect", "confirmed"):
+            cam.person_detected = True
         cam.fall_level = level
         cam.fall_prob = max(float(confidence), 0.9 if level == "confirmed" else 0.75)
         cam.fall_hold_sec = 2.0 if level == "confirmed" else 0.4
@@ -260,21 +390,22 @@ class PolicyRuntimeAdapter:
                     is_lifted=prev.is_lifted,
                 )
             )
-        # Gently boost internal joy & per-person intimacy on affectionate touch; soothe caution
+        # Boost internal joy & per-person intimacy on affectionate petting/touch; soothe caution
         emo = self.aggregator.emotion
         emo.joy = min(1.0, emo.joy + (0.15 if gesture == "stroke" else 0.08))
-        delta_int = 0.04 if gesture == "stroke" else 0.02
         pid = self.aggregator.camera.person_id
+        pet_intensity = 1.0 if gesture == "stroke" else 0.45
         if pid != "unknown":
-            intimacy, p_fam = self.aggregator.update_person_memory(
-                pid, intimacy_delta=delta_int, familiarity_delta=0.03
+            intimacy, p_fam, imp = self.aggregator.record_social_interaction(
+                pid, "petting", intensity=pet_intensity, dt=0.2
             )
             emo.intimacy = intimacy
             emo.person_familiarity = p_fam
+            emo.caution = float(np.clip(emo.caution + imp, 0.0, 1.0))
         else:
-            emo.intimacy = min(1.0, emo.intimacy + delta_int)
+            emo.intimacy = min(1.0, emo.intimacy + 0.03 * pet_intensity)
+            emo.caution = max(0.0, emo.caution - 0.12)
         emo.gloom = max(0.0, emo.gloom - 0.10)
-        emo.caution = max(0.0, emo.caution - 0.12)
 
     def ingest_body_event(self, now_sec: float, kind: str) -> None:
         prev = self.aggregator.stm32
@@ -309,9 +440,20 @@ class PolicyRuntimeAdapter:
             )
         )
 
-    def ingest_utterance(self, now_sec: float, text: str) -> None:
+    def ingest_audio_doa(self, now_sec: float, bearing_rad: float, noise_level: float = 0.42) -> None:
+        """Record latest ReSpeaker XVF3800 Direction-of-Arrival angle for wake-word / name-call localization."""
+        self._latest_doa_bearing = (float(bearing_rad), float(now_sec))
+        if self.aggregator.is_name_call_active(now_sec):
+            self.aggregator.mic.name_call_bearing_rad = float(bearing_rad)
+            self.aggregator.mic.ambient_noise_level = float(
+                np.clip(max(self.aggregator.mic.ambient_noise_level, noise_level), 0.0, 0.60)
+            )
+
+    def ingest_utterance(
+        self, now_sec: float, text: str, bearing_rad: float | None = None, caller_hint_id: str = "unknown"
+    ) -> None:
         self._last_chat_time_sec = now_sec
-        sentiment = classify_utterance_sentiment(text)
+        sentiment, social_kind = classify_social_feedback(text)
         prev = self.aggregator.mic
         self.aggregator.update_mic(
             MicInteractionPacket(
@@ -323,15 +465,66 @@ class PolicyRuntimeAdapter:
                 last_utterance_text=text,
                 utterance_sentiment=sentiment,
                 utterance_stamp=now_sec,
+                ambient_noise_level=prev.ambient_noise_level,
+                sudden_loud_sound=prev.sudden_loud_sound,
+                sound_bearing_rad=prev.sound_bearing_rad,
+                loud_sound_stamp=prev.loud_sound_stamp,
+                name_call_active=prev.name_call_active,
+                name_call_bearing_rad=prev.name_call_bearing_rad,
+                name_call_stamp=prev.name_call_stamp,
+                caller_hint_id=prev.caller_hint_id,
             )
         )
+        if is_name_call(text):
+            call_b = bearing_rad
+            if call_b is None and self._latest_doa_bearing is not None and (now_sec - self._latest_doa_bearing[1]) <= 2.5:
+                call_b = self._latest_doa_bearing[0]
+            if call_b is None:
+                call_b = self.aggregator.camera.bearing_rad if self.aggregator.camera.person_detected else 0.0
+            self.aggregator.record_name_call(
+                now_sec=now_sec,
+                bearing_rad=float(call_b),
+                text=text,
+                caller_hint_id=caller_hint_id,
+            )
         emo = self.aggregator.emotion
-        if sentiment > 0:
+        cmd_info = analyze_command_utterance(text)
+        pid = self.aggregator.camera.person_id
+        # Ambiguous-speaker attribution on verbal abuse: if multiple people & no unambiguous DOA, pick lower intimacy!
+        if social_kind == "verbal_abuse" and len(self._latest_people_ids) >= 2 and bearing_rad is None:
+            pid = self.aggregator.attribute_ambiguous_abuse_target(self._latest_people_ids, doa_matched_pid=None)
+        sp_intimacy = 0.15 if pid == "unknown" else self.aggregator.get_person_memory(pid, face_match_conf=1.0)[0]
+
+        if social_kind != "none":
+            intimacy, p_fam, imp = self.aggregator.record_social_interaction(pid, social_kind, intensity=1.0, dt=0.2)
+            if pid == self.aggregator.camera.person_id and pid != "unknown":
+                emo.intimacy = intimacy
+                emo.person_familiarity = p_fam
+            emo.caution = float(np.clip(emo.caution + imp, 0.0, 1.0))
+        if social_kind == "verbal_abuse":
+            self.organic_emotions.record_verbal_abuse(
+                speaker_intimacy=sp_intimacy,
+                env_familiarity=emo.env_familiarity,
+                crowd_size=max(1, len(self._latest_people_ids)),
+            )
+        elif social_kind == "warm_talk":
+            self.organic_emotions.record_praise_or_pet(1.0)
+        elif cmd_info["is_command"] or cmd_info["unclear"] or cmd_info["is_unsafe_request"] or cmd_info["condition_count"] >= 3:
+            self.organic_emotions.evaluate_command_stance(
+                now_sec=now_sec,
+                speaker_intimacy=sp_intimacy,
+                condition_count=int(cmd_info["condition_count"]),
+                is_unsafe=bool(cmd_info["is_unsafe_request"]),
+                unclear=bool(cmd_info["unclear"]),
+                stochastic=True,
+            )
+        self.aggregator.last_organic_emotion = self.organic_emotions.last_snapshot
+        if sentiment > 0.2:
             emo.joy = min(1.0, emo.joy + 0.12)
             emo.gloom = max(0.0, emo.gloom - 0.08)
-        elif sentiment < 0:
-            emo.gloom = min(1.0, emo.gloom + 0.15)
-            emo.joy = max(0.0, emo.joy - 0.10)
+        elif sentiment < -0.2:
+            emo.gloom = min(1.0, emo.gloom + (0.22 if social_kind == "verbal_abuse" else 0.14))
+            emo.joy = max(0.0, emo.joy - (0.18 if social_kind == "verbal_abuse" else 0.10))
 
     def ingest_navigation_result(self, now_sec: float, result: str) -> None:
         code = {"succeeded": 2, "failed": 3, "canceled": 3}.get(result, 0)
@@ -349,58 +542,86 @@ class PolicyRuntimeAdapter:
         rpi.lin_vel_mps = lin_vel
         rpi.ang_vel_rps = ang_vel
 
+    def ingest_laser_scan(
+        self,
+        now_sec: float,
+        ranges: Any,
+        angle_min: float,
+        angle_increment: float,
+        range_min: float = 0.12,
+        range_max: float = 5.0,
+    ) -> None:
+        """Ingest TurtleBot3/Gazebo /scan (LaserScan) regardless of [0, 2pi] or [-pi, pi] convention.
+        Updates 3-sector LiDAR safety distances AND 1x64x64 egocentric local depth_grid."""
+        arr = np.asarray(ranges, dtype=np.float32)
+        if arr.size == 0:
+            return
+        angles = angle_min + np.arange(arr.size, dtype=np.float32) * angle_increment
+        angles = np.arctan2(np.sin(angles), np.cos(angles))
+        valid = np.isfinite(arr) & (arr >= range_min) & (arr <= range_max)
+        if not np.any(valid):
+            return
+        r_v = arr[valid]
+        a_v = angles[valid]
+
+        def _sector_min(lo: float, hi: float) -> float:
+            mask = (a_v >= lo) & (a_v <= hi)
+            return float(np.min(r_v[mask])) if np.any(mask) else 5.0
+
+        rpi = self.aggregator.rpi
+        rpi.stamp = now_sec
+        rpi.lidar_front_m = _sector_min(-0.52, 0.52)
+        rpi.lidar_left_m = _sector_min(0.52, 2.35)
+        rpi.lidar_right_m = _sector_min(-2.35, -0.52)
+        rpi.min_lidar_dist_m = float(np.min(r_v))
+
+        # Project LiDAR rays onto 1x64x64 egocentric local depth grid for Depth CNN policies
+        grid = np.ones((1, DEPTH_GRID_SIZE, DEPTH_GRID_SIZE), dtype=np.float32)
+        xs = r_v * np.cos(a_v)
+        ys = r_v * np.sin(a_v)
+        mask = (xs >= 0.0) & (xs <= 4.0) & (ys >= -2.0) & (ys <= 2.0)
+        if np.any(mask):
+            ix = np.clip((xs[mask] / 4.0 * (DEPTH_GRID_SIZE - 1)).astype(np.int32), 0, DEPTH_GRID_SIZE - 1)
+            iy = np.clip(((2.0 - ys[mask]) / 4.0 * (DEPTH_GRID_SIZE - 1)).astype(np.int32), 0, DEPTH_GRID_SIZE - 1)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    grid[0, np.clip(ix + dx, 0, DEPTH_GRID_SIZE - 1), np.clip(iy + dy, 0, DEPTH_GRID_SIZE - 1)] = 0.0
+        self.aggregator.camera.depth_grid = grid
+
     def ingest_audio_level(self, now_sec: float, level: float, bearing_rad: float = 0.0) -> None:
         """Ingest microphone ambient RMS / sudden loud sound spike (bang/clap/shout)."""
         self.aggregator.record_loud_sound(now_sec, level=level, bearing_rad=bearing_rad)
 
     def _update_caution_dynamics(self, now_sec: float) -> None:
-        """Multi-factor vigilance/caution model: environment, WM surprise, stranger, low intimacy, crowd & noise."""
+        """Continuous probabilistic affective & confidence engine (replaces fixed rule-based +/- weights)."""
         cam = self.aggregator.camera
         mic = self.aggregator.mic
         emo = self.aggregator.emotion
         emo.stamp = now_sec
 
-        is_stranger = cam.person_detected and (cam.person_id == "unknown" or cam.face_match_conf < 0.45)
-        novelty_drive = 0.55 * (1.0 - emo.env_familiarity) + 0.45 * emo.wm_surprise
+        dt = 0.1 if self._last_aff_sec is None else float(np.clip(now_sec - self._last_aff_sec, 0.02, 0.5))
+        self._last_aff_sec = now_sec
 
-        social_drive = 0.0
-        comfort_buffer = 0.0
-        if cam.person_detected:
-            # Even a recognized person with low intimacy elevates wariness; strangers start higher
-            intimacy_gap = float(np.clip(1.0 - emo.intimacy, 0.0, 1.0))
-            if is_stranger:
-                social_drive = 0.62 + 0.15 * intimacy_gap
-            elif emo.intimacy < 0.50:
-                social_drive = 0.55 * intimacy_gap
-            # Multiple unfamiliar / low-intimacy people increase pressure
-            if cam.num_people >= 2 and emo.intimacy < 0.65:
-                social_drive += 0.12 * min(3, cam.num_people - 1)
-            # Negative facial emotion or scolding utterance raises caution
-            if cam.face_emotion == "angry" or cam.valence < -0.35:
-                social_drive += 0.20
-            elif cam.qwen_action in ("smile", "wave") and cam.valence > 0.2:
-                social_drive -= 0.15
-            # Trusted, familiar elder nearby provides an emotional safety buffer
-            if (not is_stranger) and emo.intimacy >= 0.70 and cam.rel_dist_m <= 2.2 and cam.valence >= 0.0:
-                comfort_buffer = 0.22 * float(np.clip((emo.intimacy - 0.60) / 0.40, 0.0, 1.0))
+        # Sync affective latent state if caller explicitly reset/overrode emo.caution externally
+        if abs(emo.caution - self.affective.last_snapshot.caution) > 0.25:
+            self.affective.reset(init_caution=emo.caution, init_confidence=self.affective.last_snapshot.activity_confidence)
 
-        utt_fresh = (now_sec - mic.utterance_stamp) <= self.aggregator.UTTERANCE_DECAY_SEC
-        if utt_fresh and mic.utterance_sentiment < -0.5:
-            social_drive += 0.12
-
-        base_caution = float(np.clip(max(novelty_drive, social_drive) - comfort_buffer, 0.0, 1.0))
-
-        # Sudden loud sound: tiny ripple when relaxed (Lv 0 orient), sharp spike when already wary (Lv 2/3)
         loud_active = self.aggregator.is_loud_sound_active(now_sec)
-        if loud_active:
-            spike = 0.08 if base_caution < 0.22 else (0.18 + 0.22 * mic.ambient_noise_level)
-            target_caution = float(np.clip(base_caution + spike, 0.0, 1.0))
-            rate = 0.55 if target_caution > emo.caution else 0.08
-        else:
-            target_caution = base_caution
-            rate = 0.24 if target_caution > emo.caution else 0.06
+        loud_age = max(0.0, now_sec - mic.loud_sound_stamp) if loud_active else 99.0
+        loud_energy = float(mic.ambient_noise_level * math.exp(-loud_age / 1.8)) if loud_active else 0.0
 
-        emo.caution = float(np.clip((1.0 - rate) * emo.caution + rate * target_caution, 0.0, 1.0))
+        cues = self._latest_people_cues if cam.person_detected else []
+        snap = self.affective.step(
+            env_familiarity=emo.env_familiarity,
+            wm_surprise=emo.wm_surprise,
+            people=cues,
+            loud_sound_energy=loud_energy,
+            lidar_clearance_m=self.aggregator.rpi.min_lidar_dist_m,
+            dt=dt,
+            stochastic=True,
+        )
+        self.aggregator.last_affective = snap
+        emo.caution = snap.caution
 
     def step(self, now_sec: float) -> RobotCommand:
         """Run one 10 Hz whiteboard snapshot -> ONNX inference -> SafetyShield cycle."""
@@ -409,9 +630,14 @@ class PolicyRuntimeAdapter:
         self.aggregator.mic.since_last_chat_min = max(0.0, (now_sec - self._last_chat_time_sec) / 60.0)
         self._update_caution_dynamics(now_sec)
         state_vec, depth_grid = self.aggregator.build_observation(now_sec)
+        onnx_state = (
+            state_vec[: self.expected_state_dim]
+            if (self.expected_state_dim is not None and state_vec.shape[0] > self.expected_state_dim)
+            else state_vec
+        )
 
         feed: dict[str, np.ndarray] = {
-            "state": state_vec[None, :],
+            "state": onnx_state[None, :],
             "prev_action": self.prev_action[None, :],
             "token_history": self.token_history,
         }
@@ -492,12 +718,14 @@ class CarePolicyNode(Node):  # pragma: no cover - requires ROS 2 Jazzy + care_in
         self.declare_parameter("delegate_confirmed_fall", True)
         self.declare_parameter("rlpd_log_dir", "logs/rlpd")
         self.declare_parameter("tick_hz", 10.0)
+        self.declare_parameter("scan_topic", "/scan")
 
         onnx_path = Path(str(self.get_parameter("onnx_path").value))
         shadow_mode = bool(self.get_parameter("shadow_mode").value)
         delegate_fall = bool(self.get_parameter("delegate_confirmed_fall").value)
         log_dir = Path(str(self.get_parameter("rlpd_log_dir").value))
         tick_hz = float(self.get_parameter("tick_hz").value)
+        scan_topic = str(self.get_parameter("scan_topic").value)
 
         self.adapter = PolicyRuntimeAdapter(
             onnx_path=onnx_path,
@@ -508,17 +736,26 @@ class CarePolicyNode(Node):  # pragma: no cover - requires ROS 2 Jazzy + care_in
 
         # Exact QoS per docs/architecture.md 4.2 (default depth=10; transient_local ONLY for expression & interaction/state)
         state_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        sensor_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+        )
 
         self.create_subscription(PersonArray, "/perception/people", self._on_people, 10)
         self.create_subscription(String, "/perception/scene_context", self._on_scene_context, 1)
+        self.create_subscription(String, "/perception/gemma_context", self._on_scene_context, 1)
         self.create_subscription(FallEvent, "/perception/fall", self._on_fall, 10)
         self.create_subscription(Touch, "/hardware/touch", self._on_touch, 10)
         self.create_subscription(BodyEvent, "/hardware/body", self._on_body, 10)
         self.create_subscription(NavigationResult, "/navigation/result", self._on_nav_result, 10)
         self.create_subscription(Odometry, "/odom", self._on_odom, 10)
+        self.create_subscription(LaserScan, scan_topic, self._on_scan, sensor_qos)
         self.create_subscription(InteractionState, "/interaction/state", self._on_interaction, state_qos)
         self.create_subscription(Utterance, "/interaction/heard", self._on_heard, 10)
         self.create_subscription(String, "/audio/noise_event", self._on_noise_event, 10)
+        self.create_subscription(String, "/audio/doa", self._on_audio_doa, 10)
 
         self.pub_emotion = self.create_publisher(EmotionState, "/emotion/state", 10)
         self.pub_expression = self.create_publisher(Expression, "/robot/expression", state_qos)
@@ -554,6 +791,16 @@ class CarePolicyNode(Node):  # pragma: no cover - requires ROS 2 Jazzy + care_in
                 "face_emotion": p.face_emotion or "unknown",
                 "valence": float(p.valence),
                 "action": p.action or "none",
+                **(
+                    {"face_visible": bool(getattr(p, "face_visible"))}
+                    if hasattr(p, "face_visible")
+                    else {}
+                ),
+                **(
+                    {"appearance_emb": list(getattr(p, "appearance_emb"))}
+                    if hasattr(p, "appearance_emb") and len(getattr(p, "appearance_emb")) > 0
+                    else {}
+                ),
             }
             for p in msg.people
         ]
@@ -600,6 +847,18 @@ class CarePolicyNode(Node):  # pragma: no cover - requires ROS 2 Jazzy + care_in
                 bearing_rad=float(payload.get("bearing_rad", 0.0)),
             )
 
+    def _on_audio_doa(self, msg: Any) -> None:
+        try:
+            payload = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        if isinstance(payload, dict) and "bearing_rad" in payload:
+            self.adapter.ingest_audio_doa(
+                self._now_sec(),
+                bearing_rad=float(payload.get("bearing_rad", 0.0)),
+                noise_level=float(payload.get("level", 0.42)),
+            )
+
     def _on_nav_result(self, msg: Any) -> None:
         self.adapter.ingest_navigation_result(self._now_sec(), result=msg.result)
 
@@ -612,6 +871,16 @@ class CarePolicyNode(Node):  # pragma: no cover - requires ROS 2 Jazzy + care_in
             y=float(pos.y),
             lin_vel=float(tw.linear.x),
             ang_vel=float(tw.angular.z),
+        )
+
+    def _on_scan(self, msg: Any) -> None:
+        self.adapter.ingest_laser_scan(
+            self._now_sec(),
+            ranges=msg.ranges,
+            angle_min=float(msg.angle_min),
+            angle_increment=float(msg.angle_increment),
+            range_min=float(msg.range_min),
+            range_max=float(msg.range_max),
         )
 
     def _on_tick(self) -> None:
@@ -633,6 +902,7 @@ class CarePolicyNode(Node):  # pragma: no cover - requires ROS 2 Jazzy + care_in
                 "gaze": cmd.robot_gaze,
                 "motion_style": cmd.motion_style,
                 "speed_scale": round(cmd.speed_scale, 2),
+                "activity_confidence": round(cmd.activity_confidence, 2),
                 "hesitation_pause": cmd.hesitation_pause,
                 "tremble_intensity": round(cmd.tremble_intensity, 2),
                 "startle_reaction": cmd.startle_reaction,

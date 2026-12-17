@@ -9,7 +9,7 @@ hardware:
   pin_memory: true
 
 observation:
-  state_dim: 52
+  state_dim: 60
   use_depth_cnn: true
   depth_grid_size: 64
 
@@ -22,9 +22,9 @@ storm:
   context_len: 64
   batch_size: 16
   seq_len: 64
-  imagination_horizon: 15
-  lr_world_model: 1.0e-4
-  lr_actor_critic: 3.0e-5
+  imagination_horizon: 12
+  lr_world_model: 2.0e-4
+  lr_actor_critic: 1.8e-4
 
 dreamerv3:
   deter_size: 1024
@@ -35,12 +35,18 @@ dreamerv3:
   imagination_horizon: 15
 
 tdmpc2:
-  latent_dim: 512
-  mlp_dim: 512
-  horizon: 5
-  num_samples: 512
+  enabled: true
+  latent_dim: 256
+  mlp_dim: 384
+  horizon: 4
+  num_samples: 128
+  num_iterations: 3
+  num_elites: 16
   safe_mppi: true
   safety_cost_weight: 10.0
+  lr: 3.0e-4
+  action_smooth_weight: 0.05
+  mppi_blend: 0.80
 
 teacher_student:
   enabled: true

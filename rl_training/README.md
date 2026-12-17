@@ -4,9 +4,9 @@
 
 - **빌드 분리 원칙**: Jetson Orin의 `ros2_ws/` (`colcon build`)에 무거운 PyTorch 학습 의존성이 섞이지 않도록 저장소 루트 아래 `rl_training/`에 독립 구성했습니다.
 - **신규 하드웨어 분담**:
-  - **외부 GPU PC (`RTX 4070 Super 12GB`)**: 실시간 운용 시 **Qwen3-VL-4B (~3.6GB) + Kanana (~2.5GB)** 추론(총 ~6.1GB/12GB, 여유 충분) + STORM/TD-MPC2 본학습 (`train_4070s.yaml` / `train_4060.yaml` / `dev_1660.yaml` 지원)
-  - **로봇 본체 (`Jetson Orin Nano 8GB`)**: **STORM + TD-MPC2 (ONNX/TRT, ~0.3GB) + STT/TTS (~0.5~1.0GB) + 경량 비전(YOLO11n-pose + YuNet/SFace + HSEmotion, ~0.8GB) + ROS 2/Nav2** 구동
-- 상세 모델 규격 및 하드웨어 토픽 계약: **[MODEL_SPEC.md](MODEL_SPEC.md)**
+  - **외부 GPU PC (`RTX 4070 Super 12GB`)**: 실시간 운용 시 **Gemma VLM (또는 Qwen3-VL) + Kanana (~2.5GB)** 추론 + STORM/TD-MPC2 본학습 (`train_4070s.yaml` / `train_4060.yaml` / `dev_1660.yaml` 지원)
+  - **로봇 본체 (`Jetson Orin Nano 8GB`)**: **STORM + TD-MPC2 (ONNX/TRT, ~0.3GB) + STT/TTS (~0.5~1.0GB) + 경량 비전(YOLO11n-pose + ArcFace/YuNet·SFace + HSEmotion, ~0.8GB) + ROS 2/Nav2** 구동
+- 상세 모델 규격 및 하드웨어·Gemma VLM 토픽 계약: **[MODEL_SPEC.md](MODEL_SPEC.md)**
 
 ---
 
@@ -15,11 +15,11 @@
 카메라(YOLO)·터치·바퀴·카나나(LLM)는 각자 속도가 다르므로 **모두 멈춰 기다리지 않고(No All-Stop)**, **10 Hz 공용 화이트보드(`StateAggregator`)** 와 **4단계 안전 브레이크(`SafetyShield`)** 를 통해 맞물립니다.
 
 ```text
-[D435 카메라 / YOLO] ──┐
-[STM32 몸통터치/IMU] ──┼─▶ StateAggregator (10 Hz 비동기 화이트보드)
-[ESP32 머리터치]     ──┤    · 52차원 정규화 상태벡터 (Qwen 9종·인원·친밀도·공간친숙도·WM놀람도·경계심·돌발소음)
-[RPi 터틀봇 / LiDAR] ──┤    · 64x64 로컬 깊이/점유 격자 (멀티모달 옵션)
-[마이크 / 카나나 상태] ─┘
+[D435 카메라 / YOLO / Gemma VLM] ──┐
+[STM32 몸통터치/IMU] ──────────────┼─▶ StateAggregator (10 Hz 비동기 화이트보드)
+[ESP32 머리터치]     ──────────────┤    · 60차원 정규화 상태벡터 (기존 52D + Gemma VLM 의미·인물기억 8D)
+[RPi 터틀봇 / LiDAR] ──────────────┤    · 64x64 로컬 깊이/점유 격자 (멀티모달 옵션)
+[마이크 / 카나나 상태] ────────────┘
                                 │
                                 ▼
              ★ 월드모델(STORM / TD-MPC2) + 강화학습(Actor-Critic) ★
@@ -119,7 +119,7 @@ rl_training\.venv\Scripts\python.exe rl_training\scripts\visualize_sim.py --mode
 |---|---|---|---|
 | **설정 파일** | `configs/dev_1660.yaml` | `configs/train_4060.yaml` | `configs/train_4070s.yaml` |
 | **자동 정밀도** | `float16` (`sm_75` 자동 폴백) | **`bfloat16` 네이티브 (`sm_89`)** | **`bfloat16` 네이티브 (`sm_89`), batch 32** |
-| **관측 / 크기** | 52차원 벡터, `d_model=256`, `16x16` | 52차원 + **`64x64` Depth CNN**, `d_model=512`, `32x32` | 52차원 + **`64x64` Depth CNN**, `d_model=512`, `32x32` |
+| **관측 / 크기** | 60차원 벡터, `d_model=256`, `16x16` | 60차원 + **`64x64` Depth CNN**, `d_model=512`, `32x32` | 60차원 + **`64x64` Depth CNN**, `d_model=512`, `32x32` |
 
 ```powershell
 # 1) RTX 4070 Super(또는 4060) STORM 풀학습 + 주기적 평가(*_best.pt 자동 저장) + ONNX 자동 추출
@@ -175,5 +175,93 @@ PR `#9`(`a0abd78`)에서 핵심 연동 2건이 이미 `main`에 반영되었으�
 
 ### ⏳ 추후 v2 논의 권고 사항 (선택)
 1. **`RobotAction.GREET` 발화 이유(`reason`) 추가 검토**: 현재 `conversation.py`는 `GREET` 수신 시 `opener="appear"` 고정입니다. 추후 `RobotAction.msg`에 `string reason` (`appear`/`comfort`/`touched`/`silence`) 추가를 합의하면 매번 첫인사만 반복하는 현상을 완전히 없앨 수 있습니다. *(우리 `safety_shield.py`는 이미 `greet_reason`을 계산 중)*
-2. **`Person.arousal` 및 다수결 지연 완화 검토**: 추후 `Person.msg` v2 논의 시 활력도(`arousal`) 추가 및 Qwen 다수결 창 축소를 검토하면 공감 반응 속도를 더 높일 수 있습니다.
+2. **`Person.arousal` 및 다수결 지연 완화 검토**: 추후 `Person.msg` v2 논의 시 활력도(`arousal`) 추가 및 VLM 다수결 창 축소를 검토하면 공감 반응 속도를 더 높일 수 있습니다.
+
+---
+
+## 7. Gemma VLM 출력 규격 (`gemma_scene_v2`) — 젬마 작업자 연동 가이드
+
+VLM을 **Gemma**로 교체하면서 월드모델 상태 벡터를 **`52D → 60D` (+8D 의미·인물기억 채널)**로 확장했습니다. 기존 `52D` 체크포인트는 가중치 손실 없이 자동 이식(`52D → 60D`)되며, `care_interfaces` `.msg` 파일이나 `conversation.py`(Kanana)도 깨지지 않도록 **기존 `/perception/scene_context` (`std_msgs/String` JSON) 토픽을 그대로 하위 호환 확장**합니다 *(별도 토픽 `/perception/gemma_context`도 동일 파서로 동시 구독)*.
+
+### 7.1 역할 분담 및 호출 주기 (Fast–Slow 하이브리드)
+- **Fast Loop (`10~30 Hz`, Orin)**: `YOLO11n-pose` + 얼굴 인식(`ArcFace` 또는 `YuNet/SFace`) + 전신 `Re-ID` → 실시간 정면 얼굴 ID 확정·좌표 추적. **Gemma는 생체 얼굴 ID를 대체하지 않고, 의미·관계·오늘의 옷차림 기억을 담당합니다.**
+- **Slow Loop (`0.5~2 Hz` 비동기 또는 이벤트 트리거, PC/Orin)**: **Gemma VLM**이 아래 JSON을 `/perception/scene_context`로 발행 (새 인물 등장, 낙상 의심, 이름 호출, 또는 1~2초 주기). 응답이 12초 이상 끊기면 `obs[52]` 신선도 게이트가 자동으로 `0.0`으로 감쇠되어 낡은 VLM 정보를 차단합니다.
+
+### 7.2 Gemma VLM 출력 JSON 규격 (`gemma_scene_v2`)
+
+```json
+{
+  "schema_version": "gemma_scene_v2",
+  "person_id": "elder_01",
+  "action": "smile",
+  "event": "주인이 거실 소파에서 방문객과 웃으며 대화 중",
+  "room_type": "living",
+  "fall_assessment": {
+    "state": "none",
+    "confidence": 0.95
+  },
+  "owner_visitor_rapport": 0.80,
+  "person_intent_to_robot": 0.35,
+  "scene_social_tone": 0.70,
+  "visual_hazard_score": 0.05,
+  "people": [
+    {
+      "person_id": "elder_01",
+      "is_real_person": true,
+      "role_hint": "owner",
+      "intent_to_robot": 0.35,
+      "valence": 0.70,
+      "arousal": 0.40,
+      "social_interaction": "warm_talk",
+      "outfit_tags": {
+        "top_color": "gray",
+        "top_type": "cardigan",
+        "bottom_color": "black",
+        "glasses": true,
+        "hair": "white_short",
+        "accessories": []
+      },
+      "appearance_note": "회색 가디건, 검정 바지, 안경 착용",
+      "daily_memory_note": "거실 소파에서 방문객과 차 마시는 중"
+    },
+    {
+      "person_id": "guest_visitor_1",
+      "is_real_person": true,
+      "role_hint": "visitor",
+      "intent_to_robot": 0.10,
+      "valence": 0.50,
+      "arousal": 0.35,
+      "social_interaction": "owner_endorsed",
+      "outfit_tags": {
+        "top_color": "blue",
+        "top_type": "jacket",
+        "bottom_color": "navy",
+        "glasses": false,
+        "hair": "black_short",
+        "accessories": ["bag"]
+      },
+      "appearance_note": "파란 재킷, 남색 바지",
+      "daily_memory_note": "주인이 반갑게 맞이한 방문객"
+    }
+  ]
+}
+```
+
+### 7.3 필드 정의 및 월드모델 `60D` (`obs[52..59]`) / 메모리 매핑
+
+| JSON 필드 | 허용 값 / 범위 | 월드모델 / 메모리 반영 경로 | 기대 효과 |
+|---|---|---|---|
+| `person_id`, `action`, `event` | 기존 `ALL_QWEN_ACTIONS` 9종 (`none`, `smile`, `cover_face`, `hug`, `clap`, `other`, `wave`, `sleepy`, `head_down`) | `obs[30..38]` + `conversation.py` | 기존 Kanana 대화 및 52D 동작 채널 100% 하위 호환 |
+| *(자동 계산)* 수신 시각 차이 | `0.0 ~ 1.0` (`12초` 선형 감쇠) | **`obs[52]`** (`gemma_valid_freshness`) | VLM 지연/단절 시 월드모델이 낡은 의미 출력을 무시 |
+| `owner_visitor_rapport` | `-1.0`(갈등/위협) ~ `0.0`(단독/중립) ~ `+1.0`(화기애애) | **`obs[53]`** + `>= 0.45` 시 `owner_endorsed` 자동 적용 | 주인과 친한 방문객에 대한 경계율 자동 하향, 위협 시 상향 |
+| `fall_assessment.state` / `confidence` | `none` \| `resting_lying` \| `suspected_fall` \| `confirmed_fall`, `0.0 ~ 1.0` | **`obs[54]`** (`fall_semantic_conf`, `resting_lying`은 `<= 0.15`) | 단순 낮잠/스트레칭 오탐과 진짜 낙상 분리 |
+| `person_intent_to_robot` | `-1.0`(거절/귀찮음) ~ `0.0`(무관심) ~ `+1.0`(부름/손짓) | **`obs[55]`** | 다가갈 타이밍(`APPROACH`/`GREET`)과 물러날 타이밍 정밀화 |
+| `people[].outfit_tags` | `top_color`, `top_type`, `bottom_color`, `glasses`, `hair`, `accessories` | **`obs[56]`** (`vlm_appearance_match`) + `appearance_memory` + `person_semantic_memory` | 얼굴이 안 보이는 뒷모습·가림 구간에서도 오늘 기억한 옷차림으로 주인 재인식 유지 |
+| `scene_social_tone` | `-1.0`(긴장/갈등) ~ `0.0`(일상) ~ `+1.0`(평온/활기) | **`obs[57]`** | 다인 혼재 시 불필요한 극단 공포 억제 & 위험 분위기 감지 |
+| `visual_hazard_score` | `0.0`(안전) ~ `1.0`(바닥 물기/장애물/위험물) | **`obs[58]`** + `TD-MPC2` 안전비용(`compute_physical_safety_cost`) | 시각적 바닥 위험 요소 주변 자동 감속·우회 |
+| `room_type` | `unknown` \| `living` \| `kitchen` \| `bedroom` \| `bathroom` \| `entrance` | **`obs[59]`** (`0.00 ~ 1.00`) | 미학습 집(`unseen_studio`)에서도 공간 성격(침실/현관/욕실) 일반화 |
+| `people[].is_real_person` | `true` \| `false` | `CarePolicyNode` 유령 인물 필터 | TV 화면·거울 반사·포스터 오탐 인물 자동 제거 |
+| `people[].daily_memory_note` | 짧은 한국어 문장 | `StateAggregator.person_semantic_memory` (JSON 영구 저장 지원) | 사람별 일일 맥락·방문 이력 기억 |
+
+> **팁 (젬마 작업자용)**: 처음에는 `person_id`, `action`, `event`, `room_type`, `fall_assessment`, `owner_visitor_rapport`, `people[].outfit_tags`만 채워도 바로 효과가 나며, 누락된 선택 필드는 파서(`parse_gemma_scene_context`)가 안전 기본값으로 자동 처리합니다. 세부 예시(단순 휴식 vs 낙상, TV 오탐 필터)와 프롬프트 템플릿은 [MODEL_SPEC.md](MODEL_SPEC.md) 6장을 참고하세요.
 

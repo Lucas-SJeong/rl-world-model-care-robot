@@ -191,3 +191,54 @@ Python 코드, 설치 목록, 대시보드 웹 파일은 `orin/` 폴더에 있�
 v6 LoRA는 별도로 전달합니다. API 키, 얼굴 등록 데이터와 기억 DB는 각 장비에서 관리합니다.
 
 typecast API키는 별로 발급 필요.
+
+---
+
+## Gemma VLM 교체 시 월드모델 연동 출력 규격 (`gemma_scene_v2`)
+
+VLM을 Qwen에서 **Gemma**로 교체할 때, 아래 JSON 형태로 `/perception/scene_context` (`std_msgs/String`, 기존 `person_id`·`action`·`event` 100% 하위 호환)를 `0.5~2 Hz` 비동기 발행하면 **STORM v2 + TD-MPC2 월드모델(`60D`)** 및 **장기 인물/옷차림 기억(`StateAggregator`)**과 즉시 동기화됩니다.
+
+- **핵심 원칙**: 정면 생체 얼굴 ID는 `face_identity.py`(YuNet/SFace 또는 ArcFace)가 `10~30 Hz`로 담당하고, **Gemma VLM**은 **① 오늘의 옷차림(`outfit_tags`) 기억, ② 주인-방문자 친밀도(`owner_visitor_rapport`), ③ 단순 눕기 vs 진짜 낙상(`fall_assessment`), ④ TV/거울 오탐 제거(`is_real_person`), ⑤ 공간 유형(`room_type`)**을 담당합니다.
+
+```json
+{
+  "schema_version": "gemma_scene_v2",
+  "person_id": "elder_01",
+  "action": "smile",
+  "event": "주인이 거실 소파에서 방문객과 웃으며 대화 중",
+  "room_type": "living",
+  "fall_assessment": { "state": "none", "confidence": 0.95 },
+  "owner_visitor_rapport": 0.80,
+  "person_intent_to_robot": 0.35,
+  "scene_social_tone": 0.70,
+  "visual_hazard_score": 0.05,
+  "people": [
+    {
+      "person_id": "elder_01",
+      "is_real_person": true,
+      "role_hint": "owner",
+      "intent_to_robot": 0.35,
+      "valence": 0.70,
+      "arousal": 0.40,
+      "social_interaction": "warm_talk",
+      "outfit_tags": {
+        "top_color": "gray",
+        "top_type": "cardigan",
+        "bottom_color": "black",
+        "glasses": true,
+        "hair": "white_short",
+        "accessories": []
+      },
+      "appearance_note": "회색 가디건, 검정 바지, 안경 착용",
+      "daily_memory_note": "거실 소파에서 방문객과 대화 중"
+    }
+  ]
+}
+```
+
+- 허용 열거값:
+  - `action`: `none | smile | cover_face | hug | clap | other | wave | sleepy | head_down`
+  - `room_type`: `unknown | living | kitchen | bedroom | bathroom | entrance`
+  - `fall_assessment.state`: `none | resting_lying | suspected_fall | confirmed_fall`
+  - `social_interaction`: `none | plain_chat | calm_presence | owner_endorsed | warm_talk | petting | rude_approach | verbal_abuse`
+- 상세 채널 매핑(`obs[52..59]`)과 예외 예시(단순 휴식, TV 오탐 필터)는 [rl_training/README.md](../rl_training/README.md) 7장 및 [rl_training/MODEL_SPEC.md](../rl_training/MODEL_SPEC.md) 6장을 참고하세요.

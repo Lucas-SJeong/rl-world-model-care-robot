@@ -15,7 +15,7 @@ import torch
 
 from rl_training.algorithms.train_storm import EVAL_PERSONAS, evaluate_storm
 from rl_training.envs.care_sim_env import CareSimEnv
-from rl_training.world_model.storm import StormActorCritic, StormConfig, StormWorldModel
+from rl_training.world_model.hybrid import HybridStormTDMPC2
 
 
 def evaluate_random_baseline(episodes_per_persona: int = 5, max_steps: int = 160, seed: int = 1000) -> dict[str, float]:
@@ -86,23 +86,22 @@ def main() -> int:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=True)
-    cfg = StormConfig(**ckpt["storm_config"])
-    wm = StormWorldModel(cfg).to(device)
-    ac = StormActorCritic(cfg).to(device)
-    wm.load_state_dict(ckpt["wm_state_dict"])
-    ac.load_state_dict(ckpt["ac_state_dict"])
+    hybrid, cfg, td_cfg = HybridStormTDMPC2.from_checkpoint(ckpt, device=device)
 
     rand_metrics = evaluate_random_baseline(args.episodes_per_persona, args.max_steps, args.seed)
-    storm_metrics = evaluate_storm(wm, ac, cfg, device, args.episodes_per_persona, args.max_steps, args.seed)
+    storm_metrics = evaluate_storm(
+        hybrid.wm, hybrid.ac, cfg, device, args.episodes_per_persona, args.max_steps, args.seed, tdmpc2=hybrid.tdmpc2
+    )
+    label = "STORM v2 + TD-MPC2" if td_cfg is not None else "STORM v2 (단독)"
 
     print("=" * 138)
     print(
-        f"모비(Mobi) STORM 8대 돌봄·경계·돌발반응 시나리오 성적표 "
+        f"모비(Mobi) {label} 8대 돌봄·경계·돌발반응 시나리오 성적표 "
         f"(시나리오당 {args.episodes_per_persona}판, 총 {args.episodes_per_persona * len(EVAL_PERSONAS)}판)"
     )
     print("-" * 138)
     print(_fmt("Random (비교군)", rand_metrics))
-    print(_fmt("STORM (학습모델)", storm_metrics))
+    print(_fmt(label, storm_metrics))
     print("=" * 138)
     return 0
 
