@@ -25,7 +25,7 @@
              ★ 계층적 월드모델(STORM v2 × TD-MPC2) + 강화학습(Actor-Critic) ★
               · STORM v2: 과거 기억(좌측 0-패딩 마스크) + 실시간 예측 놀람도(KL Surprise) + 11D 행동
                           Two-Hot SymLog 41-bin(FP32 안정화) + 전체 문맥 병렬 상상(K=8) + V-trace 오프폴리시 보정
-              · TD-MPC2:  STORM 의도 조건부 SimNorm 동역학 + 인과적 차기상태(s_{t+1}) 안전비용 + Safe-MPPI
+              · TD-MPC2:  STORM 의도 조건부 SimNorm 동역학 + 인과적 차기상태 안전비용 + Safe-MPPI
                           + 9감정·3의사표현·K=4 스타일 6-DOF 표현 정책(DIAYN, 연속 위상 적분)
                                 │
                                 ▼
@@ -44,9 +44,9 @@
 ### STORM v2 × TD-MPC2 공동 학습 및 강화학습 원리
 - **실행 시 (0.1초마다)**: `STORM v2`가 현재 센서와 과거 기억(초반 0-패딩 슬롯 자동 마스킹 + 좌측 정렬 `pos_emb`)을 요약해 6종 이산 의도와 연속 행동 사전분포를 제안하면, 시뮬레이션/학습 경로의 `HybridStormTDMPC2`가 **TD-MPC2 Safe-MPPI**로 5D 연속 행동을 안전 보정하고 6-DOF 표현 모션을 생성합니다. *(워밍업·ε-greedy 탐색은 `HybridStormTDMPC2.act()` 내부에서 MPPI 및 `next_prior_logits` 예측 **이전**에 적용되어 분포 어긋남을 방지하며, 에피소드 첫 틱의 0-prior KL 스파이크는 환경에 주입하지 않습니다.)*
 - **학습 시 (`joint_update_step`, 오프라인 4스텝 / Gazebo 8스텝마다 교대·공동 학습)**:
-  1. **1교시 (`STORM v2` 월드모델 학습)**: `terminated`와 시간 종료(`truncated`)를 분리한 `EpisodeReplayBuffer`(`depth_grid` `uint8` 양자화 저장으로 RAM 약 4배 절감)에서 시퀀스를 뽑아 가우시안 NLL 스케일(`0.5 * sum`) salience-가중 60D 상태 복원, Two-Hot SymLog 보상(FP32, 출력층 0-초기화), `continue`, KL-Balanced 동역학 손실을 학습합니다.
-  2. **2교시 (`Actor-Critic` 상상 + V-trace 오프폴리시 보정)**: `STORM v2`의 전체 문맥(`min(context_len, seq_len)`)을 유지한 `K=8` 병렬 시작점에서 **10~15스텝 가상 미래**를 롤아웃하고, 누적 지속 할인 가중치(`∏ γ·cont`), Slow EMA Target Critic, **EMA 5~95% `ret_scale`**, `cfg.entropy_weight`, 1% 이산 unimix + Squashed Gaussian 연속 행동으로 업데이트합니다. 동시에 실제 리플레이의 `behavior_log_prob` 기반 **V-trace** 보정으로 `real_critic_loss`와 `pos_frac`-가중 `real_awr_loss`를 정합하게 결합합니다.
-  3. **3교시 (`TD-MPC2` 다중 윈도우 공동 학습)**: 동일 배치 시퀀스에서 `K=6`개(`num_train_windows`)의 `H+1` 윈도우를 추출해 의도 조건부 SimNorm 동역학(의도 전환 마스킹 + 심플렉스 단위 스케일), TD3 타깃 스무딩 Twin-Q, **인과적 차기 상태(`s_{t+1}`) 안전비용 헤드**(LiDAR 근접, 낯선사람 과접근, Gemma 바닥 위험도, 절대 목 회전각 `|obs[18]|` 포화; 미관측 `jerk`는 MPPI에서만 명시적 계산), **EMA 5~95% Q-scale** 정책 사전분포, 6-DOF 표현 정책을 분리된 `GradScaler`로 동시 업데이트합니다.
+  1. **1교시 (`STORM v2` 월드모델 학습)**: `terminated`와 시간 종료(`truncated`)를 분리한 `EpisodeReplayBuffer`(`depth_grid` `uint8` 양자화 저장으로 RAM 약 4배 절감)에서 시퀀스를 뽑아 가우시안 NLL 스케일($\tfrac{1}{2}\sum_i w_i (\hat{s}_i - s_i)^2$) salience-가중 60D 상태 복원, Two-Hot SymLog 보상(FP32, 출력층 0-초기화), `continue`, KL-Balanced 동역학 손실을 학습합니다.
+  2. **2교시 (`Actor-Critic` 상상 + V-trace 오프폴리시 보정)**: `STORM v2`의 전체 문맥(`min(context_len, seq_len)`)을 유지한 $K = 8$ 병렬 시작점에서 **10~15스텝 가상 미래**를 롤아웃하고, 누적 지속 할인 가중치($\prod_{j \lt t} \gamma \cdot \mathrm{cont}_j$), Slow EMA Target Critic, **EMA 5~95% `ret_scale`**, `cfg.entropy_weight`, 1% 이산 unimix + Squashed Gaussian 연속 행동으로 업데이트합니다. 동시에 실제 리플레이의 `behavior_log_prob` 기반 **V-trace** 보정으로 `real_critic_loss`와 `pos_frac`-가중 `real_awr_loss`를 정합하게 결합합니다.
+  3. **3교시 (`TD-MPC2` 다중 윈도우 공동 학습)**: 동일 배치 시퀀스에서 $K = 6$개(`num_train_windows`)의 $H + 1$ 윈도우를 추출해 의도 조건부 SimNorm 동역학(의도 전환 마스킹 + 심플렉스 단위 스케일), TD3 타깃 스무딩 Twin-Q, **인과적 차기 상태($s_{t+1}$) 안전비용 헤드**(LiDAR 근접, 낯선사람 과접근, Gemma 바닥 위험도, 절대 목 회전각 $\lvert \mathrm{obs}[18] \rvert$ 포화; 미관측 `jerk`는 MPPI에서만 명시적 계산), **EMA 5~95% Q-scale** 정책 사전분포, 6-DOF 표현 정책을 분리된 `GradScaler`로 동시 업데이트합니다.
 
 ---
 
@@ -178,7 +178,7 @@ rl_training\.venv\Scripts\python.exe -m pytest rl_training\tests\test_gazebo_pip
 # 전체 42개 테스트 (WSL2/Ubuntu에 lidar_wander 월드 에셋 설치 시)
 rl_training\.venv\Scripts\python.exe -m pytest rl_training\tests -v
 ```
-- 총 **42개 테스트** 중 **27개**는 외부 ROS 2/Gazebo 월드 없이 즉시 실행되며, 비동기 화이트보드 지연 마스크, `care_interfaces` v1 입출력 정합성, Gemma VLM v2 `60D` 파싱(`fall_assessment.state="none"` 오탐 방지 포함) 및 무손실 `52D → 60D` 이식, Transformer 좌측 0-패딩 정렬 및 ONNX 일치(`max_abs_diff < 1e-4`), FP16 Two-Hot/SymExp 안정성, V-trace 상상 학습, TD-MPC2 인과적 안전비용·EMA Q-scale·Safe-MPPI, 연속 위상 표현 모션, `terminated`/`truncated` 분리 및 `uint8` depth 리플레이 버퍼, `--resume`(`weights_only=True`) 재개를 검증합니다. 나머지 15개는 `feat/gazebo-world`의 `lidar_wander` 다실 월드(`/home/ubuntu/ros2_ws/src/lidar_wander`) 환경에서 실행합니다.
+- 총 **42개 테스트** 중 **27개**는 외부 ROS 2/Gazebo 월드 없이 즉시 실행되며, 비동기 화이트보드 지연 마스크, `care_interfaces` v1 입출력 정합성, Gemma VLM v2 `60D` 파싱(`fall_assessment.state="none"` 오탐 방지 포함) 및 무손실 `52D → 60D` 이식, Transformer 좌측 0-패딩 정렬 및 ONNX 일치(`max_abs_diff` $\lt 10^{-4}$), FP16 Two-Hot/SymExp 안정성, V-trace 상상 학습, TD-MPC2 인과적 안전비용·EMA Q-scale·Safe-MPPI, 연속 위상 표현 모션, `terminated`/`truncated` 분리 및 `uint8` depth 리플레이 버퍼, `--resume`(`weights_only=True`) 재개를 검증합니다. 나머지 15개는 `feat/gazebo-world`의 `lidar_wander` 다실 월드(`/home/ubuntu/ros2_ws/src/lidar_wander`) 환경에서 실행합니다.
 
 ---
 
