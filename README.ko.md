@@ -15,7 +15,7 @@
 | 폴더 | 내용 |
 |---|---|
 | `docs/` | 설계 문서 |
-| `rl_training/` (`feat/care_rl-world-model`) | STORM / TD-MPC2 월드모델, 강화학습, SafetyShield, 시뮬레이션, ONNX 배포 |
+| `rl_training/` (`feat/care_rl-world-model`) | STORM v2 × TD-MPC2 계층 월드모델(60D Gemma VLM v2), V-trace/Safe-MPPI 강화학습, 6-DOF 표현 정책, SafetyShield, 시뮬레이션, ONNX 배포 |
 | `AI/` | AI 실행 코드, 서버 실행 파일, 모델·실험 현황 |
 | `ros2_ws/src/` | ROS 2 패키지 (Orin에서 실행) |
 | `firmware/` | MCU 펌웨어 (ESP32-S3 화면, Nucleo 바디) |
